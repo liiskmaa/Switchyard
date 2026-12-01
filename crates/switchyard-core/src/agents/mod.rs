@@ -41,7 +41,8 @@ use crate::handlers::errors;
 use crate::workspaces::{self, WorkspaceService};
 
 /// Longest user message accepted (bytes).
-const MAX_PROMPT_BYTES: usize = 100 * 1024;
+/// Above the task description bound (1 MiB), which a task context embeds.
+const MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
 /// How long a freshly spawned process must stay alive before the session
 /// is reported `idle` (catches immediate start-up failures).
 const LIVENESS_CHECK: Duration = Duration::from_millis(300);

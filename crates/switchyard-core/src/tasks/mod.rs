@@ -17,6 +17,7 @@ mod convert;
 mod goal;
 mod organization;
 mod reactor;
+mod setbacks;
 mod supervisor;
 mod tests;
 mod watchdog;
@@ -95,7 +96,11 @@ pub(crate) fn latest_review_in_tree(c: &Connection, root: Uuid) -> Result<Option
 /// blocker reported by an agent is never lifted automatically.
 const DEPENDENCY_REASON: &str = "dependencies:";
 const MAX_TITLE: usize = 200;
-const MAX_DESCRIPTION: usize = 20_000;
+/// A description may hold a whole project prompt. 1 MiB is more text than any
+/// model's context window takes, so it is a sanity bound, not an editorial one;
+/// the agent prompt (`agents::MAX_PROMPT_BYTES`) and the IPC frame limit are
+/// sized above it.
+pub(crate) const MAX_DESCRIPTION: usize = 1024 * 1024;
 const MAX_CRITERIA: usize = 50;
 const MAX_CRITERION: usize = 1000;
 const MAX_NOTE: usize = 20_000;
@@ -314,7 +319,7 @@ fn validate_description(d: Option<String>) -> Result<Option<String>, ProtocolErr
     match d {
         Some(d) if d.trim().is_empty() => Ok(None),
         Some(d) if d.len() > MAX_DESCRIPTION => {
-            Err(invalid_params(format!("description exceeds {MAX_DESCRIPTION} bytes")))
+            Err(invalid_params(format!("description exceeds {} MiB", MAX_DESCRIPTION / (1024 * 1024))))
         }
         other => Ok(other),
     }

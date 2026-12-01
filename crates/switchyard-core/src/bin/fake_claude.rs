@@ -208,6 +208,31 @@ impl Fake {
             "model": "fake-model", "content": [{"type": "text", "text": text}]}})));
     }
 
+    /// An API error as 2.1.332 reports it (ADR 0049): the unified limit's
+    /// `rate_limit_event`, the synthetic assistant message with the typed
+    /// `error`, then a failed `success`-subtype result with the HTTP status.
+    fn api_error(&mut self, e: &Value) {
+        let kind = e.get("error").and_then(Value::as_str).unwrap_or("unknown");
+        let text = e.get("text").and_then(Value::as_str).unwrap_or("API Error").to_owned();
+        if let Some(ms) = e.get("resets_in_ms").and_then(Value::as_i64) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let resets_at = (now + ms + 999) / 1000;
+            out(&self.base(json!({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "rejected", "resetsAt": resets_at, "rateLimitType": "five_hour"}})));
+        }
+        out(&self.base(json!({"type": "assistant", "parent_tool_use_id": null, "error": kind, "message": {
+            "id": format!("msg_fake_{}", uuid::Uuid::now_v7().simple()), "type": "message", "role": "assistant",
+            "model": "<synthetic>", "content": [{"type": "text", "text": text}]}})));
+        self.last_error = true;
+        out(&self.base(json!({"type": "result", "subtype": "success", "is_error": true, "duration_ms": 10,
+            "num_turns": 1, "total_cost_usd": self.total_cost_usd, "model_usage_since_last_result": {},
+            "stop_reason": "stop_sequence", "result": text, "permission_denials": [],
+            "api_error_status": e.get("status").cloned().unwrap_or(Value::Null)})));
+    }
+
     fn result(&mut self, success: bool, terminal: &str, text: &str) {
         self.last_error = !success;
         // Like 2.1.322: a finished turn reports its own usage since the last result and the
@@ -487,10 +512,15 @@ impl Fake {
             tools: Vec::new(),
             text: "Nothing more to do.".into(),
             fail: None,
+            api_error: None,
             crash: false,
         });
         if let Some(reason) = &step.fail {
             self.result(false, reason, "");
+            return true;
+        }
+        if let Some(e) = &step.api_error {
+            self.api_error(e);
             return true;
         }
         if step.crash {

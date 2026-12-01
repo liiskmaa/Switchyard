@@ -139,6 +139,7 @@ impl AgentService {
                 turn_cost_usd,
                 usage,
                 result_text,
+                failure,
                 ..
             } => {
                 self.live().clear(session_id);
@@ -164,6 +165,9 @@ impl AgentService {
                     turn_cost_usd,
                     usage: usage.and_then(|u| serde_json::to_value(u).ok()),
                     result: result_text,
+                    failure: failure.map(|f| {
+                        switchyard_events::TurnFailure::from_provider(f, switchyard_events::now_ms())
+                    }),
                 };
                 if let Err(err) =
                     self.transition(session_id, next, SessionChanges::default(), vec![event]).await

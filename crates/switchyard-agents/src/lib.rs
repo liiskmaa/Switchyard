@@ -19,6 +19,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod event;
+pub mod failure;
 pub mod model;
 pub mod models;
 pub mod process;

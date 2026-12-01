@@ -6,12 +6,14 @@
     "node": "^22.12.0 || >=24.0.0"
   },
   "scripts": {
-    "build:core": "cargo build -p switchyard-core",
+    "prune:target": "node scripts/prune-target.mjs",
+    "build:core": "node scripts/prune-target.mjs && cargo build -p switchyard-core",
     "dev": "npm run build:core && npm run tauri --workspace @switchyard/desktop -- dev",
+    "dev:release": "node scripts/prune-target.mjs && cargo build --release -p switchyard-core && npm run tauri --workspace @switchyard/desktop -- dev --release",
     "build": "node scripts/prepare-core-sidecar.mjs && npm run tauri --workspace @switchyard/desktop -- build --config src-tauri/tauri.bundle.conf.json",
     "typecheck": "npm run typecheck --workspace @switchyard/desktop",
     "test:web": "npm run test --workspace @switchyard/desktop",
-    "test": "cargo test --workspace && npm run test:web",
-    "lint": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && npm run typecheck"
+    "test": "node scripts/prune-target.mjs && cargo test --workspace && npm run test:web",
+    "lint": "node scripts/prune-target.mjs && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && npm run typecheck"
   }
 }

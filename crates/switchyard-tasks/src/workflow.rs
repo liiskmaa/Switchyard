@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ReviewResult, Role};
 use crate::report::TriageDecision;
+use crate::setback::{MAX_AUTO_RETRIES, Setback};
 
 pub const DEFINITION: &str = "engineering";
 /// v2 (ADR 0038): review findings go to reasoning before implementation.
@@ -321,6 +322,11 @@ pub struct WorkflowState {
     /// Step-through mode (ADR 0043): before each hand-off to the next role,
     /// wait for the operator to see what it will receive and continue.
     pub step_through: bool,
+    /// While waiting for the current step's provider (a usage limit, an
+    /// overload; ADR 0049): when Core runs the step again by itself.
+    pub retry_at_ms: Option<i64>,
+    /// Runs of the current step started by Core after such a wait, in a row.
+    pub auto_retries: u32,
 }
 
 /// Where the delivery of the reviewed work stands, read by Core from the
@@ -504,6 +510,19 @@ pub enum Input {
     Directed {
         target: Target,
     },
+    /// The step's turn failed for a reason outside the work, as its provider
+    /// reported it (ADR 0049): a limit to wait for, or something only the
+    /// user can fix. Sent by Core instead of [`Input::Ended`].
+    ProviderFailed {
+        step: String,
+        setback: Setback,
+        now_ms: i64,
+    },
+    /// Core's periodic check: a step waiting for its provider runs again once
+    /// `retry_at_ms` has come.
+    RetryDue {
+        now_ms: i64,
+    },
 }
 
 /// What Core must do after committing the decision.
@@ -656,6 +675,7 @@ pub fn decide(state: &WorkflowState, input: &Input) -> Result<Decision, Workflow
             }
             WorkflowStatus::Waiting | WorkflowStatus::Paused => {
                 d.changes.push(Change::Resumed);
+                d.state.auto_retries = 0;
                 match state.on_resume.clone().unwrap_or(Resume::Continue) {
                     Resume::Answer { .. } => return Err(WorkflowError::NeedsAnswer),
                     Resume::Continue => run(&mut d),
@@ -708,7 +728,48 @@ pub fn decide(state: &WorkflowState, input: &Input) -> Result<Decision, Workflow
         }
         Input::Reported { step, outcome } => {
             let Some(current) = current_for(state, step) else { return Ok(d) };
+            d.state.auto_retries = 0;
             reported(&mut d, &current, outcome);
+        }
+        Input::ProviderFailed { step, setback, now_ms } => {
+            let Some(current) = current_for(state, step) else { return Ok(d) };
+            let what = setback.describe(*now_ms);
+            let again = Resume::Start { step: current.retry() };
+            match setback.retry_at_ms {
+                Some(at) if state.auto_retries < MAX_AUTO_RETRIES => {
+                    wait(
+                        &mut d,
+                        format!(
+                            "{step} could not run: {what}. Switchyard runs it again then by itself; resume to try \
+                             now, or cancel."
+                        ),
+                        again,
+                    );
+                    d.state.retry_at_ms = Some(at);
+                }
+                Some(_) => wait(
+                    &mut d,
+                    format!(
+                        "{step} could not run: {what}. It already waited and ran again {MAX_AUTO_RETRIES} times; \
+                         resume to try again, or cancel."
+                    ),
+                    again,
+                ),
+                None => {
+                    let remedy = setback.remedy.clone().unwrap_or_else(|| "Fix it".into());
+                    wait(&mut d, format!("{step} could not run: {what}. {remedy}, then resume."), again);
+                }
+            }
+        }
+        Input::RetryDue { now_ms } => {
+            if status == WorkflowStatus::Waiting
+                && state.retry_at_ms.is_some_and(|t| t <= *now_ms)
+                && let Some(Resume::Start { step }) = state.on_resume.clone()
+            {
+                d.state.auto_retries += 1;
+                d.changes.push(Change::Resumed);
+                begin(&mut d, step);
+            }
         }
         Input::Delivery(fact) => {
             if status.is_final() || state.stage != Some(Stage::Delivery) {
@@ -1254,6 +1315,7 @@ fn begin(d: &mut Decision, step: Step) {
     d.state.repairs = 0;
     d.state.reason = None;
     d.state.on_resume = None;
+    d.state.retry_at_ms = None;
     d.changes.push(Change::StageChanged(step.clone()));
     d.action = Action::Start(step);
 }
@@ -1262,9 +1324,11 @@ fn run(d: &mut Decision) {
     d.state.status = WorkflowStatus::Running;
     d.state.reason = None;
     d.state.on_resume = None;
+    d.state.retry_at_ms = None;
 }
 
 fn wait(d: &mut Decision, reason: String, on_resume: Resume) {
+    d.state.retry_at_ms = None;
     d.state.status = WorkflowStatus::Waiting;
     d.state.reason = Some(reason.clone());
     d.state.on_resume = Some(on_resume);
@@ -1273,6 +1337,7 @@ fn wait(d: &mut Decision, reason: String, on_resume: Resume) {
 }
 
 fn finish(d: &mut Decision, status: WorkflowStatus, reason: String) {
+    d.state.retry_at_ms = None;
     d.state.status = status;
     d.state.reason = Some(reason);
     d.state.on_resume = None;
@@ -1669,6 +1734,83 @@ mod tests {
             Input::Ended { step: "implement#1".into(), cancelled: true, reason: "by operator".into() },
         );
         assert_eq!(cancelled.state.status, WorkflowStatus::Waiting);
+    }
+
+    fn setback(retry_at_ms: Option<i64>) -> Setback {
+        Setback {
+            provider: "Claude Code".into(),
+            what: if retry_at_ms.is_some() { "reached its usage limit" } else { "is not signed in" }.into(),
+            message: "x".into(),
+            retry_at_ms,
+            reset_known: true,
+            remedy: retry_at_ms.is_none().then(|| "Sign in with `claude login` in a terminal".into()),
+        }
+    }
+
+    #[test]
+    fn a_usage_limit_waits_for_its_reset_and_then_runs_the_step_again() {
+        let d = apply(&WorkflowState::default(), Input::Start);
+        let d = report(&d, Outcome::Done); // implement#1
+        let failed = |s: &WorkflowState, step: &str, at: i64| {
+            apply(s, Input::ProviderFailed { step: step.into(), setback: setback(Some(at)), now_ms: 0 })
+        };
+        // No immediate retry into the limit: the step waits for the reset.
+        let held = failed(&d.state, "implement#1", 5_000);
+        assert_eq!((held.state.status, &held.action), (WorkflowStatus::Waiting, &Action::None));
+        assert_eq!(held.state.retry_at_ms, Some(5_000));
+        assert!(
+            held.state
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("reached its usage limit (it resets in under a minute)")
+        );
+        // Too early: nothing. A replayed failure of the old step: nothing.
+        assert_eq!(apply(&held.state, Input::RetryDue { now_ms: 4_999 }).state, held.state);
+        assert_eq!(failed(&held.state, "implement#1", 9_000).state, held.state);
+        // Due: the same binding runs again, and the wait is over.
+        let again = apply(&held.state, Input::RetryDue { now_ms: 5_000 });
+        assert_eq!(key(&again), "implement#1@2");
+        assert_eq!((again.state.retry_at_ms, again.state.auto_retries), (None, 1));
+        // After MAX_AUTO_RETRIES such runs the user decides.
+        let mut s = again.state;
+        let mut step = "implement#1@2".to_owned();
+        for n in 2..=MAX_AUTO_RETRIES {
+            let h = failed(&s, &step, 1);
+            let a = apply(&h.state, Input::RetryDue { now_ms: 1 });
+            step = key(&a);
+            assert_eq!(a.state.auto_retries, n);
+            s = a.state;
+        }
+        let stop = failed(&s, &step, 1);
+        assert_eq!((stop.state.status, stop.state.retry_at_ms), (WorkflowStatus::Waiting, None));
+        assert!(stop.state.reason.as_deref().unwrap().contains("already waited and ran again"));
+        // The operator's resume starts over, with a fresh count.
+        let resumed = apply(&stop.state, Input::Resume);
+        assert_eq!(resumed.state.auto_retries, 0);
+        assert!(matches!(resumed.action, Action::Start(_)));
+    }
+
+    #[test]
+    fn what_only_the_user_can_fix_waits_for_them_with_the_remedy() {
+        let d = apply(&WorkflowState::default(), Input::Start);
+        let d = report(&d, Outcome::Done);
+        let w = apply(
+            &d.state,
+            Input::ProviderFailed { step: "implement#1".into(), setback: setback(None), now_ms: 0 },
+        );
+        assert_eq!((w.state.status, w.state.retry_at_ms), (WorkflowStatus::Waiting, None));
+        let reason = w.state.reason.clone().unwrap();
+        assert!(reason.contains("is not signed in") && reason.contains("claude login"), "{reason}");
+        // Never run by Core's clock.
+        assert_eq!(apply(&w.state, Input::RetryDue { now_ms: i64::MAX }).state, w.state);
+        // Cancelling clears any retry time.
+        let held = apply(
+            &d.state,
+            Input::ProviderFailed { step: "implement#1".into(), setback: setback(Some(9)), now_ms: 0 },
+        );
+        let c = apply(&held.state, Input::Cancel { reason: "x".into() });
+        assert_eq!(c.state.retry_at_ms, None);
     }
 
     #[test]

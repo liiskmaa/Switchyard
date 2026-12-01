@@ -49,7 +49,9 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
 - Stuck-work watchdog (ADR 0045): pure `crates/switchyard-tasks/src/watchdog.rs` (`check`, `Limits`), Core loop
   `crates/switchyard-core/src/tasks/watchdog.rs` (`watchdog.list`, `task.stuck_changed`), team input
   `organization::Input::Nudge`, UI `features/workflows/StuckCard.tsx`. Its only automatic remedies: end an orphaned
-  workflow step, hand a bouncing team to its lead; never stop a session or approve anything.
+  workflow step, hand a bouncing team to its lead (never a spent limit: `limit_reached`), stop a team idle for
+  48 h (`idle_team`, `Limits::idle_team_ms`; the user's own Stop, workspace and branch kept); never delete
+  anything, stop a session otherwise or approve anything.
 - Gemini CLI over ACP (ADR 0044): `crates/switchyard-agents/src/acp/` (pure `protocol.rs`, `launch.rs` with the admin
   policy, `classify.rs`, `models.rs`), provider `gemini`, `migrations/0014_gemini_provider.sql` (the runner's
   `-- switchyard: foreign_keys=off` marker for table rebuilds), `src/bin/fake_gemini.rs`. See
@@ -64,6 +66,13 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   (`tasks/again.rs::close_ended`); `tasks.start_again` makes a new task, by default in the old workspace; the link
   between them is derived from workflows sharing a workspace (`continues_task_id`/`continued_by_task_id`). UI
   `features/workflows/StartAgain.tsx`.
+- Provider limits and errors (ADR 0049): adapters classify failed turns from the CLIs' typed fields
+  (`switchyard-agents/src/failure.rs`, Claude `rate_limit_event`/`error`/`api_error_status`, Codex
+  `codexErrorInfo` + `account/rateLimits/updated`, Gemini 429) into `failure` on `agent.turn_completed`
+  (`switchyard_events::failure`); `tasks/setbacks.rs` reads it from the journal into a pure `Setback`
+  (`switchyard-tasks/src/setback.rs`); a workflow step (`Input::ProviderFailed`/`RetryDue`) or team
+  (`Outage::until_ms`, `resume_at_ms`, `Tick`) waits for the reset and continues by itself (at most
+  `MAX_AUTO_RETRIES`); auth/billing/model wait for the user. Fake Claude: `{"api_error": {...}}` steps.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.
@@ -286,6 +295,10 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
   - No built-in skill estimates: selection uses verified capabilities and the user's estimates only.
   - The objective completes only through M7 delivery; the lead's "done" passes the review gate first.
   - A failed supervision turn (no directive) is `Input::SupervisionFailed`, never a rejected directive.
+  - A specialist turn that failed before reporting is `WorkerOutcome::TurnFailed`: never a loop-guard turn; a repeat
+    marks its provider out (`OrgState::unavailable`), which blocks new work and selection on it for an hour.
+  - Every user-facing "do X" in a wait reason must name an action the app has (Resume, message the lead
+    `organizations.instruct`, answer, stop the team).
   - Every stall seen in real use gets a case in `tests/team_faults.rs` (step × fault, adaptive fake lead
     `fake_support/auto_lead.rs`) before it is fixed.
 - Text edits made with ad-hoc scripts can silently no-op after `cargo fmt` reflows code. Verify

@@ -38,7 +38,11 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let core = TestCore::start_with(|_| {}).await;
+    fixture_with(|_| {}).await
+}
+
+async fn fixture_with(config: impl FnOnce(&mut switchyard_core::config::CoreConfig)) -> Fixture {
+    let core = TestCore::start_with(config).await;
     let (client, _rx) = core.connect().await;
     let repo = git_repo(core.dir.path(), "workflow-repo");
     let project = client
@@ -611,6 +615,82 @@ async fn a_failed_session_is_retried_once_then_waits() {
     f.client.call::<WorkflowsResume>(TaskIdParams { task_id: task }).await.unwrap();
     let d = wait_delivery(&f, task).await;
     assert_eq!(keys(&d)[..3], ["investigate#1", "investigate#1@2", "investigate#1@3"]);
+}
+
+/// ADR 0049: a step whose turn hits the provider's usage limit is not
+/// retried into the limit. It waits for the reset the CLI reported, then Core
+/// runs it again by itself; the journal records why the turn failed.
+#[tokio::test]
+async fn a_usage_limit_waits_for_its_reset_then_the_step_runs_again() {
+    let f = fixture_with(|c| c.watchdog_interval = Duration::from_millis(100)).await;
+    let limit = json!({ "api_error": { "error": "rate_limit", "status": 429,
+        "text": "You've hit your limit \u{b7} resets 3pm", "resets_in_ms": 1500 } });
+    let spec = json!({
+        "investigate": [limit, { "report": report("findings", "found") }],
+        "implement": { "report": report("implementation", "done") },
+        "review": { "report": review("approved") }
+    });
+    let task = create_task(&f, &spec).await;
+    start(&f, task, claude_everywhere()).await.unwrap();
+    let d = wait_for(&f, task, "the wait for the reset", |d| {
+        d.workflow.as_ref().is_some_and(|w| w.retry_at_ms.is_some())
+    })
+    .await;
+    let w = d.workflow.as_ref().unwrap();
+    assert_eq!(w.status, "waiting");
+    let reason = w.reason.clone().unwrap();
+    assert!(
+        reason.contains("Claude Code reached its usage limit (it resets")
+            && reason.contains("runs it again then by itself"),
+        "{reason}"
+    );
+    assert_eq!(steps(&d), [("investigate#1".to_owned(), "failed".to_owned())], "no retry into the limit");
+    // After the reset the same role runs again, by itself, and the work goes on.
+    let d = wait_delivery(&f, task).await;
+    assert_eq!(keys(&d)[..3], ["investigate#1", "investigate#1@2", "implement#1"]);
+    let first = d.assignments.iter().find(|a| a.step_key.as_deref() == Some("investigate#1")).unwrap();
+    let failures: Vec<Value> = f
+        .client
+        .call::<EventsList>(EventsListParams {
+            session_id: first.session_id,
+            after_seq: Some(0),
+            limit: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.event_type == "agent.turn_completed")
+        .filter_map(|e| e.payload.get("failure").cloned())
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["kind"], "usage_limit");
+    assert_eq!(failures[0]["reset_known"], true);
+}
+
+/// ADR 0049: a refused login is not retried; the workflow tells the user how
+/// to sign in, and continues when they resume.
+#[tokio::test]
+async fn a_refused_login_waits_for_the_user_with_the_remedy() {
+    let f = fixture().await;
+    let spec = json!({
+        "investigate": [{ "api_error": { "error": "authentication_failed", "status": 401,
+            "text": "Invalid API key \u{b7} Please run /login" } }, { "report": report("findings", "found") }],
+        "implement": { "report": report("implementation", "done") },
+        "review": { "report": review("approved") }
+    });
+    let task = create_task(&f, &spec).await;
+    start(&f, task, claude_everywhere()).await.unwrap();
+    let d = wait_status(&f, task, "waiting").await;
+    let w = d.workflow.as_ref().unwrap();
+    let reason = w.reason.clone().unwrap();
+    assert!(reason.contains("is not signed in") && reason.contains("/login"), "{reason}");
+    assert_eq!(w.retry_at_ms, None);
+    assert_eq!(keys(&d), ["investigate#1"], "never retried by itself");
+    f.client.call::<WorkflowsResume>(TaskIdParams { task_id: task }).await.unwrap();
+    let d = wait_delivery(&f, task).await;
+    assert_eq!(keys(&d)[..2], ["investigate#1", "investigate#1@2"]);
 }
 
 async fn workspace_dir(f: &Fixture, id: Uuid) -> std::path::PathBuf {

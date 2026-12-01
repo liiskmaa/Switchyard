@@ -96,6 +96,7 @@ fn outcome_text(o: &WorkerOutcome) -> String {
         WorkerOutcome::Blocker { summary } => format!("is blocked: {summary}"),
         WorkerOutcome::Question { summary } => format!("asks: {summary}"),
         WorkerOutcome::Failed { reason } => format!("ended without a usable result: {reason}"),
+        WorkerOutcome::TurnFailed { reason, .. } => format!("could not run: {reason}"),
         WorkerOutcome::Interrupted { reason } => format!("was interrupted: {reason}"),
     }
 }
@@ -160,6 +161,13 @@ pub fn render_supervisor(
             a.model.as_deref().unwrap_or("(CLI default model)"),
             a.status.as_str(),
         ));
+    }
+    if !state.unavailable.is_empty() {
+        p.push_str("\n## Providers that are out\nTheir turns failed before doing anything; Switchyard starts no work on them and does not choose them for new agents. Work for a provider that is back at a known time (a usage limit's reset) waits and runs again then by itself; give it to an agent on another provider only if it should not wait.\n");
+        for (provider, o) in &state.unavailable {
+            let waits = if o.until_ms.is_some() { " (its work waits for it)" } else { "" };
+            p.push_str(&format!("- {provider}: {}{waits}\n", o.reason));
+        }
     }
     if state.turns_since_progress > 2 {
         p.push_str(&format!(
@@ -272,7 +280,8 @@ pub fn render_supervisor(
     p.push_str(&format!(
         "\n## How to answer\nYou may read the workspace to check the work; do not change files (this session \
          is read-only) and do not start sub-agents yourself. End your final message with exactly one block \
-         (at most {MAX_DIRECTIVE_BYTES} bytes of JSON); keep the message short:\n\
+         (at most {MAX_DIRECTIVE_BYTES} bytes of JSON); put at most a few lines before it, since Switchyard keeps \
+         at most 64 KB of a message and a longer one loses the block's end:\n\
 ```switchyard-org\n\
 {{\"summary\": \"what you decided and why\",\n\
  \"agents\": [{{\"key\": \"docs\", \"title\": \"Documentation specialist\", \"kind\": \"specialist\", \"reports_to\": \"{me}\",\n\

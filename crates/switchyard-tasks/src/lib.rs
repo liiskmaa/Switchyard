@@ -19,6 +19,7 @@ pub mod graph;
 pub mod model;
 pub mod organization;
 pub mod report;
+pub mod setback;
 pub mod supervisor;
 pub mod watchdog;
 pub mod workflow;

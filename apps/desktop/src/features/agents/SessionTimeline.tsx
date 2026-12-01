@@ -3,7 +3,7 @@ import type React from "react";
 
 import { Badge, type Tone } from "../../components/ui";
 import { providerName } from "../../lib/agents";
-import { formatClock, formatTimestamp, toolSummary, turnCostText, usageText } from "../../lib/format";
+import { formatClock, formatTimestamp, toolSummary, turnCostText, turnFailureText, usageText } from "../../lib/format";
 import type { EventEnvelope } from "../../types/protocol";
 
 const str = (p: Record<string, unknown>, k: string): string => (typeof p[k] === "string" ? (p[k] as string) : "");
@@ -86,7 +86,11 @@ const Item = memo(function Item({ e, agent }: { e: EventEnvelope; agent: string 
         p["interrupted"] === true ? "warn" : p["success"] === true ? "ok" : "error",
         "turn",
         <span className="muted">
-          {p["interrupted"] === true ? "interrupted" : p["success"] === true ? "completed" : `error: ${str(p, "reason")}`}
+          {p["interrupted"] === true
+            ? "interrupted"
+            : p["success"] === true
+              ? "completed"
+              : `error: ${turnFailureText(p) ?? str(p, "reason")}`}
           {typeof p["duration_ms"] === "number" ? ` · ${(p["duration_ms"] / 1000).toFixed(1)}s` : ""}
           {turnCostText(p) ? ` · ${turnCostText(p)}` : ""}
           {usageText(p) ? ` · ${usageText(p)}` : ""}

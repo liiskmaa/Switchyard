@@ -48,6 +48,43 @@ export function formatClock(ms: number): string {
 
 const usd = (v: number): string => `~$${v.toFixed(4)}`;
 
+const HOUR_MINUTE = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const DAY_HOUR_MINUTE = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
+
+/** A coming time: the time of day today, with the weekday on another day. */
+export function formatWhen(ms: number, nowMs: number = Date.now()): string {
+  const sameDay = new Date(ms).toDateString() === new Date(nowMs).toDateString();
+  return (sameDay ? HOUR_MINUTE : DAY_HOUR_MINUTE).format(ms);
+}
+
+const FAILURE_LABELS: Record<string, string> = {
+  usage_limit: "usage limit reached",
+  rate_limit: "rate limited",
+  overloaded: "provider overloaded",
+  network: "provider unreachable",
+  auth: "not signed in",
+  billing: "billing or credits",
+  model: "model unavailable",
+  context_window: "context window full",
+  other: "API error",
+};
+
+/**
+ * Why a turn failed (ADR 0049), from an `agent.turn_completed` payload's `failure`, with
+ * when it can work again; `null` for turns without one (and events journaled before it).
+ */
+export function turnFailureText(payload: Record<string, unknown>, nowMs: number = Date.now()): string | null {
+  const f = payload["failure"];
+  if (!f || typeof f !== "object") return null;
+  const r = f as Record<string, unknown>;
+  const kind = typeof r["kind"] === "string" ? r["kind"] : "other";
+  const label = FAILURE_LABELS[kind] ?? kind;
+  const at = typeof r["retry_at_ms"] === "number" ? r["retry_at_ms"] : null;
+  const when = at === null ? "" : ` (${r["reset_known"] === true ? "resets" : "retry"} ${formatWhen(at, nowMs)})`;
+  const message = typeof r["message"] === "string" && r["message"].trim() !== "" ? `: ${r["message"].trim()}` : "";
+  return `${label}${when}${message}`;
+}
+
 /**
  * Cost text for an `agent.turn_completed` payload. `turn_cost_usd` is this turn's cost;
  * `cost_usd` is the agent's running total for the whole session (it carries across a
@@ -119,7 +156,7 @@ export function describeEvent(event: EventEnvelope): string {
         ? "Turn interrupted"
         : p["success"] === true
           ? "Turn completed"
-          : `Turn ended with an error (${str(p, "reason") ?? "unknown"})`;
+          : `Turn ended with an error (${turnFailureText(p) ?? str(p, "reason") ?? "unknown"})`;
     case "agent.permission_requested":
       return `Permission requested: ${str(p, "tool_name") ?? "tool"} ${toolSummary(str(p, "tool_name"), p["input"])}`;
     case "agent.permission_resolved":

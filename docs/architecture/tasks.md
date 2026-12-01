@@ -109,7 +109,7 @@ Allowed types per role:
 | review | `review` (with `result`), `blocker`, `question` |
 
 Limits: 6 KiB of JSON, a 2000-character summary, 50 findings, 10 proposed subtasks, 20 test commands. Unknown fields
-are kept in `unexpected_fields` and ignored. Journaled agent text is capped at 8 KiB per message, so
+are kept in `unexpected_fields` and ignored. Journaled agent text is capped at 64 KiB per message (8 KiB until 2026-12-01), so
 the context asks for a short final message, and a report lost to truncation is recorded as such.
 
 ## Guarantees
@@ -134,7 +134,7 @@ the context asks for a short final message, and a report lost to truncation is r
 
 ## Known limitations
 
-- **Final message size.** Switchyard journals at most 8 KiB of each agent message. A report placed
+- **Final message size.** Switchyard journals at most 64 KiB of each agent message. A report placed
   after a longer final message is lost; the turn is recorded as unusable, with that reason, and the
   assignment stays open.
 - **Agents can ignore the format.** The report block is a request, not something Switchyard can

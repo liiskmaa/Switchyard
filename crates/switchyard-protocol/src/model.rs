@@ -986,6 +986,10 @@ pub struct WorkflowInfo {
     /// The task that took over this workspace and its work after this one ended.
     #[serde(default)]
     pub continued_by_task_id: Option<Uuid>,
+    /// While it waits for its provider (a usage limit's reset, an overload;
+    /// ADR 0049): when Core runs the step again or the team continues by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<i64>,
 }
 
 /// Work the watchdog finds stuck (ADR 0045).
@@ -996,7 +1000,7 @@ pub struct StuckItem {
     pub task_title: String,
     /// `workflow` or `team`.
     pub kind: String,
-    /// `resume_bounces`, `orphaned_step`, `silent_agent`, `approval_waiting`, `question_waiting`.
+    /// `resume_bounces`, `limit_reached`, `idle_team`, `orphaned_step`, `silent_agent`, `approval_waiting`, `question_waiting`.
     pub code: String,
     pub title: String,
     pub detail: String,

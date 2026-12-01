@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import { Button, ErrorNotice } from "../../components/ui";
 import { toCoreError, type CoreRequestError } from "../../lib/core";
+import { formatWhen } from "../../lib/format";
 import { useCoreQuery } from "../../stores/useCoreQuery";
 import type { TaskDetail } from "../../types/protocol";
 import { isApprovalEvent } from "../agents/api";
@@ -12,6 +13,7 @@ import {
   cancelWorkflow,
   decideScope,
   getOrganization,
+  instructOrganization,
   isOrganizationEvent,
   pendingApprovals,
   resumeWorkflow,
@@ -190,9 +192,43 @@ export function TaskNeedsYou({ detail, onChanged }: { detail: TaskDetail; onChan
       {stopped && w && !question && !asked && !(w.step_through && w.next_step) ? (
         <div className="needs-card">
           <p>{humanizeSteps(w.reason ?? "")}</p>
+          {typeof w.retry_at_ms === "number" ? (
+            <p className="muted small">
+              Nothing to do: {organizing ? "the team continues" : "the step runs again"} by itself at {formatWhen(w.retry_at_ms)}.
+            </p>
+          ) : null}
+          {organizing ? (
+            <textarea
+              className="input textarea"
+              rows={3}
+              aria-label="Message the lead"
+              placeholder="Message the lead: it decides how the team continues from what you write"
+              value={answer}
+              onChange={(e) => setAnswer(e.target.value)}
+            />
+          ) : null}
           {error ? <ErrorNotice title="Not done" message={error.message} code={error.code} /> : null}
           <div className="form-actions start">
-            <Button variant="primary" disabled={busy} onClick={() => act(() => resumeWorkflow(w.task_id))}>
+            {organizing ? (
+              <Button
+                variant="primary"
+                disabled={busy || answer.trim() === ""}
+                onClick={() =>
+                  act(async () => {
+                    await instructOrganization(w.task_id, answer.trim());
+                    setAnswer("");
+                    org.refresh();
+                  })
+                }
+              >
+                Send to the lead
+              </Button>
+            ) : null}
+            <Button
+              variant={organizing ? "default" : "primary"}
+              disabled={busy}
+              onClick={() => act(() => resumeWorkflow(w.task_id))}
+            >
               {w.resume_action ? `Resume: ${w.resume_action}` : "Resume"}
             </Button>
             <Button variant="ghost" disabled={busy} onClick={() => act(() => cancelWorkflow(w.task_id))}>

@@ -53,3 +53,13 @@ unsafe_code = "forbid"
 unwrap_used = "warn"
 expect_used = "warn"
 dbg_macro = "warn"
+
+# Debug builds (dev, tests) keep file:line in backtraces but no full debug
+# info, and none for dependencies: several times smaller target/ (it reached
+# 31 GB with ~25 integration-test binaries). scripts/prune-target.mjs caps the rest.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+

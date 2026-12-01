@@ -259,6 +259,7 @@ fn wire(w: &WorkflowRecord) -> Result<WorkflowInfo, StorageError> {
             .collect(),
         subtask: state.current.as_ref().and_then(|s| s.subtask),
         step_through: state.step_through,
+        retry_at_ms: state.retry_at_ms.filter(|_| state.status == WorkflowStatus::Waiting),
         next_step: match (&state.status, &state.on_resume) {
             (WorkflowStatus::Waiting | WorkflowStatus::Paused, Some(Resume::Start { step })) => {
                 Some(step.key())
@@ -278,6 +279,15 @@ fn wire(w: &WorkflowRecord) -> Result<WorkflowInfo, StorageError> {
 pub(crate) fn info(c: &Connection, task: Uuid) -> Result<Option<WorkflowInfo>, StorageError> {
     let Some(rec) = wf_store::find_workflow(c, task)? else { return Ok(None) };
     let mut info = wire(&rec)?;
+    if rec.definition == switchyard_tasks::organization::DEFINITION
+        && let Some(org) = switchyard_storage::organizations::find(c, task)?
+    {
+        info.retry_at_ms = org
+            .state
+            .get("resume_at_ms")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|_| org.status == "waiting");
+    }
     if let Some(ws) = rec.workspace_id {
         let all = wf_store::workflows_in_workspace(c, ws)?;
         if let Some(i) = all.iter().position(|w| w.task_id == task) {
@@ -1001,7 +1011,7 @@ impl TaskService {
         Ok(match event {
             DomainEvent::TaskAssignmentEnded { assignment_id, status, outcome } => {
                 let (a, t) = step_of(*assignment_id).await?;
-                let Some(step) = a.step_key else { return Ok(None) };
+                let Some(step) = a.step_key.clone() else { return Ok(None) };
                 let outcome = outcome.clone().unwrap_or_default();
                 match status.as_str() {
                     "reported" => {
@@ -1036,6 +1046,11 @@ impl TaskService {
                         };
                         if shutdown {
                             Some(Input::Interrupted { step })
+                        } else if outcome.starts_with(super::reactor::TURN_FAILED)
+                            && let Some(setback) = self.setback_of(&a).await
+                        {
+                            // A limit to wait for, or what only the user can fix (ADR 0049).
+                            Some(Input::ProviderFailed { step, setback, now_ms: now_ms() })
                         } else {
                             Some(Input::Ended { step, cancelled: false, reason: outcome })
                         }
@@ -1056,7 +1071,7 @@ impl TaskService {
                     return Ok(None);
                 }
                 let (a, _) = step_of(*id).await?;
-                let Some(step) = a.step_key else { return Ok(None) };
+                let Some(step) = a.step_key.clone() else { return Ok(None) };
                 if a.status != AssignmentStatus::Active {
                     return Ok(None);
                 }

@@ -39,6 +39,8 @@ pub(crate) struct Findings {
     told: HashSet<(Uuid, String)>,
     /// Orphaned steps already cancelled.
     cancelled: HashSet<Uuid>,
+    /// Teams stopped for idling past their lifespan (once each).
+    stopped: HashSet<Uuid>,
     /// Teams whose goal check runs now (ADR 0046).
     pub(super) goal_running: HashSet<Uuid>,
     /// Teams whose last goal check gave no verdict: not again before this time.
@@ -60,6 +62,9 @@ struct Gathered {
     /// The open step's assignment, for the orphan remedy.
     open_assignment: Option<Uuid>,
     open_session: Option<Uuid>,
+    /// When a wait for a provider is over (ADR 0049): the workflow's
+    /// `retry_at_ms` or the team's `resume_at_ms`.
+    wake_at: Option<i64>,
 }
 
 fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -136,7 +141,17 @@ impl TaskService {
             let task = store::get_task(c, w.task_id)?;
             let team = w.definition == switchyard_tasks::organization::DEFINITION;
             let kind = if team { Kind::Team } else { Kind::Workflow };
-            let (status, reason, question, step_task, step_key, supervisor_session) = if team {
+            let (
+                status,
+                reason,
+                question,
+                step_task,
+                step_key,
+                supervisor_session,
+                wake_at,
+                spent_limit,
+                changed_at,
+            ) = if team {
                 let Some(rec) = org_store::find(c, w.task_id)? else { continue };
                 let state: switchyard_tasks::organization::OrgState =
                     serde_json::from_value(rec.state.clone())
@@ -152,14 +167,34 @@ impl TaskService {
                     ),
                     switchyard_tasks::organization::Activity::Idle => (None, None, None),
                 };
-                (rec.status.clone(), rec.reason.clone(), state.question_from.is_some(), step_task, key, sup)
+                (
+                    rec.status.clone(),
+                    rec.reason.clone(),
+                    state.question_from.is_some(),
+                    step_task,
+                    key,
+                    sup,
+                    state.resume_at_ms,
+                    state.spent_limit(),
+                    Some(rec.updated_at_ms),
+                )
             } else {
                 let state: switchyard_tasks::workflow::WorkflowState =
                     serde_json::from_value(w.state.clone())
                         .map_err(|e| StorageError::Corrupt(e.to_string()))?;
                 let question =
                     matches!(state.on_resume, Some(switchyard_tasks::workflow::Resume::Answer { .. }));
-                (w.status.clone(), w.reason.clone(), question, Some(w.task_id), w.step_key.clone(), None)
+                (
+                    w.status.clone(),
+                    w.reason.clone(),
+                    question,
+                    Some(w.task_id),
+                    w.step_key.clone(),
+                    None,
+                    state.retry_at_ms,
+                    None,
+                    None,
+                )
             };
             // The open step: its assignment and session (a team's worker or its checking supervisor).
             let mut open_step = None;
@@ -196,6 +231,13 @@ impl TaskService {
             let (resumes, waiting_since) =
                 resumes(c, w.task_id, kind, now - self.watchdog_limits.bounce_lookback_ms)?;
             let alive = open_session.is_some_and(|s| self.agents.is_attached(s));
+            // A team is idle since its record last changed, or since its open
+            // step's last activity; never while a wait is scheduled to end.
+            let scheduled = wake_at.is_some_and(|t| t > now);
+            let idle_since_ms = changed_at.filter(|_| !scheduled).map(|changed| match &open_step {
+                Some((_, since, last)) => changed.max(last.unwrap_or(*since)),
+                None => changed,
+            });
             out.push(Gathered {
                 task_id: w.task_id,
                 project_id: task.project_id,
@@ -214,9 +256,12 @@ impl TaskService {
                     }),
                     oldest_approval_ms: oldest_pending_approval(c, &sessions_of_task)?,
                     resumes,
+                    spent_limit,
+                    idle_since_ms,
                 },
                 open_assignment,
                 open_session,
+                wake_at,
             });
         }
         Ok(out)
@@ -236,6 +281,11 @@ impl TaskService {
         let mut seen = HashSet::new();
         for g in gathered {
             seen.insert(g.task_id);
+            // A wait for a provider is over (ADR 0049): the step or team continues.
+            if g.wake_at.is_some_and(|t| t <= now) {
+                self.wake(&g, now).await;
+                continue;
+            }
             // A team's goal check, when due (ADR 0046).
             if g.snapshot.kind == Kind::Team {
                 let id = g.task_id;
@@ -278,6 +328,28 @@ impl TaskService {
         }
     }
 
+    /// Continues work that waited for its provider's limit to reset.
+    async fn wake(&self, g: &Gathered, now: i64) {
+        let result = match g.snapshot.kind {
+            Kind::Workflow => {
+                self.apply_input(
+                    g.task_id,
+                    switchyard_tasks::workflow::Input::RetryDue { now_ms: now },
+                    None,
+                    "core".into(),
+                )
+                .await
+            }
+            Kind::Team => {
+                self.apply_org(g.task_id, switchyard_tasks::organization::Input::Tick { now_ms: now }, None)
+                    .await
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!(task = %g.task_id, ?err, "cannot continue work after its provider's wait");
+        }
+    }
+
     /// Performs a safe remedy once; returns what was done.
     async fn remedy(&self, g: &Gathered, remedy: &Remedy) -> Option<String> {
         match remedy {
@@ -301,6 +373,23 @@ impl TaskService {
                     Ok(_) => Some(format!("Ended {key}, whose agent was gone; resume to run it again.")),
                     Err(err) => {
                         tracing::warn!(?err, task = %g.task_id, "watchdog could not end an orphaned step");
+                        None
+                    }
+                }
+            }
+            Remedy::StopTeam(reason) => {
+                {
+                    let mut f = self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !f.stopped.insert(g.task_id) {
+                        return None;
+                    }
+                }
+                // The user's own Stop: the task and its open subtasks are
+                // cancelled; the workspace and branch stay for Start again.
+                match self.cancel_workflow(g.task_id, Some(reason.clone()), "watchdog".into()).await {
+                    Ok(_) => Some("Stopped the team; its workspace and branch are kept.".into()),
+                    Err(err) => {
+                        tracing::warn!(?err, task = %g.task_id, "watchdog could not stop an idle team");
                         None
                     }
                 }

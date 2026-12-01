@@ -268,6 +268,9 @@ pub(crate) async fn dispatch(conn: &Connection, method: &str, params: Value) -> 
             })
             .await
         }
+        methods::OrganizationsInstruct::NAME => {
+            typed::<methods::OrganizationsInstruct, _, _>(params, |p| organizations::instruct(state, p)).await
+        }
         methods::OrganizationsAnswer::NAME => {
             typed::<methods::OrganizationsAnswer, _, _>(params, |p| organizations::answer(state, p)).await
         }

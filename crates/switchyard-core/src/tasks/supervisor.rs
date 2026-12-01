@@ -230,7 +230,7 @@ impl TaskService {
             Ok(DomainEvent::AgentTurnCompleted { interrupted: false, result, success, reason, .. }) => {
                 // The turn's result repeats its final message: use it only when no message was streamed.
                 let text =
-                    self.supervision_text(session_id, after, e.seq, None).await.map_err(|e| e.message)?;
+                    self.supervision_text(session_id, after, e.seq, None).await.map_err(|e| e.message)?.0;
                 let text = if text.trim().is_empty() { result.unwrap_or_default() } else { text };
                 // A failed turn with nothing said (a usage limit, say): its reason, not "no block".
                 if !success && text.trim().is_empty() {

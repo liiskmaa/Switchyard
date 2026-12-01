@@ -58,6 +58,15 @@ use crate::handlers::errors;
 use crate::journal::{commit_checked, draft};
 use crate::state::wait_shutdown;
 
+// A supervisor's directive and a worker's report are parsed from journaled
+// agent text: the journal must keep the whole block plus a preface, or every
+// large plan is cut off and rejected (the stall of 2026-12-01).
+const _: () = assert!(
+    switchyard_tasks::organization::MAX_DIRECTIVE_BYTES + 8 * 1024
+        <= switchyard_agents::event::MAX_DURABLE_MESSAGE
+        && switchyard_tasks::MAX_REPORT_BYTES + 8 * 1024 <= switchyard_agents::event::MAX_DURABLE_MESSAGE
+);
+
 const WATCHED: [&str; 9] = [
     "agent.turn_completed",
     "agent.exited",
@@ -441,10 +450,14 @@ impl TaskService {
                 dead_ends_reported: Vec::new(),
                 scope_agreed: false,
                 turns_since_progress: 0,
+                supervision_turns_granted: 0,
                 goal: None,
                 goal_due: false,
                 last_goal_check_ms: 0,
                 supervision_failures: 0,
+                unavailable: Default::default(),
+                resume_at_ms: None,
+                auto_resumes: 0,
             };
             let workflow = WorkflowRecord {
                 task_id,
@@ -760,15 +773,17 @@ impl TaskService {
         Ok(())
     }
 
-    /// The assistant text of a supervision turn.
+    /// The assistant text of a supervision turn, and whether the journal cut
+    /// any of it to its bound (`MAX_DURABLE_MESSAGE`).
     pub(super) async fn supervision_text(
         &self,
         session_id: Uuid,
         after: i64,
         until: i64,
         result: Option<String>,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<(String, bool), ProtocolError> {
         let mut text = String::new();
+        let mut cut = false;
         let mut after = after;
         loop {
             let page = self
@@ -784,7 +799,8 @@ impl TaskService {
                 .map_err(|e| errors::internal("journal read failed", e))?;
             let full = page.len() == 500;
             for e in page.iter().filter(|e| e.seq < until) {
-                if let Ok(DomainEvent::AgentMessage { text: t, .. }) = e.decode() {
+                if let Ok(DomainEvent::AgentMessage { text: t, truncated, .. }) = e.decode() {
+                    cut |= truncated;
                     text.push_str(&t);
                     text.push_str("\n\n");
                 }
@@ -795,24 +811,36 @@ impl TaskService {
             }
         }
         if let Some(r) = result {
+            // The result carries no flag; at the bound it was cut.
+            cut |= r.len() + 4 > switchyard_agents::event::MAX_DURABLE_MESSAGE;
             text.push_str(&r);
         }
-        Ok(text)
+        Ok((text, cut))
     }
 
     /// Turns a supervisor's text into a decision input: the parsed directive,
     /// Core's provider/model choice for every requested agent, ids for new
     /// agents and tasks, and the review gate before delivery.
-    async fn supervised_input(&self, rec: &OrgRecord, state: &OrgState, agent: &str, text: &str) -> Input {
+    async fn supervised_input(
+        &self,
+        rec: &OrgRecord,
+        state: &OrgState,
+        agent: &str,
+        text: &str,
+        cut_off: bool,
+    ) -> Input {
         let now = now_ms();
-        let mut directive = org::parse_directive(text).map_err(|e| e.to_string());
+        let mut directive = org::parse_reply(text, cut_off).map_err(|e| e.to_string());
         let mut selections = BTreeMap::new();
         let mut new_ids = BTreeMap::new();
         if let Ok(d) = &directive {
             let project = rec.project_id;
             let settings =
                 self.storage.call(move |c| settings_of(c, project)).await.map(|s| s.0).unwrap_or_default();
-            let profiles = profiles::profiles(&self.catalogs().await, &settings.estimates);
+            let mut profiles = profiles::profiles(&self.catalogs().await, &settings.estimates);
+            // A provider that is out is never chosen for new work.
+            let now = now_ms();
+            profiles.retain(|p| state.outage(p.provider.as_str(), now).is_none());
             let coder = state
                 .agents
                 .iter()
@@ -981,11 +1009,15 @@ impl TaskService {
                 }
                 let input = match &event {
                     DomainEvent::AgentTurnCompleted {
-                        interrupted: false, success: false, reason, ..
+                        interrupted: false,
+                        success: false,
+                        reason,
+                        failure,
+                        ..
                     } if !self
                         .supervision_text(session, state.turn_after_seq, seq, result.clone())
                         .await
-                        .is_ok_and(|t| t.contains(org::FENCE)) =>
+                        .is_ok_and(|(t, _)| t.contains(org::FENCE)) =>
                     {
                         // The turn failed before it decided anything (a usage limit, an
                         // API error): not a badly written directive.
@@ -993,14 +1025,21 @@ impl TaskService {
                             .as_deref()
                             .map(|r| r.trim_start_matches("failed: ").to_owned())
                             .unwrap_or_else(|| "no reason given".into());
+                        // What the provider said (ADR 0049): a limit to wait for, or
+                        // what only the user can fix.
+                        let setback = match failure {
+                            Some(f) => self.setback_for(session, f).await,
+                            None => None,
+                        };
                         Input::SupervisionFailed {
                             agent: checkpoint.supervisor.clone(),
                             reason: why,
                             now_ms: now_ms(),
+                            setback,
                         }
                     }
                     DomainEvent::AgentTurnCompleted { interrupted: false, .. } => {
-                        let text =
+                        let (text, cut_off) =
                             match self.supervision_text(session, state.turn_after_seq, seq, result).await {
                                 Ok(t) => t,
                                 Err(err) => {
@@ -1019,7 +1058,7 @@ impl TaskService {
                                 )
                                 .await;
                         }
-                        self.supervised_input(&rec, &state, &checkpoint.supervisor, &text).await
+                        self.supervised_input(&rec, &state, &checkpoint.supervisor, &text, cut_off).await
                     }
                     DomainEvent::AgentTurnCompleted { .. } => {
                         Input::Interrupted { reason: "the supervision turn was interrupted".into() }
@@ -1127,6 +1166,12 @@ impl TaskService {
                     }
                     "reported" => WorkerOutcome::Delivered { summary },
                     "cancelled" if interrupting => WorkerOutcome::Interrupted { reason: outcome },
+                    // The turn failed before the agent could report (`reactor.rs::on_turn`):
+                    // its provider, not a round of work.
+                    _ if outcome.starts_with(super::reactor::TURN_FAILED) => WorkerOutcome::TurnFailed {
+                        reason: outcome.clone(),
+                        setback: self.setback_of(&a).await,
+                    },
                     _ => WorkerOutcome::Failed { reason: outcome },
                 };
                 let evidence = self.evidence(&rec, &state, &t.key).await;
@@ -1409,6 +1454,20 @@ impl TaskService {
         self.organization(task_id).await
     }
 
+    /// The user's message to the lead supervisor (a stopped team continues with it).
+    pub async fn instruct_organization(
+        &self,
+        task_id: Uuid,
+        text: String,
+    ) -> Result<Option<OrganizationInfo>, ProtocolError> {
+        let text = text.trim().to_owned();
+        if text.is_empty() || text.chars().count() > 4000 {
+            return Err(invalid_params("the message must be 1 to 4000 characters"));
+        }
+        self.org_operator(task_id, Input::Instruct { text, now_ms: now_ms() }).await?;
+        self.organization(task_id).await
+    }
+
     pub async fn organization(&self, task_id: Uuid) -> Result<Option<OrganizationInfo>, ProtocolError> {
         let found = self
             .storage
@@ -1499,7 +1558,7 @@ fn info(
         limits: serde_json::to_value(&s.limits).unwrap_or(Value::Null),
         usage: OrgUsage {
             supervision_turns: s.supervision_turns,
-            max_supervision_turns: s.limits.max_supervision_turns,
+            max_supervision_turns: s.supervision_turn_budget(),
             agents: s.agents.len() as u32,
             max_agents: s.limits.max_agents,
             tasks: s.tasks.len() as u32,

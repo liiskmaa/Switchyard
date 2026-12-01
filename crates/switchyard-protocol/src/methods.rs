@@ -1211,6 +1211,16 @@ pub struct OrganizationsAnswerParams {
 
 method!(OrganizationsAnswer, "organizations.answer", OrganizationsAnswerParams, OrganizationsGetResult);
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsInstructParams {
+    pub task_id: Uuid,
+    /// The user's message to the lead supervisor.
+    pub text: String,
+}
+
+method!(OrganizationsInstruct, "organizations.instruct", OrganizationsInstructParams, OrganizationsGetResult);
+
 /// The user's decision on work proposed outside the agreed scope (ADR 0046).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

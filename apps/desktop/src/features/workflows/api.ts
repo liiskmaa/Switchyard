@@ -49,6 +49,8 @@ export const decideScope = (taskId: string, key: string, approve: boolean) =>
   coreRequest("organizations.decide_scope", { task_id: taskId, key, approve });
 export const answerOrganization = (taskId: string, text: string) =>
   coreRequest("organizations.answer", { task_id: taskId, text });
+export const instructOrganization = (taskId: string, text: string) =>
+  coreRequest("organizations.instruct", { task_id: taskId, text });
 export const orgSettings = (projectId: string) => coreRequest("organizations.settings", { project_id: projectId });
 export const saveOrgSettings = (
   projectId: string,

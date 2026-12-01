@@ -910,3 +910,5 @@ details.advanced > summary { cursor: pointer; color: var(--muted); font-size: 13
 .goal-off { color: var(--error, var(--warn)); }
 .lineage { margin: 0 0 8px; }
 .start-choice { border: 0; padding: 0; margin: 8px 0; display: grid; gap: 4px; }
+.ws-open { display: grid; gap: 6px; margin: 8px 0; }
+.ws-open select.input { width: auto; }

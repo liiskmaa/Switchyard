@@ -307,6 +307,7 @@ impl Fake {
                 tools: Vec::new(),
                 text: "Nothing more to do.".into(),
                 fail: None,
+                api_error: None,
                 crash: false,
             });
             for tool in &step.tools {

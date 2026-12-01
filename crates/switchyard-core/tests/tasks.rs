@@ -261,6 +261,30 @@ async fn dependencies_block_tasks_and_cycles_are_refused() {
 /// Claude investigates, Codex implements (the operator approves its patch),
 /// Claude reviews and asks for changes, Codex fixes them in the same thread,
 /// Claude approves, the operator completes, and the dependent task becomes ready.
+/// A whole project prompt fits in a task description and reaches the agent
+/// intact (the old 20 000-byte bound refused it).
+#[tokio::test]
+async fn a_whole_project_prompt_is_a_valid_description() {
+    let f = fixture().await;
+    let spec = json!({ "investigate": { "report": { "type": "findings", "summary": "Read it all." } } });
+    // ~400 KB with multi-byte text, plus the fakes' scenario marker.
+    let prompt = format!("{}\n{}", "Projekti nõuded: kõik ekraanid ja voogud. ".repeat(9_000), script(spec));
+    assert!(prompt.len() > 300_000);
+    let task =
+        f.client.call::<TasksCreate>(create_params(&f, "Build the project", &prompt)).await.unwrap().task;
+    assert_eq!(task.description.as_deref(), Some(prompt.as_str()));
+
+    assign(&f, task.id, Role::Investigate, "claude_code").await;
+    let d = wait_status(&f, task.id, TaskStatus::AwaitingReview).await;
+    let ctx = d.assignments[0].context.as_ref().unwrap();
+    assert_eq!(ctx["description"].as_str(), Some(prompt.as_str()));
+
+    // Over the bound is still refused, by name.
+    let huge = "x".repeat(1024 * 1024 + 1);
+    let err = f.client.call::<TasksCreate>(create_params(&f, "Too long", &huge)).await.unwrap_err();
+    assert!(format!("{err:?}").contains("description exceeds 1 MiB"), "{err:?}");
+}
+
 #[tokio::test]
 async fn investigate_implement_review_loop_across_providers() {
     let f = fixture().await;

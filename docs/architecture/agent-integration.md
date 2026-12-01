@@ -100,12 +100,30 @@ Examples are abbreviated, verbatim shapes from the fixtures.
   the session total and `turn_cost_usd` is the turn's cost, absent when unreported.
 - `assistant` lines carry **one content block each** (thinking, text or tool_use). The text is
   complete, so Switchyard journals it once as `agent.message` and does not journal each delta.
-- Other message types seen and ignored: `system/status`, `system/thinking_tokens` and
-  `rate_limit_event`. `stream_event` covers `message_start`, `content_block_start`,
+- Other message types seen and ignored: `system/status` and `system/thinking_tokens`.
+  `stream_event` covers `message_start`, `content_block_start`,
   `content_block_delta` (`text_delta`, `thinking_delta` and `input_json_delta`),
   `content_block_stop`, `message_delta` and `message_stop`.
 - Parsing is lenient: unknown types and fields are ignored, malformed lines become `agent.warning`,
   and oversized lines (over 16 MiB) are discarded without losing alignment with the stream.
+- **Limits and API errors (ADR 0049).** The shapes below come from the 2.1.332 SDK schema bundled in
+  the CLI. Only `{"status":"allowed"}` has been recorded live; a `rejected` event has not been
+  recorded yet.
+  - `rate_limit_event {rate_limit_info: {status: allowed|allowed_warning|rejected, resetsAt (Unix s),
+    rateLimitType: five_hour|seven_day|seven_day_opus|seven_day_sonnet|overage|…}}` arrives when the
+    account's unified (subscription) limit changes. `allowed_warning` and `rejected` each become one
+    `agent.warning`.
+  - An API error ends the turn with an `assistant` message whose `error` is the kind
+    (`rate_limit`, `authentication_failed`, `billing_error`, `overloaded`, `server_error`,
+    `model_not_found`, …) and whose text is the CLI's explanation ("You've hit your limit · resets
+    3pm"). The `result` follows with `is_error: true`, `api_error_status` (HTTP status) and sometimes
+    the finer `api_error` (`usage_limit_reached`, `connection_failed`, …).
+  - The parser turns this into the turn's `failure`: a usage limit with the window's reset when the
+    unified limit is `rejected`. Text is classified only as a fallback, and never `terminal_reason`.
+- **Plan and billing.** Switchyard does not choose between subscription and API billing. The CLI uses
+  its own login: the claude.ai subscription in the keychain (`apiKeySource: "none"`, usage counts
+  against the plan's five-hour and weekly limits), or `ANTHROPIC_API_KEY` / Bedrock / Vertex from the
+  environment Core starts in (billed per token).
 
 ### 1.4 Permission mechanism (why stdio, not an MCP prompt tool)
 

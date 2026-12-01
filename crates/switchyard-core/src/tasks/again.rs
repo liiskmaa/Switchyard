@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::TaskService;
 use crate::handlers::errors;
 
-const MAX_DESCRIPTION: usize = 20_000;
+use super::MAX_DESCRIPTION;
 
 impl TaskService {
     /// Cancels a task whose workflow ended, and its open subtasks.
@@ -242,5 +242,6 @@ fn describe(task: &store::TaskRecord, state: Option<&OrgState>, kept: bool) -> S
     } else if let Some(f) = &task.failure {
         d.push_str(&format!("\n\nWhere it stopped: {f}"));
     }
-    d.chars().take(MAX_DESCRIPTION).collect()
+    // Bounded in bytes, as `validate_description` checks.
+    super::bounded(&d, MAX_DESCRIPTION)
 }

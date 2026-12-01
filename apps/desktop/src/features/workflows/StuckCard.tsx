@@ -55,7 +55,10 @@ export function StuckCard({ item, onChanged }: { item: StuckItem; onChanged: () 
         {item.code === "resume_bounces" || item.code === "silent_agent" ? (
           <Button onClick={askSupervisor}>Ask the supervisor</Button>
         ) : null}
-        {item.code === "resume_bounces" ? (
+        {item.code === "limit_reached" ? (
+          <Button onClick={() => navigate("projects", { projectId: item.project_id })}>Open the team settings</Button>
+        ) : null}
+        {item.code === "resume_bounces" || item.code === "limit_reached" ? (
           <Button variant="ghost" disabled={busy} onClick={stop}>
             Stop the {item.kind === "team" ? "team" : "workflow"}
           </Button>

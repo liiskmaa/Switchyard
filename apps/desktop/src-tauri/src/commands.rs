@@ -29,8 +29,8 @@ use switchyard_protocol::methods::{
     IntegrationsSetSettings, IntegrationsSettings, IntegrationsUpdateFromTarget, IntegrationsValidate,
 };
 use switchyard_protocol::methods::{
-    OrganizationsAnswer, OrganizationsDecideScope, OrganizationsGet, OrganizationsSetSettings,
-    OrganizationsSettings,
+    OrganizationsAnswer, OrganizationsDecideScope, OrganizationsGet, OrganizationsInstruct,
+    OrganizationsSetSettings, OrganizationsSettings,
 };
 use switchyard_protocol::methods::{ShutdownParams, SystemShutdown};
 use switchyard_protocol::methods::{
@@ -134,6 +134,7 @@ const ALLOWED_METHODS: &[&str] = &[
     WorkflowsRequestCorrection::NAME,
     OrganizationsGet::NAME,
     OrganizationsAnswer::NAME,
+    OrganizationsInstruct::NAME,
     OrganizationsSettings::NAME,
     OrganizationsSetSettings::NAME,
 ];
@@ -148,7 +149,7 @@ pub struct CommandError {
 }
 
 impl CommandError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self { code: code.into(), message: message.into(), data: None }
     }
 }

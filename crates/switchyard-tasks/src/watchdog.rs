@@ -26,6 +26,8 @@ pub struct Limits {
     pub approval_wait_ms: i64,
     /// A question to the operator this old gets a reminder.
     pub question_wait_ms: i64,
+    /// A team idle this long (waiting, or with nothing running) is stopped.
+    pub idle_team_ms: i64,
 }
 
 impl Default for Limits {
@@ -38,6 +40,7 @@ impl Default for Limits {
             silent_ms: 20 * 60_000,
             approval_wait_ms: 10 * 60_000,
             question_wait_ms: 30 * 60_000,
+            idle_team_ms: 48 * 3_600_000,
         }
     }
 }
@@ -87,6 +90,12 @@ pub struct Snapshot {
     pub oldest_approval_ms: Option<i64>,
     /// Recent resumes, oldest first.
     pub resumes: Vec<Resume>,
+    /// A spent limit only the operator can lift (a team's cost, tokens or
+    /// supervision turns; Resume grants more turns): no agent can act on it.
+    pub spent_limit: Option<String>,
+    /// Since when the work has not changed (its record's last update), when
+    /// nothing runs and nothing is scheduled to continue it.
+    pub idle_since_ms: Option<i64>,
 }
 
 /// Why the work is stuck.
@@ -94,6 +103,10 @@ pub struct Snapshot {
 #[serde(rename_all = "snake_case")]
 pub enum Code {
     ResumeBounces,
+    /// Resume bounces off a limit only the operator can raise.
+    LimitReached,
+    /// A team idle past its lifespan: Switchyard stops it.
+    IdleTeam,
     OrphanedStep,
     SilentAgent,
     ApprovalWaiting,
@@ -104,6 +117,8 @@ impl Code {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ResumeBounces => "resume_bounces",
+            Self::LimitReached => "limit_reached",
+            Self::IdleTeam => "idle_team",
             Self::OrphanedStep => "orphaned_step",
             Self::SilentAgent => "silent_agent",
             Self::ApprovalWaiting => "approval_waiting",
@@ -122,6 +137,10 @@ pub enum Remedy {
     /// A workflow step whose session is gone: treat it as interrupted, so
     /// Resume runs it again (the same as after a Core restart).
     InterruptStep(String),
+    /// A team idle past its lifespan: stop it as the user's Stop would (the
+    /// task and its open subtasks are cancelled; the workspace and branch stay
+    /// for Start again). Never deletes anything.
+    StopTeam(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +160,26 @@ fn minutes(ms: i64) -> i64 {
 
 /// The most important reason the task is stuck now, if it is.
 pub fn check(s: &Snapshot, now_ms: i64, l: &Limits) -> Option<Stuck> {
+    // 0. A team that has sat idle for its whole lifespan: whatever it waits
+    // for, nobody came back to it.
+    if s.kind == Kind::Team
+        && let Some(since) = s.idle_since_ms
+        && now_ms - since >= l.idle_team_ms
+    {
+        let hours = (now_ms - since) / 3_600_000;
+        let why = format!("idle for {hours} h (the team lifespan is {} h)", l.idle_team_ms / 3_600_000);
+        return Some(Stuck {
+            code: Code::IdleTeam,
+            title: format!("The team was {why}"),
+            detail: format!(
+                "Nothing happened in this team for {hours} hours{}. Switchyard stops it; its workspace and branch \
+                 stay, so Start again can continue from its work.",
+                s.reason.as_deref().map(|r| format!(" (it waited: \u{201c}{r}\u{201d})")).unwrap_or_default()
+            ),
+            since_ms: since,
+            remedy: Remedy::StopTeam(format!("stopped by Switchyard: {why}")),
+        });
+    }
     // 1. A step whose agent is gone: nothing will ever report.
     if let Some(step) = &s.open_step
         && s.status == "running"
@@ -185,6 +224,20 @@ pub fn check(s: &Snapshot, now_ms: i64, l: &Limits) -> Option<Stuck> {
         let same = bounces.iter().filter(|(_, why)| why == reason).count();
         if same >= l.bounces {
             let first = recent.first().map_or(now_ms, |r| r.at_ms);
+            // Only the operator can lift a spent limit: handing it to the lead
+            // would need a turn the team does not have.
+            if let Some(limit) = &s.spent_limit {
+                return Some(Stuck {
+                    code: Code::LimitReached,
+                    title: "The team's limit is used up".into(),
+                    detail: format!(
+                        "Resuming {same} times changed nothing: \u{201c}{limit}\u{201d} Only you can lift this: raise \
+                         the limit in the project's team settings, then resume, or stop the team."
+                    ),
+                    since_ms: first,
+                    remedy: Remedy::None,
+                });
+            }
             let (detail, remedy) = match s.kind {
                 Kind::Team => (
                     format!(
@@ -275,11 +328,46 @@ mod tests {
             open_step: None,
             oldest_approval_ms: None,
             resumes: vec![],
+            spent_limit: None,
+            idle_since_ms: None,
         }
     }
 
     fn bounce(at: i64, reason: &str) -> Resume {
         Resume { at_ms: at, waiting_again: Some((at + 500, reason.into())) }
+    }
+
+    #[test]
+    fn a_team_idle_past_its_lifespan_is_stopped_but_a_workflow_is_not() {
+        let l = Limits::default();
+        let mut s = base(Kind::Team, "waiting");
+        s.reason = Some("waiting for your answer".into());
+        s.idle_since_ms = Some(NOW - l.idle_team_ms + 60_000);
+        assert_eq!(check(&s, NOW, &l), None, "47 h 59 min is not yet");
+        s.idle_since_ms = Some(NOW - l.idle_team_ms);
+        let st = check(&s, NOW, &l).unwrap();
+        assert_eq!(st.code, Code::IdleTeam);
+        assert!(matches!(st.remedy, Remedy::StopTeam(_)));
+        assert!(st.detail.contains("workspace and branch"), "{}", st.detail);
+        s.kind = Kind::Workflow;
+        assert_ne!(check(&s, NOW, &l).map(|x| x.code), Some(Code::IdleTeam));
+    }
+
+    /// The real case of 2026-11-30: a team out of supervision turns was
+    /// "handed to the lead", which needs the very turn it did not have. (Resume
+    /// now grants more turns; a spent cost limit still bounces like that.)
+    #[test]
+    fn a_spent_limit_goes_to_the_operator_never_to_the_lead() {
+        let why =
+            "the organization reached its cost limit ($5.00). Raise it in the project settings to continue.";
+        let mut s = base(Kind::Team, "waiting");
+        s.reason = Some(why.into());
+        s.spent_limit = Some(why.into());
+        s.resumes = vec![bounce(NOW - 60_000, why), bounce(NOW - 30_000, why)];
+        let st = check(&s, NOW, &Limits::default()).unwrap();
+        assert_eq!(st.code, Code::LimitReached);
+        assert_eq!(st.remedy, Remedy::None);
+        assert!(st.detail.contains("raise the limit"), "{}", st.detail);
     }
 
     #[test]

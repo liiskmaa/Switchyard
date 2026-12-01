@@ -12,6 +12,8 @@
 //!   work afresh under a new key);
 //! - work the user cancelled: start it again under `<key>-again` (and what
 //!   waited for it), from PLAN's definition;
+//! - work whose agent's provider is out: reassign it to PLAN's optional
+//!   `backup` agent (added on first use);
 //! - everything accepted: done.
 //!
 //! It only reads the prompt Core rendered, as a real supervisor would.
@@ -20,6 +22,7 @@ use serde_json::{Value, json};
 
 struct Task {
     key: String,
+    owner: String,
     state: String,
     corrections: u32,
 }
@@ -40,6 +43,7 @@ fn tasks(prompt: &str) -> Vec<Task> {
             let parts: Vec<&str> = inner[..inner.find(')')?].split(", ").collect();
             Some(Task {
                 key: parts.first()?.to_string(),
+                owner: parts.get(2)?.trim_start_matches("owner ").to_string(),
                 state: parts.get(3)?.to_string(),
                 corrections: parts
                     .iter()
@@ -73,7 +77,11 @@ pub fn decide(prompt: &str, plan: &Value) -> String {
     let all = tasks(prompt);
     let sub: Vec<&Task> = all.iter().filter(|t| t.key != "objective").collect();
     if sub.is_empty() {
-        return block(plan);
+        let mut first = plan.clone();
+        if let Some(m) = first.as_object_mut() {
+            m.remove("backup");
+        }
+        return block(&first);
     }
     let items: Vec<&str> = section(prompt, "What needs your attention now").lines().collect();
     let answered = items.iter().any(|i| i.contains("The user answered"));
@@ -81,6 +89,7 @@ pub fn decide(prompt: &str, plan: &Value) -> String {
     let mut assessments = Vec::new();
     let mut new_tasks = Vec::new();
     let mut escalate = None;
+    let mut agents = Vec::new();
     // Tasks to run again under a new key (cancelled by the user, or given up on).
     let mut redo: Vec<String> = sub
         .iter()
@@ -101,7 +110,19 @@ pub fn decide(prompt: &str, plan: &Value) -> String {
         ]
         .iter()
         .any(|b| item.contains(b));
-        if !bad {
+        // Its provider is out: hand the task to PLAN's `backup` agent (on another provider).
+        let backup = plan.get("backup").filter(|b| b["key"].as_str() != Some(t.owner.as_str()));
+        if (item.contains("could not run") || item.contains("is out"))
+            && let Some(b) = backup
+        {
+            if !prompt.contains(&format!("(key {},", b["key"].as_str().unwrap_or_default())) {
+                agents.push(b.clone());
+            }
+            assessments.push(json!({ "task": t.key, "verdict": "reassign", "to": b["key"],
+                "instructions": "The first agent's provider is out; do the task." }));
+            continue;
+        }
+        if !bad && !item.contains("could not run") && !item.contains("is out") {
             assessments.push(json!({ "task": t.key, "verdict": "accept", "evidence": "Read the changes." }));
         } else if t.corrections < 2 {
             assessments.push(json!({ "task": t.key, "verdict": "correct",
@@ -112,7 +133,7 @@ pub fn decide(prompt: &str, plan: &Value) -> String {
             redo.push(t.key.clone());
         } else {
             escalate = Some(json!({ "to": "user",
-                "question": format!("Task {} keeps failing after 2 corrections: start it afresh?", t.key) }));
+                "question": format!("Task {} keeps failing after 2 corrections ({item}): start it afresh?", t.key) }));
         }
     }
     // Work waiting for redone work waits for its new version instead.
@@ -152,9 +173,8 @@ pub fn decide(prompt: &str, plan: &Value) -> String {
         return block(&json!({ "summary": "A task keeps failing.", "escalate": e }));
     }
     if !assessments.is_empty() || !new_tasks.is_empty() {
-        return block(
-            &json!({ "summary": "Assessed the reported work.", "assessments": assessments, "tasks": new_tasks }),
-        );
+        return block(&json!({ "summary": "Assessed the reported work.", "agents": agents,
+            "assessments": assessments, "tasks": new_tasks }));
     }
     let open = sub.iter().any(|t| !matches!(t.state.as_str(), "accepted" | "cancelled"));
     if !open {

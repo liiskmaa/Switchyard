@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::event::{
     AdapterOutput, AgentEvent, LiveChunk, LiveKind, PermissionRequest, TokenUsage, ToolOutcome, truncate,
 };
+use crate::failure;
 use crate::model::PermissionDecision;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -321,6 +322,13 @@ impl Protocol {
             return;
         };
         let error = msg.get("error").map(|e| str_of(e, "message").unwrap_or("unknown error").to_owned());
+        // The error's code (Gemini passes the HTTP status, e.g. 429 for a quota)
+        // and its data (Google's explanation, with the retry delay).
+        let error_code = msg.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64);
+        let error_data = msg.get("error").and_then(|e| e.get("data")).map(|d| match d {
+            Value::String(t) => t.clone(),
+            other => other.to_string(),
+        });
         let result = msg.get("result").unwrap_or(&Value::Null);
         match kind {
             Own::Initialize => {
@@ -453,6 +461,15 @@ impl Protocol {
                     usage,
                     num_turns: None,
                     result_text: (!text.is_empty()).then(|| text.to_owned()),
+                    failure: error.as_ref().map(|e| {
+                        let full = match &error_data {
+                            Some(d) => format!("{e} {d}"),
+                            None => e.clone(),
+                        };
+                        let mut f = failure::from_text(&full, error_code.filter(|c| (400..600).contains(c)));
+                        f.message = truncate(e, failure::MAX_FAILURE_MESSAGE).0;
+                        f
+                    }),
                 });
                 if self.phase == Phase::Ready
                     && let Some(text) = self.queue.pop_front()
@@ -469,7 +486,7 @@ impl Protocol {
             let text = std::mem::take(&mut turn.message);
             if !text.trim().is_empty() {
                 step.live(LiveKind::MessageStop, "");
-                let (t, cut) = truncate(&text, 64 * 1024);
+                let (t, cut) = truncate(&text, crate::event::MAX_DURABLE_MESSAGE);
                 step.event(AgentEvent::Message { message_id: None, text: t, truncated: cut });
             }
         }
@@ -478,7 +495,7 @@ impl Protocol {
     fn flush_message_of(&self, turn: &Turn, step: &mut Step) {
         if !turn.message.trim().is_empty() {
             step.live(LiveKind::MessageStop, "");
-            let (t, cut) = truncate(&turn.message, 64 * 1024);
+            let (t, cut) = truncate(&turn.message, crate::event::MAX_DURABLE_MESSAGE);
             step.event(AgentEvent::Message { message_id: None, text: t, truncated: cut });
         }
     }
@@ -822,5 +839,40 @@ mod tests {
         assert_eq!(i.writes[1]["result"]["outcome"]["outcome"], "cancelled");
         assert_eq!(i.outputs, vec![AdapterOutput::PermissionCancelled { native_request_id: key.clone() }]);
         assert!(p.decide(&key, &PermissionDecision::Allow).is_err(), "answered once");
+    }
+
+    #[test]
+    fn a_quota_error_fails_the_turn_as_a_usage_limit_with_its_delay() {
+        let text = std::fs::read_to_string(format!("{FIXTURES}/ask_all.stdout.jsonl")).unwrap();
+        let mut p = Protocol::new(SessionMode::New, "/workspace/demo", Some("gemini-api-key".into()), "test");
+        p.start();
+        for line in text.lines() {
+            p.ingest(line.as_bytes());
+            if p.session_id().is_some() {
+                break;
+            }
+        }
+        let prompt = p.send_user_message("go".into());
+        let id = prompt.writes[0]["id"].clone();
+        let step = p.ingest(
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": 429,
+                "message": "You exceeded your current quota, please check your plan and billing details.",
+                "data": {"retryDelay": "41s"}}})
+            .to_string()
+            .as_bytes(),
+        );
+        let f = step
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                AdapterOutput::Event(AgentEvent::TurnFinished { success: false, failure, .. }) => {
+                    failure.clone()
+                }
+                _ => None,
+            })
+            .expect("a failed turn with a failure");
+        assert_eq!(f.kind, crate::event::FailureKind::UsageLimit);
+        assert_eq!(f.retry_after_ms, Some(41_000));
+        assert!(f.message.starts_with("You exceeded your current quota"));
     }
 }

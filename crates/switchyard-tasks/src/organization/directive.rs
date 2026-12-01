@@ -13,11 +13,14 @@ use serde_json::Value;
 use super::{AgentKind, ContextKind, ContextStatus, WorkKind};
 
 /// Largest directive accepted (the fenced block's JSON). Agent text is
-/// journaled up to 8 KiB per message, so this leaves room for a short preface.
-pub const MAX_DIRECTIVE_BYTES: usize = 6 * 1024;
+/// journaled up to 64 KiB per message (`MAX_DURABLE_MESSAGE`), so this leaves
+/// room for a preface. It must hold a full plan (12 agents, 12 tasks with real
+/// descriptions and criteria) for a large objective: a 6 KiB bound rejected
+/// ordinary five-agent plans in real use (2026-12-01).
+pub const MAX_DIRECTIVE_BYTES: usize = 48 * 1024;
 pub const FENCE: &str = "```switchyard-org";
 const MAX_ITEMS: usize = 12;
-const MAX_TEXT: usize = 2000;
+const MAX_TEXT: usize = 8000;
 const MAX_KEY: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,8 +176,19 @@ pub enum DirectiveError {
     Missing,
     #[error("the switchyard-org block is not closed")]
     Unterminated,
-    #[error("the directive is larger than {MAX_DIRECTIVE_BYTES} bytes")]
+    #[error(
+        "the directive is larger than {MAX_DIRECTIVE_BYTES} bytes: shorten descriptions and acceptance \
+         criteria, and give whole areas to a coordination task whose supervisor breaks them down"
+    )]
     TooLarge,
+    /// The message was longer than Switchyard keeps, so the block (or its end)
+    /// was cut off: no fence is wrong, the reply is too long.
+    #[error(
+        "your message was cut off before the block ended (it was longer than Switchyard keeps): put at most a \
+         few lines before the block and keep its JSON under {MAX_DIRECTIVE_BYTES} bytes (shorter descriptions \
+         and acceptance criteria; whole areas as coordination tasks)"
+    )]
+    CutOff,
     #[error("the directive is not valid: {0}")]
     Invalid(String),
 }
@@ -215,6 +229,16 @@ fn text(field: &str, s: &str, max: usize) -> Result<(), DirectiveError> {
     Ok(())
 }
 
+/// [`parse_directive`] for a reply whose text was cut to the journal's bound
+/// (`cut_off`): a missing or unclosed block then means "too long", not a
+/// broken fence.
+pub fn parse_reply(text: &str, cut_off: bool) -> Result<Directive, DirectiveError> {
+    match parse_directive(text) {
+        Err(DirectiveError::Unterminated | DirectiveError::Missing) if cut_off => Err(DirectiveError::CutOff),
+        r => r,
+    }
+}
+
 /// Finds the last `switchyard-org` block in `text` and validates its shape.
 /// Whether it fits the organization is decided by [`super::decide`].
 pub fn parse_directive(text_in: &str) -> Result<Directive, DirectiveError> {
@@ -222,7 +246,14 @@ pub fn parse_directive(text_in: &str) -> Result<Directive, DirectiveError> {
     let after = &text_in[start + FENCE.len()..];
     let body_start = after.find('\n').ok_or(DirectiveError::Unterminated)? + 1;
     let body = &after[body_start..];
-    let end = body.find("```").ok_or(DirectiveError::Unterminated)?;
+    let Some(end) = body.find("```") else {
+        // An open block already past the bound is too large, closed or not.
+        return Err(if body.trim_end().len() > MAX_DIRECTIVE_BYTES {
+            DirectiveError::TooLarge
+        } else {
+            DirectiveError::Unterminated
+        });
+    };
     let json = body[..end].trim();
     if json.len() > MAX_DIRECTIVE_BYTES {
         return Err(DirectiveError::TooLarge);
@@ -373,6 +404,12 @@ mod tests {
         assert!(d.done && d.summary == "second");
         assert_eq!(parse_directive("no block"), Err(DirectiveError::Missing));
         assert_eq!(parse_directive("```switchyard-org\n{}"), Err(DirectiveError::Unterminated));
+        assert_eq!(parse_reply("```switchyard-org\n{}", true), Err(DirectiveError::CutOff));
+        assert_eq!(parse_reply("no block (the rest was cut)", true), Err(DirectiveError::CutOff));
+        assert_eq!(parse_reply("no block", false), Err(DirectiveError::Missing));
+        // An open block past the bound: too large, whether or not it was cut.
+        let open = format!("```switchyard-org\n{{\"summary\": \"{}", "x".repeat(MAX_DIRECTIVE_BYTES));
+        assert_eq!(parse_directive(&open), Err(DirectiveError::TooLarge));
         for bad in [
             r#"{"summary": ""}"#,
             r#"{"summary": "x", "agents": [{"key": "Bad Key", "title": "t", "kind": "specialist", "responsibility": "r"}]}"#,
@@ -391,6 +428,32 @@ mod tests {
         }
         let big = format!(r#"{{"summary": "{}"}}"#, "x".repeat(MAX_DIRECTIVE_BYTES));
         assert_eq!(parse_directive(&block(&big)), Err(DirectiveError::TooLarge));
+    }
+
+    /// The real stall of 2026-12-01: a five-agent plan for an audit was about
+    /// 8.7 KB and was rejected as too large three times. A full plan (12
+    /// agents, 12 tasks with real descriptions and criteria) must fit.
+    #[test]
+    fn a_full_plan_for_a_large_objective_fits() {
+        let para =
+            "Confirm in the migrations, not only the docs, that the invariant is enforced. ".repeat(12);
+        let agents: Vec<Value> = (0..12)
+            .map(|i| {
+                serde_json::json!({"key": format!("agent-{i}"), "title": "Reviewer", "kind": "specialist",
+                    "responsibility": para, "scope": ["src/", "db/migrations/"], "capabilities": ["review"]})
+            })
+            .collect();
+        let tasks: Vec<Value> = (0..12)
+            .map(|i| {
+                serde_json::json!({"key": format!("task-{i}"), "title": "Audit one area", "description": para,
+                    "work": "investigation", "owner": format!("agent-{i}"),
+                    "acceptance": ["every claim cites a file and line", "open questions are listed"]})
+            })
+            .collect();
+        let json = serde_json::json!({"summary": para, "agents": agents, "tasks": tasks}).to_string();
+        assert!(json.len() > 20 * 1024 && json.len() < MAX_DIRECTIVE_BYTES, "{}", json.len());
+        let d = parse_directive(&format!("A short preface.\n\n{}", block(&json))).unwrap();
+        assert_eq!((d.agents.len(), d.tasks.len()), (12, 12));
     }
 
     #[test]

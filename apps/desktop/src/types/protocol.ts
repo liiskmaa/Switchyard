@@ -700,6 +700,8 @@ export interface WorkflowInfo {
   continues_task_id?: Uuid | null;
   /** The task that took over this one's workspace and work. */
   continued_by_task_id?: Uuid | null;
+  /** While it waits for its provider (a usage limit's reset; ADR 0049): when the step runs again or the team continues by itself. */
+  retry_at_ms?: number | null;
 }
 
 // --- agent organizations (M8.3) ---------------------------------------------------
@@ -1340,6 +1342,7 @@ export interface IntegrationMethods {
     result: { organization: OrganizationInfo | null };
   };
   "organizations.answer": { params: { task_id: Uuid; text: string }; result: { organization: OrganizationInfo | null } };
+  "organizations.instruct": { params: { task_id: Uuid; text: string }; result: { organization: OrganizationInfo | null } };
   "organizations.settings": { params: { project_id: Uuid }; result: OrgSettingsInfo };
   "organizations.set_settings": {
     params: { project_id: Uuid; limits?: Partial<OrgLimits>; estimates?: OrgEstimate[]; overrides?: OrgSettingsInfo["overrides"] };
@@ -1376,7 +1379,7 @@ export interface StuckItem {
   project_id: Uuid;
   task_title: string;
   kind: "workflow" | "team";
-  code: "resume_bounces" | "orphaned_step" | "silent_agent" | "approval_waiting" | "question_waiting";
+  code: "resume_bounces" | "limit_reached" | "idle_team" | "orphaned_step" | "silent_agent" | "approval_waiting" | "question_waiting";
   title: string;
   detail: string;
   since_ms: number;

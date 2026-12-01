@@ -29,6 +29,13 @@ pub(super) async fn answer(
     Ok(OrganizationsGetResult { organization: state.tasks.answer_organization(p.task_id, p.text).await? })
 }
 
+pub(super) async fn instruct(
+    state: &CoreState,
+    p: switchyard_protocol::methods::OrganizationsInstructParams,
+) -> Result<OrganizationsGetResult, ProtocolError> {
+    Ok(OrganizationsGetResult { organization: state.tasks.instruct_organization(p.task_id, p.text).await? })
+}
+
 pub(super) async fn settings(
     state: &CoreState,
     p: ProjectIdParams,

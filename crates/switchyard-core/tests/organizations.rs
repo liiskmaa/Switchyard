@@ -658,3 +658,43 @@ async fn a_failed_turn_ends_the_step_and_reaches_the_supervisor() {
     assert_eq!(failed.len(), 2, "one try and one retry, each ended as failed: {ended:?}");
     assert!(failed.iter().all(|e| e["payload"]["status"] == "failed"));
 }
+
+/// ADR 0049: a specialist whose provider reports a usage limit with its reset
+/// time is not retried into the limit and its work does not bounce to a lead
+/// on the same provider: the team waits for the reset and then continues by
+/// itself, and the task is done.
+#[tokio::test]
+async fn a_usage_limit_holds_the_team_until_the_reset_then_it_continues() {
+    let f = fixture_with(|c| c.watchdog_interval = Duration::from_millis(100)).await;
+    no_review_required(&f).await;
+    let worker = json!({ "implement": [
+        { "api_error": { "error": "rate_limit", "status": 429, "text": "You've hit your limit", "resets_in_ms": 1500 } },
+        { "tool": "write:src/greet.txt", "report": implementation("Greeting", &["src/greet.txt"]) },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One specialist", "agents": [
+            { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                "description": format!("Do it. {}", script(&worker)) }] })),
+        directive(json!({ "summary": "ok", "assessments": [{ "task": "code", "verdict": "accept" }] })),
+    ]});
+    let task = create_task(&f, format!("Limited worker. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, d) = wait_org(&f, task, "the wait for the reset", |o, _| {
+        o.status == "waiting" && o.reason.as_deref().is_some_and(|r| r.contains("continues by itself"))
+    })
+    .await;
+    assert!(o.reason.clone().unwrap().contains("reached its usage limit"), "{:?}", o.reason);
+    assert!(d.workflow.as_ref().unwrap().retry_at_ms.is_some(), "the UI sees when it continues");
+    // The team continues by itself after the reset; the work is accepted.
+    wait_org(&f, task, "the accepted work", |o, _| {
+        o.tasks.iter().any(|t| t.key == "code" && t.state == "accepted")
+    })
+    .await;
+    let ended = events(&f, "task.assignment_ended").await;
+    let failed = ended
+        .iter()
+        .filter(|e| e["payload"]["outcome"].as_str().is_some_and(|s| s.contains("the turn failed")))
+        .count();
+    assert_eq!(failed, 1, "no retry into the limit: {ended:?}");
+}

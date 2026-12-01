@@ -31,11 +31,12 @@ use uuid::Uuid;
 
 pub use directive::{
     AgentRequest, Assessment, ContextNote, Directive, DirectiveError, EscalateTo, Escalation, FENCE,
-    MAX_DIRECTIVE_BYTES, TaskRequest, Verdict, parse_directive, valid_key, valid_scope,
+    MAX_DIRECTIVE_BYTES, TaskRequest, Verdict, parse_directive, parse_reply, valid_key, valid_scope,
 };
 pub use render::{ContextEntry, OrgBrief, current, render_supervisor, supervisor_marker, worker_brief};
 
 use crate::model::{ReviewResult, Role, TaskKind};
+use crate::setback::{MAX_AUTO_RETRIES, Setback};
 
 pub const DEFINITION: &str = "organization";
 pub const VERSION: u32 = 1;
@@ -364,6 +365,15 @@ pub enum WorkerOutcome {
     Failed {
         reason: String,
     },
+    /// The turn failed before the agent could report (its provider's usage
+    /// limit, an API error, an outage): not a round of work on the task, so it
+    /// never counts toward the loop guard. A repeat marks the provider out.
+    TurnFailed {
+        reason: String,
+        /// What the provider said (ADR 0049), when Core read it from the journal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setback: Option<Setback>,
+    },
     /// Core interrupted the turn (an observation); the supervisor reviews it.
     Interrupted {
         reason: String,
@@ -378,7 +388,9 @@ impl WorkerOutcome {
             | Self::Challenge { summary, .. }
             | Self::Blocker { summary }
             | Self::Question { summary } => summary,
-            Self::Failed { reason } | Self::Interrupted { reason } => reason,
+            Self::Failed { reason } | Self::TurnFailed { reason, .. } | Self::Interrupted { reason } => {
+                reason
+            }
         }
     }
 }
@@ -486,6 +498,11 @@ pub struct OrgState {
     /// Supervision turns since work was last accepted (the loop guard).
     #[serde(default)]
     pub turns_since_progress: u32,
+    /// Supervision turns the user granted beyond `limits.max_supervision_turns`
+    /// by resuming (or messaging the lead) at a spent budget: each grants a
+    /// fresh batch, like Resume's fresh wall-clock budget.
+    #[serde(default)]
+    pub supervision_turns_granted: u32,
     /// The latest goal check (ADR 0046, stage 2).
     #[serde(default)]
     pub goal: Option<goal::GoalReport>,
@@ -497,6 +514,54 @@ pub struct OrgState {
     /// Supervision turns in a row that failed without a directive.
     #[serde(default)]
     pub supervision_failures: u32,
+    /// Providers whose turns failed before doing anything, by provider: Core
+    /// starts no work on them until `OUTAGE_MS` passed or one of their turns
+    /// succeeds, and does not choose them for new agents. The lead sees them.
+    #[serde(default)]
+    pub unavailable: BTreeMap<String, Outage>,
+    /// While the team waits for a provider to come back (ADR 0049): when it
+    /// continues by itself (Core's periodic `Tick`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at_ms: Option<i64>,
+    /// Continuations after such a wait in a row, without a turn that ran.
+    #[serde(default)]
+    pub auto_resumes: u32,
+}
+
+/// A provider that could not run a turn (a usage limit, an outage).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outage {
+    pub reason: String,
+    pub since_ms: i64,
+    /// When the provider said it is back (its limit's reset), or Core's
+    /// default wait for the kind of failure (ADR 0049). Without it the outage
+    /// lasts `OUTAGE_MS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+}
+
+/// How long a provider counts as out after its turns failed before starting.
+pub const OUTAGE_MS: i64 = 60 * 60 * 1000;
+
+impl OrgState {
+    /// `provider`'s recorded outage, if it is still current at `now_ms`.
+    pub fn outage(&self, provider: &str, now_ms: i64) -> Option<&Outage> {
+        self.unavailable.get(provider).filter(|o| match o.until_ms {
+            Some(until) => now_ms < until,
+            None => now_ms - o.since_ms < OUTAGE_MS,
+        })
+    }
+
+    /// When `provider` is back, if it is out for a limit that clears by a
+    /// known time: work for it waits instead of going elsewhere.
+    pub fn held_until(&self, provider: &str, now_ms: i64) -> Option<i64> {
+        self.outage(provider, now_ms).and_then(|o| o.until_ms)
+    }
+
+    /// When the agent's provider is back, if the agent's work must wait for it.
+    fn agent_held_until(&self, agent: &str, now_ms: i64) -> Option<i64> {
+        provider_of(self, agent).and_then(|p| self.held_until(&p, now_ms))
+    }
 }
 
 /// An entry for the shared context, written by Core with the decision.
@@ -537,6 +602,8 @@ pub enum Input {
         agent: String,
         reason: String,
         now_ms: i64,
+        /// What the provider said (ADR 0049), when Core read it from the journal.
+        setback: Option<Setback>,
     },
     /// A work turn ended.
     Worked {
@@ -603,6 +670,13 @@ pub enum Input {
     /// Switchyard's watchdog (ADR 0045) found the team stuck (its resumes
     /// keep stopping at the same place): the lead decides how to continue.
     Nudge {
+        text: String,
+        now_ms: i64,
+    },
+    /// The user's message to the lead: it reaches the lead's next supervision
+    /// turn. A team that stopped for the user continues with it (like Resume,
+    /// with the lead deciding from the message).
+    Instruct {
         text: String,
         now_ms: i64,
     },
@@ -718,6 +792,46 @@ fn norm_title(s: &str) -> String {
 }
 
 impl OrgState {
+    /// A spent limit that only the user can lift, and the lead cannot act on
+    /// (it has no turn to). Cost and tokens: only raising them in the settings
+    /// helps. Supervision turns: Resume grants a fresh batch. The time limit is
+    /// not one: Resume extends it.
+    pub fn spent_limit(&self) -> Option<String> {
+        self.spent_budget().or_else(|| self.spent_turns())
+    }
+
+    fn spent_budget(&self) -> Option<String> {
+        let l = &self.limits;
+        if l.max_cost_usd.is_some_and(|m| self.cost_usd >= m) {
+            return Some(format!(
+                "the organization reached its cost limit (${:.2}). Raise it in the project settings to continue.",
+                self.cost_usd
+            ));
+        }
+        if l.max_tokens.is_some_and(|m| self.tokens >= m) {
+            return Some(format!(
+                "the organization reached its token limit ({}). Raise it in the project settings to continue.",
+                self.tokens
+            ));
+        }
+        None
+    }
+
+    /// Supervision turns the team may use: the limit plus what the user granted.
+    pub fn supervision_turn_budget(&self) -> u32 {
+        self.limits.max_supervision_turns.saturating_add(self.supervision_turns_granted)
+    }
+
+    fn spent_turns(&self) -> Option<String> {
+        (self.supervision_turns >= self.supervision_turn_budget()).then(|| {
+            format!(
+                "the team used its {} supervision turns. Resume to give it {} more, or stop the team.",
+                self.supervision_turn_budget(),
+                self.limits.max_supervision_turns
+            )
+        })
+    }
+
     pub fn agent(&self, key: &str) -> Option<&Agent> {
         self.agents.iter().find(|a| a.key == key)
     }
@@ -883,6 +997,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             d.changes.push(Change::Resumed);
             schedule(&mut d, *now_ms);
         }
+        Input::Instruct { .. } if finished => return Err(OrgError::NotAllowed("the team has finished")),
         _ if finished => return Ok(d),
         Input::Supervised { agent, directive, selections, new_ids, now_ms } => {
             let Activity::Supervising { checkpoint } = &state.activity else { return Ok(d) };
@@ -893,6 +1008,10 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             d.state.activity = Activity::Idle;
             if let Some(a) = d.state.agent_mut(agent) {
                 a.status = AgentStatus::Idle;
+            }
+            // The supervisor's provider ran a turn: it is not out.
+            if let Some(p) = provider_of(state, agent) {
+                d.state.unavailable.remove(&p);
             }
             let applied = match directive {
                 Ok(dir) => apply_directive(&mut d, &checkpoint, dir, selections, new_ids),
@@ -923,7 +1042,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             }
             schedule(&mut d, *now_ms);
         }
-        Input::SupervisionFailed { agent, reason, now_ms } => {
+        Input::SupervisionFailed { agent, reason, now_ms, setback } => {
             let Activity::Supervising { checkpoint } = &state.activity else { return Ok(d) };
             if checkpoint.supervisor != *agent {
                 return Ok(d);
@@ -935,6 +1054,34 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             }
             // The same checkpoint is asked again: nothing in it was handled.
             d.state.queue.insert(0, checkpoint);
+            if let Some(sb) = setback {
+                // The provider, not the directive (ADR 0049): the turn did not
+                // run, so it uses none of the team's supervision budget.
+                d.state.supervision_turns = d.state.supervision_turns.saturating_sub(1);
+                d.state.turns_since_progress = d.state.turns_since_progress.saturating_sub(1);
+                let text =
+                    format!("{}'s turn could not run: {}", title_of(state, agent), sb.describe(*now_ms));
+                d.changes.push(Change::Observed { task: ROOT.into(), text: text.clone() });
+                d.context.push(ctx(
+                    ContextKind::Observation,
+                    ContextStatus::Verified,
+                    text.clone(),
+                    None,
+                    "core",
+                ));
+                if let Some(p) = provider_of(state, agent) {
+                    d.state.unavailable.insert(
+                        p,
+                        Outage { reason: sb.describe(*now_ms), since_ms: *now_ms, until_ms: sb.retry_at_ms },
+                    );
+                }
+                if sb.retry_at_ms.is_none() {
+                    let remedy = sb.remedy.clone().unwrap_or_else(|| "Fix it".into());
+                    wait(&mut d, format!("{text}. {remedy}, then resume; or stop the team."));
+                }
+                schedule(&mut d, *now_ms);
+                return Ok(d);
+            }
             d.state.supervision_failures += 1;
             let text = format!("{}'s turn failed: {reason}", title_of(state, agent));
             d.changes.push(Change::Observed { task: ROOT.into(), text: text.clone() });
@@ -947,6 +1094,11 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             ));
             if d.state.supervision_failures > d.state.limits.max_retries {
                 d.state.supervision_failures = 0;
+                if let Some(p) = provider_of(state, agent) {
+                    d.state
+                        .unavailable
+                        .insert(p, Outage { reason: reason.clone(), since_ms: *now_ms, until_ms: None });
+                }
                 wait(
                     &mut d,
                     format!(
@@ -967,7 +1119,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             if let Some(a) = d.state.agent_mut(&agent) {
                 a.status = AgentStatus::Idle;
             }
-            on_worked(&mut d, task, outcome, evidence);
+            on_worked(&mut d, task, outcome, evidence, *now_ms);
             schedule(&mut d, *now_ms);
         }
         Input::Observed { task, observation } => {
@@ -1221,7 +1373,21 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 wait(&mut d, format!("{reason}. Resume to run the interrupted work again."));
             }
         },
-        Input::Tick { now_ms } => schedule(&mut d, *now_ms),
+        Input::Tick { now_ms } => {
+            // A wait for a provider is over (ADR 0049): continue as a resume would.
+            if state.status == OrgStatus::Waiting
+                && state.question_from.is_none()
+                && state.resume_at_ms.is_some_and(|t| t <= *now_ms)
+            {
+                d.state.status = OrgStatus::Running;
+                d.state.reason = None;
+                d.state.resume_at_ms = None;
+                d.state.auto_resumes += 1;
+                d.state.started_at_ms = *now_ms;
+                d.changes.push(Change::Resumed);
+            }
+            schedule(&mut d, *now_ms);
+        }
         Input::Pause => {
             if state.status == OrgStatus::Running {
                 d.state.status = OrgStatus::Paused;
@@ -1237,18 +1403,42 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 }
                 d.state.status = OrgStatus::Running;
                 d.state.reason = None;
+                d.state.resume_at_ms = None;
+                d.state.auto_resumes = 0;
                 // A fresh budget of wall-clock time from now.
                 d.state.started_at_ms = *now_ms;
-                // The user decided to continue: one more attempt at a task the loop
-                // guard held, and a fresh count of turns without progress.
-                let max = d.state.limits.max_task_turns;
-                for t in d.state.tasks.iter_mut().filter(|t| !t.state.is_final() && t.turns >= max) {
-                    t.turns = max.saturating_sub(1);
-                }
-                d.state.turns_since_progress = 0;
+                grant_one_more_turn(&mut d.state);
                 d.changes.push(Change::Resumed);
                 schedule(&mut d, *now_ms);
             }
+        }
+        Input::Instruct { text, now_ms } => {
+            if !matches!(state.status, OrgStatus::Running | OrgStatus::Paused | OrgStatus::Waiting) {
+                return Err(OrgError::NotAllowed("the team is not running"));
+            }
+            if state.question_from.is_some() {
+                return Err(OrgError::NotAllowed("the lead asked you a question: answer it instead"));
+            }
+            d.state.enqueue(
+                LEAD,
+                ROOT,
+                CheckpointItem::Instruction { from: "the user".into(), text: text.clone() },
+            );
+            d.context.push(ctx(
+                ContextKind::Instruction,
+                ContextStatus::Verified,
+                format!("The user told the lead: {text}"),
+                Some(ROOT),
+                "user",
+            ));
+            if state.status == OrgStatus::Waiting {
+                d.state.status = OrgStatus::Running;
+                d.state.reason = None;
+                d.state.started_at_ms = *now_ms;
+                grant_one_more_turn(&mut d.state);
+                d.changes.push(Change::Resumed);
+            }
+            schedule(&mut d, *now_ms);
         }
         Input::Answer { text, now_ms } => {
             let Some(from) = state.question_from.clone() else {
@@ -1284,20 +1474,139 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
     Ok(d)
 }
 
+/// The user decided to continue: one more attempt at a task the loop guard
+/// held, and a fresh count of turns without progress.
+fn grant_one_more_turn(state: &mut OrgState) {
+    // The user's go-ahead at a spent turn budget is a fresh batch of turns:
+    // without it, Resume would stop at the same limit at once (the loop of
+    // 2026-11-30).
+    if state.spent_turns().is_some() {
+        // Budget = limit + granted = turns used + limit.
+        state.supervision_turns_granted = state.supervision_turns;
+    }
+    let max = state.limits.max_task_turns;
+    for t in state.tasks.iter_mut().filter(|t| !t.state.is_final() && t.turns >= max) {
+        t.turns = max.saturating_sub(1);
+    }
+    state.turns_since_progress = 0;
+}
+
+fn provider_of(state: &OrgState, agent: &str) -> Option<String> {
+    state.agent(agent).map(|a| a.provider.clone())
+}
+
 fn title_of(state: &OrgState, key: &str) -> String {
     state.agent(key).map_or_else(|| key.to_owned(), |a| a.title.clone())
 }
 
 fn wait(d: &mut Decision, reason: String) {
+    d.state.resume_at_ms = None;
     d.state.status = OrgStatus::Waiting;
     d.state.reason = Some(reason.clone());
     d.changes.push(Change::Waiting { reason });
 }
 
-fn on_worked(d: &mut Decision, task: &str, outcome: &WorkerOutcome, evidence: &Evidence) {
+/// Waits for a provider that is back at `until` (ADR 0049): the team
+/// continues by itself then, at most `MAX_AUTO_RETRIES` times in a row.
+fn wait_for_provider(d: &mut Decision, until: i64, why: String, now_ms: i64) {
+    if d.state.auto_resumes >= MAX_AUTO_RETRIES {
+        return wait(
+            d,
+            format!(
+                "{why} The team already waited and continued {MAX_AUTO_RETRIES} times without a turn that ran. \
+                 Resume to try again, message the lead, or stop the team."
+            ),
+        );
+    }
+    wait(
+        d,
+        format!(
+            "{why} The team continues by itself {}. Resume to try now, message the lead, or stop the team.",
+            crate::setback::within(until - now_ms)
+        ),
+    );
+    d.state.resume_at_ms = Some(until);
+}
+
+fn on_worked(d: &mut Decision, task: &str, outcome: &WorkerOutcome, evidence: &Evidence, now_ms: i64) {
     let limits = d.state.limits.clone();
     let Some(t) = d.state.task(task).cloned() else { return };
-    let retry = matches!(outcome, WorkerOutcome::Failed { .. }) && t.attempts < limits.max_retries;
+    let provider = provider_of(&d.state, &t.owner);
+    let turn_failed = matches!(outcome, WorkerOutcome::TurnFailed { .. });
+    if turn_failed {
+        // Not a round of work: the loop guard counts only turns that ran.
+        if let Some(tt) = d.state.task_mut(task) {
+            tt.turns = tt.turns.saturating_sub(1);
+        }
+    } else if let Some(p) = &provider {
+        // The provider ran a turn: it is not out.
+        d.state.unavailable.remove(p);
+    }
+    if !turn_failed {
+        d.state.auto_resumes = 0;
+    }
+    if let WorkerOutcome::TurnFailed { setback: Some(sb), .. } = outcome
+        && let Some(p) = &provider
+    {
+        let said = sb.describe(now_ms);
+        d.state
+            .unavailable
+            .insert(p.clone(), Outage { reason: said.clone(), since_ms: now_ms, until_ms: sb.retry_at_ms });
+        if sb.retry_at_ms.is_some() {
+            // A limit that clears by itself: the task waits for its provider
+            // and runs again then (ADR 0049), instead of a retry into the limit.
+            let text = format!(
+                "{} could not run {}: {said}. It runs again when {p} is back.",
+                title_of(&d.state, &t.owner),
+                t.title
+            );
+            d.changes.push(Change::Observed { task: task.into(), text: text.clone() });
+            d.context.push(ctx(ContextKind::Observation, ContextStatus::Verified, text, Some(task), "core"));
+            if let Some(tt) = d.state.task_mut(task) {
+                tt.state = TaskState::Ready;
+            }
+            return;
+        }
+    }
+    let known_out = provider.as_deref().is_some_and(|p| d.state.outage(p, now_ms).is_some());
+    let retry = match outcome {
+        WorkerOutcome::Failed { .. } => t.attempts < limits.max_retries,
+        // What only the user can fix fails the same way again.
+        WorkerOutcome::TurnFailed { setback: Some(_), .. } => false,
+        // A provider already known to be out is not tried again.
+        WorkerOutcome::TurnFailed { .. } => t.attempts < limits.max_retries && !known_out,
+        _ => false,
+    };
+    if turn_failed
+        && !retry
+        && let Some(p) = &provider
+    {
+        if !known_out {
+            d.state.unavailable.insert(
+                p.clone(),
+                Outage { reason: outcome.summary().to_owned(), since_ms: now_ms, until_ms: None },
+            );
+        }
+        let text = match outcome {
+            WorkerOutcome::TurnFailed { setback: Some(sb), .. } => format!(
+                "{p} could not run {}'s turn on {}: {}. {}; Switchyard starts no work on {p} for an hour, or until \
+                 one of its turns succeeds.",
+                title_of(&d.state, &t.owner),
+                t.title,
+                sb.describe(now_ms),
+                sb.remedy.clone().unwrap_or_else(|| "Fix it".into())
+            ),
+            _ => format!(
+                "{p} could not run {}'s turn on {}: {}. Switchyard starts no work on {p} for an hour, or until one \
+                 of its turns succeeds.",
+                title_of(&d.state, &t.owner),
+                t.title,
+                outcome.summary()
+            ),
+        };
+        d.changes.push(Change::Observed { task: task.into(), text: text.clone() });
+        d.context.push(ctx(ContextKind::Observation, ContextStatus::Verified, text, Some(task), "core"));
+    }
     if retry {
         if let Some(t) = d.state.task_mut(task) {
             t.attempts += 1;
@@ -1726,6 +2035,8 @@ fn apply_directive_inner(
                 let tt = d.state.task_mut(&a.task).ok_or("missing task")?;
                 tt.owner = to.clone();
                 tt.attempts = 0;
+                // Another agent's attempt: the loop guard counts its turns afresh.
+                tt.turns = 0;
                 tt.state = if t.state == TaskState::Reported { TaskState::Ready } else { t.state };
                 if let Some(i) = &a.instructions {
                     tt.instructions.push(i.clone());
@@ -1944,23 +2255,8 @@ fn schedule(d: &mut Decision, now_ms: i64) {
             ),
         );
     }
-    if l.max_cost_usd.is_some_and(|m| d.state.cost_usd >= m) {
-        return wait(
-            d,
-            format!(
-                "the organization reached its cost limit (${:.2}). Raise it in the project settings to continue.",
-                d.state.cost_usd
-            ),
-        );
-    }
-    if l.max_tokens.is_some_and(|m| d.state.tokens >= m) {
-        return wait(
-            d,
-            format!(
-                "the organization reached its token limit ({}). Raise it in the project settings to continue.",
-                d.state.tokens
-            ),
-        );
+    if let Some(reason) = d.state.spent_budget() {
+        return wait(d, reason);
     }
     // Tasks whose dependencies are accepted become ready (coordination: ready to plan).
     let accepted: BTreeSet<String> =
@@ -2005,27 +2301,24 @@ fn schedule(d: &mut Decision, now_ms: i64) {
             d.state.enqueue(&owner, &key, CheckpointItem::ChildrenFinished);
         }
     }
-    if !d.state.queue.is_empty() {
-        if d.state.supervision_turns >= l.max_supervision_turns {
-            return wait(
-                d,
-                format!(
-                    "the organization used its {} supervision turns. Raise the limit in the project settings, then resume.",
-                    l.max_supervision_turns
-                ),
-            );
+    // A supervisor whose provider is back only at a known time waits (ADR 0049).
+    let runnable =
+        d.state.queue.iter().position(|c| d.state.agent_held_until(&c.supervisor, now_ms).is_none());
+    if let Some(pos) = runnable {
+        if let Some(reason) = d.state.spent_turns() {
+            return wait(d, reason);
         }
         if d.state.turns_since_progress >= l.max_turns_without_progress {
             return wait(
                 d,
                 format!(
                     "{} supervision turns in a row accepted no work: the team may be going in circles. Read the \
-                     decisions, then resume to let it continue, give the lead a direction, or stop the team.",
+                     decisions, then resume to let it continue, message the lead, or stop the team.",
                     d.state.turns_since_progress
                 ),
             );
         }
-        let checkpoint = d.state.queue.remove(0);
+        let checkpoint = d.state.queue.remove(pos);
         d.state.supervision_turns += 1;
         d.state.turns_since_progress += 1;
         if let Some(a) = d.state.agent_mut(&checkpoint.supervisor) {
@@ -2039,9 +2332,41 @@ fn schedule(d: &mut Decision, now_ms: i64) {
         .state
         .tasks
         .iter()
-        .find(|t| t.state == TaskState::Ready && t.task_id.is_some() && !review_waits(&d.state, t))
+        .find(|t| {
+            t.state == TaskState::Ready
+                && t.task_id.is_some()
+                && !review_waits(&d.state, t)
+                && d.state.agent_held_until(&t.owner, now_ms).is_none()
+        })
         .map(|t| (t.key.clone(), t.owner.clone()));
     if let Some((key, owner)) = next {
+        // Work for an agent whose provider is out goes to its supervisor
+        // instead: starting it would only fail again.
+        if let Some(p) = provider_of(&d.state, &owner)
+            && let Some(o) = d.state.outage(&p, now_ms).cloned()
+            && let Some(t) = d.state.task(&key).cloned()
+        {
+            let reason = format!(
+                "not started: {p} is out ({}). Reassign the task to an agent on another provider, or wait",
+                o.reason
+            );
+            if let Some(tt) = d.state.task_mut(&key) {
+                tt.state = TaskState::Reported;
+                tt.summary = Some(reason.clone());
+            }
+            if let (Some(r), Some(parent)) = (d.state.reviewer_of(&key), t.parent.clone()) {
+                d.state.enqueue(
+                    &r,
+                    &parent,
+                    CheckpointItem::Reported {
+                        task: key.clone(),
+                        outcome: WorkerOutcome::TurnFailed { reason, setback: None },
+                        evidence: Evidence::default(),
+                    },
+                );
+            }
+            return schedule(d, now_ms);
+        }
         if let Some(t) = d.state.task(&key)
             && t.turns >= l.max_task_turns
         {
@@ -2051,7 +2376,7 @@ fn schedule(d: &mut Decision, now_ms: i64) {
                 d,
                 format!(
                     "\u{201c}{}\u{201d} was worked on {} times without being accepted: it may be going in circles.{last} \
-                     Resume to allow one more attempt, give the lead a direction, or stop the team.",
+                     Resume to allow one more attempt, message the lead (it decides from your message), or stop the team.",
                     t.title, t.turns
                 ),
             );
@@ -2113,6 +2438,26 @@ fn schedule(d: &mut Decision, now_ms: i64) {
         if !d.state.queue.is_empty() {
             return schedule(d, now_ms);
         }
+    }
+    // Work waits for a provider that is back at a known time (ADR 0049).
+    let held = d
+        .state
+        .queue
+        .iter()
+        .map(|c| c.supervisor.as_str())
+        .chain(
+            d.state
+                .tasks
+                .iter()
+                .filter(|t| t.state == TaskState::Ready && t.task_id.is_some())
+                .map(|t| t.owner.as_str()),
+        )
+        .filter_map(|a| d.state.agent_held_until(a, now_ms).map(|u| (u, a.to_owned())))
+        .min();
+    if let Some((until, agent)) = held {
+        let p = provider_of(&d.state, &agent).unwrap_or_default();
+        let why = d.state.outage(&p, now_ms).map(|o| o.reason.clone()).unwrap_or_default();
+        return wait_for_provider(d, until, format!("Work waits for {p} to be back: {why}."), now_ms);
     }
     // Nothing can run, and the objective is not finished: say why.
     let root_done = d.state.task(ROOT).is_some_and(|t| t.state.is_final());

@@ -61,6 +61,8 @@ findings, no correction role), ADR 0039 (the test gate), ADR 0040 (subtasks).
 | No usable report after 2 automatic repair notes | another repair note |
 | An agent asks a question | refused: only the operator's answer continues. The note (`tasks.note`) is delivered to the waiting session and the workflow runs again (`Input::Answered`); `WorkflowInfo.question` carries the agent's question. Workflows stored before this change (resume `continue`) are answered the same way. |
 | A session failed twice (one automatic retry, same provider and model) | the step again |
+| The provider's usage limit, rate limit or overload (ADR 0049): no retry into it, `WorkflowInfo.retry_at_ms` is the reset | nothing: Core runs the step again at the reset (`Input::RetryDue` from the watchdog loop), at most 3 times in a row; resume tries at once |
+| A refused login, billing or an unusable model (ADR 0049) | the step again, after you did what the wait reason names (sign in, credits, another model) |
 | You cancelled the step's assignment | the step again |
 | Core restarted while the step ran | the step again (agents are never restarted automatically) |
 

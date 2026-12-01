@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::model::{ReviewResult, Role, Severity, TaskKind};
 
 /// Largest report accepted (the fenced block's JSON).
-pub const MAX_REPORT_BYTES: usize = 6 * 1024;
+pub const MAX_REPORT_BYTES: usize = 48 * 1024;
 const MAX_SUMMARY: usize = 2000;
 const MAX_TEXT: usize = 4000;
 const MAX_FINDINGS: usize = 50;

@@ -44,7 +44,7 @@ unknown (Codex has `turn/steer`; Switchyard does not use it), the rest are suppo
 | Output | Meaning | Durable? |
 |--------|---------|----------|
 | `Event(Ready { native_session_id, model, cwd, tools })` | Handshake. Emitted once per process. | yes, as `agent.ready` |
-| `Event(Message { text, truncated })` | A complete assistant message (at most 8 KB). | yes, as `agent.message` |
+| `Event(Message { text, truncated })` | A complete assistant message (at most 64 KB, `MAX_DURABLE_MESSAGE`). | yes, as `agent.message` |
 | `Event(ToolStarted { tool_use_id, tool_name, input })` | The agent issued a tool call. This records intent, not effect. | yes |
 | `Event(ToolFinished { outcome: Succeeded \| Failed \| Rejected, output })` | The tool result. `Rejected` means the tool never ran (denied, cancelled or interrupted). | yes |
 | `Event(TurnFinished { success, interrupted, reason, duration_ms, cost_usd, turn_cost_usd, usage, … })` | End of a turn. `cost_usd` is the session's running total; `turn_cost_usd` is this turn's cost, `None` when unreported; `usage` is this turn's token counts, when reported. | yes |

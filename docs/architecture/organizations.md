@@ -68,16 +68,43 @@ work, then lower cost. Without estimates the choice says so ("no skill estimates
 | concurrent sessions | 1 (the only value the runtime supports) |
 | corrections per task | 2 |
 | automatic retries of a failed/unusable turn | 1 |
-| supervision turns | 30 |
+| supervision turns | 30 (Resume, or a message to the lead, at a spent budget grants another batch of the limit) |
 | minutes before it waits | 240 |
 | cost / tokens | off; enforced where the provider reports them |
 
 A directive that exceeds a limit changes nothing; the supervisor sees why and may escalate. Two rejected
-directives in a row are retried, the third makes the organization wait. A supervision turn that fails
+directives in a row are retried, the third makes the organization wait. A rejection must tell the
+supervisor what to change. The journal keeps 64 KB of a message (`MAX_DURABLE_MESSAGE`), so a reply cut at
+that bound before its block ends is rejected as "cut off" (`DirectiveError::CutOff`, from the messages'
+`truncated` flag), never as a broken fence. An open block already over `MAX_DIRECTIVE_BYTES` is "too
+large". Both name the remedy: less text before the block, shorter descriptions, coordination tasks for
+whole areas. A supervision turn that fails
 before it decides anything (a usage limit, an API error) is not a rejected directive
 (`Input::SupervisionFailed`): the same checkpoint is retried within the retry limit, then the
 organization waits and names the cause. A directive may cancel a task and add its replacement under the
 same title in one go.
+
+A specialist's turn that fails before the agent reports (`WorkerOutcome::TurnFailed`, the reactor's
+"the turn failed before the assignment reported") is not a round of work: it never counts toward the
+loop guard (`max_task_turns`). It is retried once; a repeat records the provider as out
+(`OrgState::unavailable`, also after a lead's repeated `SupervisionFailed`). While a provider is out
+(`OUTAGE_MS`, one hour, or until one of its turns succeeds), Core starts no work on it (the task goes to
+its supervisor as "not started: … is out"), never chooses it for new agents, and lists it in the
+supervisor's prompt under "Providers that are out". Reassigning a task counts its turns afresh.
+
+When the provider says why the turn failed (ADR 0049, `Setback` from the journal's `failure`), a
+limit that clears by itself makes the outage last until its reset (`Outage::until_ms`) instead of
+`OUTAGE_MS`. The specialist's task stays `Ready`: it is not an attempt, and it does not go to the lead,
+who is likely on the same provider. A lead's limit re-queues its checkpoint without using supervision
+budget. Work on other providers goes on. When nothing else can run, the team waits with
+`resume_at_ms`, and the watchdog loop's `Input::Tick` continues it at the reset, at most
+`MAX_AUTO_RETRIES` (3) times in a row without a turn that ran. A refused login, billing or model
+failure is never retried: the team (or the lead, for a specialist's task) stops with the remedy.
+
+The user can message the lead at any time (`organizations.instruct`, `Input::Instruct`): the message
+reaches the lead's next supervision turn as a verified instruction. A team that stopped for the user
+(not on a question, which takes `organizations.answer`) continues with it, with one more attempt for a
+task the loop guard held. The task page shows it as "Message the lead" on a stopped team.
 
 ## The failure matrix
 

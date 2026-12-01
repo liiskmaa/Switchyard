@@ -3,7 +3,9 @@
 //!
 //! A team plans (lead), implements (specialist), is assessed (lead), reviewed
 //! (reviewer), assessed again and finished (lead). At one of those steps a
-//! fault is injected: the turn fails without output (a usage limit), the CLI
+//! fault is injected: the turn fails without output (an API error), the provider
+//! reports its usage limit with a reset time (ADR 0049: the team waits for it and
+//! continues by itself), the CLI
 //! crashes, the turn ends without its report or directive, Core restarts
 //! while the turn runs, or the user cancels the subtask that is being worked
 //! on. The lead is adaptive (`fake_support/auto_lead.rs`): it reacts to what
@@ -76,6 +78,21 @@ enum Fault {
     SlowExit,
     /// Core restarts while the turn runs, and again while the team waits.
     RestartTwice,
+    /// Every turn of the step's agent fails, and the plan names a backup agent
+    /// on another provider: the lead must move the work there without the
+    /// user, and the failed starts must not count as rounds of work (the real
+    /// stall of 2026-11-24: Codex at its usage limit, the loop guard tripped).
+    ProviderOut,
+    /// The provider reports its usage limit with a reset time, as Claude Code
+    /// 2.1.332 does (ADR 0049): the team waits for the reset and continues by
+    /// itself, never needing the user.
+    Limit,
+    /// The lead's reply is longer than the journal keeps (`MAX_DURABLE_MESSAGE`), so its block
+    /// loses its end, and the lead sends it that long again until told why
+    /// (the real stall of 2026-11-30: "the switchyard-org block is not
+    /// closed" three times, while the fence was fine). The rejection must say
+    /// the message was cut off, so the lead shortens it without the user.
+    TooLong,
     /// Nothing goes wrong (the baseline).
     None,
 }
@@ -109,8 +126,13 @@ fn script(spec: &Value) -> String {
 /// The scripted step that plays `fault`.
 fn fault_step(fault: Fault) -> Value {
     match fault {
-        Fault::Fail | Fault::FailAlways => json!({ "fail": "You've hit your usage limit. Try again later." }),
+        Fault::Fail | Fault::FailAlways | Fault::ProviderOut => {
+            json!({ "fail": "You've hit your usage limit. Try again later." })
+        }
+        Fault::Limit => json!({ "api_error": { "error": "rate_limit", "status": 429,
+            "text": "You've hit your limit", "resets_in_ms": 1500 } }),
         Fault::Crash => json!({ "crash": true }),
+        Fault::TooLong => json!({ "long": true }),
         Fault::NoBlock => json!({ "text": "I looked at it and I am not sure what to do." }),
         // Shell commands ask: the turn holds on the approval while the fault happens.
         Fault::Restart | Fault::CancelSubtask | Fault::StopStep | Fault::RestartTwice => {
@@ -145,13 +167,16 @@ fn objective(step: Step, fault: Fault) -> String {
     let worker_fault =
         |s: Step| (step == s && !matches!(fault, Fault::None | Fault::SlowExit)).then(|| fault_step(fault));
     let always = fault == Fault::FailAlways;
-    let mut coder = json!({ "implement": turns(implementation(), worker_fault(Step::Implement), always) });
-    let mut reviewer = json!({ "review": turns(approval(), worker_fault(Step::Review), always) });
+    let out = fault == Fault::ProviderOut;
+    let mut coder = json!({ "implement": turns(implementation(), worker_fault(Step::Implement), always || out),
+        "implement@Backup implementer": [implementation(), implementation()] });
+    let mut reviewer = json!({ "review": turns(approval(), worker_fault(Step::Review), always || out),
+        "review@Backup reviewer": [approval(), approval()] });
     if fault == Fault::SlowExit {
         let slow = if step == Step::Implement { &mut coder } else { &mut reviewer };
         slow["linger_ms"] = json!(4000);
     }
-    let plan = json!({ "summary": "One implementer and an independent reviewer.",
+    let mut plan = json!({ "summary": "One implementer and an independent reviewer.",
         "agents": [
             { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Implement the greeting",
               "scope": ["src"], "capabilities": ["coding"], "provider": "claude_code" },
@@ -164,9 +189,18 @@ fn objective(step: Step, fault: Fault) -> String {
             { "key": "review", "title": "Review the greeting", "work": "review", "owner": "reviewer",
               "depends_on": ["code"], "description": format!("Review src/. {}", script(&reviewer)),
               "acceptance": ["The objective's criteria are met"] }] });
+    if out {
+        plan["backup"] = match step {
+            Step::Implement => json!({ "key": "impl-2", "title": "Backup implementer", "kind": "specialist",
+                "responsibility": "Implement the greeting", "scope": ["src"], "capabilities": ["coding"],
+                "provider": "codex" }),
+            _ => json!({ "key": "reviewer-2", "title": "Backup reviewer", "kind": "specialist",
+                "responsibility": "Review the result", "capabilities": ["review"], "provider": "codex" }),
+        };
+    }
     let mut faults = serde_json::Map::new();
     if let Some(n) = step.lead_turn().filter(|_| !matches!(fault, Fault::None | Fault::SlowExit)) {
-        let last = if always { n + 40 } else { n };
+        let last = if always || fault == Fault::TooLong { n + 40 } else { n };
         for i in n..=last {
             faults.insert(i.to_string(), fault_step(fault));
         }
@@ -182,7 +216,11 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let core = TestCore::start().await;
+    fixture_with(|_| {}).await
+}
+
+async fn fixture_with(config: impl FnOnce(&mut switchyard_core::CoreConfig)) -> Fixture {
+    let core = TestCore::start_with(config).await;
     let (client, _rx) = core.connect().await;
     let repo = git_repo(core.dir.path(), "team-repo");
     let project = client
@@ -267,8 +305,26 @@ async fn settle(f: &Fixture, task: Uuid) -> Result<OrganizationInfo, String> {
     let mut since = tokio::time::Instant::now();
     loop {
         let o = org(f, task).await;
-        if matches!(o.status.as_str(), "done" | "waiting" | "cancelled" | "paused")
-            || pending(f).await.is_some()
+        // A wait for a provider's reset needs nothing from the user (ADR 0049).
+        let held = o.status == "waiting"
+            && f.client
+                .call::<switchyard_protocol::methods::TasksGet>(TaskIdParams { task_id: task })
+                .await
+                .unwrap()
+                .workflow
+                .is_some_and(|w| w.retry_at_ms.is_some());
+        // The two reads are not one snapshot: a reset that continued the team
+        // between them leaves a stale "waiting". Only a wait seen again counts.
+        if !held && o.status == "waiting" {
+            let again = org(f, task).await;
+            if again.status != o.status || again.reason != o.reason {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        }
+        if !held
+            && (matches!(o.status.as_str(), "done" | "waiting" | "cancelled" | "paused")
+                || pending(f).await.is_some())
         {
             return Ok(o);
         }
@@ -284,7 +340,14 @@ async fn settle(f: &Fixture, task: Uuid) -> Result<OrganizationInfo, String> {
 }
 
 async fn run_case(step: Step, fault: Fault) {
-    let mut f = fixture().await;
+    // Core's periodic check continues work after a reset; check often enough
+    // for a reset seconds away.
+    let mut f = fixture_with(|c| {
+        if fault == Fault::Limit {
+            c.watchdog_interval = Duration::from_millis(200);
+        }
+    })
+    .await;
     let task = f
         .client
         .call::<TasksCreate>(TasksCreateParams {
@@ -439,8 +502,9 @@ async fn run_case(step: Step, fault: Fault) {
             break Err(format!("the user's action was refused ({}): {}", e, snapshot(&o)));
         }
     };
-    if fault == Fault::None && interventions > 0 {
-        panic!("without a fault the team needed the user: {waits:#?}");
+    if matches!(fault, Fault::None | Fault::ProviderOut | Fault::Limit | Fault::TooLong) && interventions > 0
+    {
+        panic!("{step:?} / {fault:?}: the team needed the user: {waits:#?}");
     }
     if let Err(why) = verdict {
         panic!("{step:?} / {fault:?}: {why}\nwaits on the way: {waits:#?}");
@@ -493,13 +557,142 @@ cases! {
     review_stopped_by_user: Review / StopStep;
     implement_exits_slowly: Implement / SlowExit;
     review_exits_slowly: Review / SlowExit;
+    implement_provider_out_moves_to_backup: Implement / ProviderOut;
+    review_provider_out_moves_to_backup: Review / ProviderOut;
     plan_restarted_twice: Plan / RestartTwice;
     implement_restarted_twice: Implement / RestartTwice;
     review_restarted_twice: Review / RestartTwice;
+
+    plan_at_usage_limit: Plan / Limit;
+    implement_at_usage_limit: Implement / Limit;
+    assess_implementation_at_usage_limit: AssessImplementation / Limit;
+    review_at_usage_limit: Review / Limit;
+    assess_review_at_usage_limit: AssessReview / Limit;
+
+    plan_too_long: Plan / TooLong;
+    assess_implementation_too_long: AssessImplementation / TooLong;
+    assess_review_too_long: AssessReview / TooLong;
+}
+
+/// A team that stopped for the user continues from the user's message to the
+/// lead (`organizations.instruct`); the lead's next turn carries the message.
+#[tokio::test]
+async fn a_stopped_team_continues_from_the_users_message() {
+    let f = fixture().await;
+    let task = f
+        .client
+        .call::<TasksCreate>(TasksCreateParams {
+            project_id: f.project_id,
+            title: "Greet users".into(),
+            description: Some(objective(Step::Plan, Fault::FailAlways)),
+            kind: Some(TaskKind::Implementation),
+            priority: None,
+            acceptance_criteria: vec!["src/greet.txt greets".into()],
+            depends_on: vec![],
+            parent_task_id: None,
+            publish: true,
+        })
+        .await
+        .unwrap()
+        .task
+        .id;
+    f.client
+        .call::<WorkflowsStart>(WorkflowsStartParams {
+            task_id: task,
+            overrides: Default::default(),
+            workspace_id: None,
+            definition: Some("organization".into()),
+            lead: Some(RoleBinding { provider: "claude_code".into(), model: None }),
+        })
+        .await
+        .unwrap();
+    // The lead's provider is out: the team stops for the user, naming it.
+    let o = settle(&f, task).await.unwrap();
+    assert_eq!(o.status, "waiting", "{}", snapshot(&o));
+    let o = f
+        .client
+        .call::<switchyard_protocol::methods::OrganizationsInstruct>(
+            switchyard_protocol::methods::OrganizationsInstructParams {
+                task_id: task,
+                text: "Keep the greeting short.".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .organization
+        .unwrap();
+    assert_ne!(o.status, "waiting", "the message continues the team: {}", snapshot(&o));
+    assert!(o.context.iter().any(|e| e.text.contains("Keep the greeting short.")));
 }
 
 /// Without a fault the team finishes without the user.
 #[tokio::test]
 async fn no_fault_finishes_without_the_user() {
     run_case(Step::Plan, Fault::None).await;
+}
+
+/// A team left waiting past its lifespan is stopped by the watchdog: the task
+/// is cancelled, but its workspace (and branch) stay for Start again.
+#[tokio::test]
+async fn a_team_idle_past_its_lifespan_is_stopped_and_its_workspace_kept() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(200);
+        c.watchdog_limits.idle_team_ms = 3_000;
+    })
+    .await;
+    let task = f
+        .client
+        .call::<TasksCreate>(TasksCreateParams {
+            project_id: f.project_id,
+            title: "Greet users".into(),
+            description: Some(objective(Step::Plan, Fault::FailAlways)),
+            kind: Some(TaskKind::Implementation),
+            priority: None,
+            acceptance_criteria: vec!["src/greet.txt greets".into()],
+            depends_on: vec![],
+            parent_task_id: None,
+            publish: true,
+        })
+        .await
+        .unwrap()
+        .task
+        .id;
+    f.client
+        .call::<WorkflowsStart>(WorkflowsStartParams {
+            task_id: task,
+            overrides: Default::default(),
+            workspace_id: None,
+            definition: Some("organization".into()),
+            lead: Some(RoleBinding { provider: "claude_code".into(), model: None }),
+        })
+        .await
+        .unwrap();
+    let o = settle(&f, task).await.unwrap();
+    assert_eq!(o.status, "waiting", "{}", snapshot(&o));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let o = loop {
+        let o = org(&f, task).await;
+        if o.status == "cancelled" {
+            break o;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not stopped: {}", snapshot(&o));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(o.reason.as_deref().unwrap_or_default().contains("lifespan"), "{:?}", o.reason);
+    let got = f
+        .client
+        .call::<switchyard_protocol::methods::TasksGet>(TaskIdParams { task_id: task })
+        .await
+        .unwrap();
+    assert_eq!(got.task.status.as_str(), "cancelled");
+    let ws = got.workflow.and_then(|w| w.workspace_id).expect("the team's workspace");
+    let workspace = f
+        .client
+        .call::<switchyard_protocol::methods::WorkspacesGet>(
+            switchyard_protocol::methods::WorkspaceIdParams { workspace_id: ws },
+        )
+        .await
+        .unwrap()
+        .workspace;
+    assert!(std::path::Path::new(&workspace.path).is_dir(), "the workspace is kept");
 }

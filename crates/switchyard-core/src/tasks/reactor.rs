@@ -26,6 +26,9 @@ use super::{Checked, TaskService, check, new_message, record_message, set_status
 use crate::journal::{commit_checked, draft};
 use crate::state::wait_shutdown;
 
+/// How an assignment's outcome starts when its turn failed before it reported.
+pub(crate) const TURN_FAILED: &str = "the turn failed before the assignment reported";
+
 const WATCHED: [&str; 3] = ["agent.turn_completed", "agent.exited", "agent.failed"];
 /// Agent text kept in a malformed-report message for the operator.
 const EXCERPT: usize = 600;
@@ -227,7 +230,7 @@ impl TaskService {
         // An operator's own assignment keeps waiting for their next message.
         if a.origin == "workflow" && !success && !interrupted && parsed.is_err() {
             let why = format!(
-                "the turn failed before the assignment reported: {}",
+                "{TURN_FAILED}: {}",
                 reason.as_deref().map(|r| r.trim_start_matches("failed: ")).unwrap_or("no reason given")
             );
             self.stopping().insert(session_id, a.workspace_id);

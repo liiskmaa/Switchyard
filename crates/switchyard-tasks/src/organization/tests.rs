@@ -68,10 +68,14 @@ fn empty() -> OrgState {
         dead_ends_reported: vec![],
         scope_agreed: false,
         turns_since_progress: 0,
+        supervision_turns_granted: 0,
         goal: None,
         goal_due: false,
         last_goal_check_ms: 0,
         supervision_failures: 0,
+        unavailable: Default::default(),
+        resume_at_ms: None,
+        auto_resumes: 0,
     }
 }
 
@@ -688,6 +692,47 @@ fn supervision_turns_without_progress_wait_for_the_user() {
     assert!(d.state.reason.unwrap().contains("going in circles"));
 }
 
+#[test]
+fn a_spent_turn_budget_is_named_for_the_watchdog() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    assert_eq!(s.spent_limit(), None);
+    s.supervision_turns = s.limits.max_supervision_turns;
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    // The wait and the watchdog's view of it are the same words.
+    assert_eq!(d.state.reason, s.spent_limit());
+    s.limits.max_supervision_turns += 10;
+    assert_eq!(s.spent_limit(), None, "a raised limit is no longer spent");
+}
+
+/// The loop of 2026-11-30: Resume at a spent turn budget stopped at the same
+/// limit at once, again and again. The user's Resume (or a message to the
+/// lead) grants a fresh batch, and the next turn runs.
+#[test]
+fn resume_at_a_spent_turn_budget_grants_a_fresh_batch() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    let max = s.limits.max_supervision_turns;
+    s.supervision_turns = max;
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    let waiting = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap().state;
+    assert_eq!(waiting.status, OrgStatus::Waiting);
+    assert!(waiting.reason.as_deref().unwrap().contains("Resume to give it"));
+    for input in [Input::Resume { now_ms: T0 + 6 }, Input::Instruct { text: "go on".into(), now_ms: T0 + 6 }]
+    {
+        let d = decide(&waiting, &input).unwrap();
+        assert_eq!(d.state.status, OrgStatus::Running, "{input:?}");
+        assert_eq!(d.state.supervision_turns, max + 1, "the next supervision turn started: {input:?}");
+        assert_eq!(d.state.supervision_turn_budget(), 2 * max);
+        assert_eq!(d.state.spent_limit(), None);
+    }
+    // A Resume with budget left grants nothing.
+    let d = decide(&supervise(&started(), LEAD, PLAN).state, &Input::Resume { now_ms: T0 + 6 }).unwrap();
+    assert_eq!(d.state.supervision_turns_granted, 0);
+}
+
 /// A started organization with these extra implementation tasks (for other modules' tests).
 pub(crate) fn state_with_tasks(keys: &[&str]) -> OrgState {
     let mut s = started();
@@ -865,6 +910,7 @@ fn a_failed_supervision_turn_is_retried_then_names_its_cause() {
                 agent: LEAD.into(),
                 reason: "usage limit reached".into(),
                 now_ms: T0 + 1,
+                setback: None,
             },
         )
         .unwrap()
@@ -889,8 +935,266 @@ fn a_failed_supervision_turn_is_retried_then_names_its_cause() {
     // A stale failure (another supervisor, or nothing supervising) changes nothing.
     let other = decide(
         &d.state,
-        &Input::SupervisionFailed { agent: "someone".into(), reason: "x".into(), now_ms: T0 + 3 },
+        &Input::SupervisionFailed {
+            agent: "someone".into(),
+            reason: "x".into(),
+            now_ms: T0 + 3,
+            setback: None,
+        },
     )
     .unwrap();
     assert_eq!(other.state, d.state);
+}
+
+fn turn_failed(s: &str) -> WorkerOutcome {
+    WorkerOutcome::TurnFailed { reason: s.into(), setback: None }
+}
+
+#[test]
+fn turns_that_fail_before_starting_never_count_as_rounds_of_work() {
+    // The real stall: two failed starts and one real review tripped the loop guard.
+    let s = supervise(&started(), LEAD, PLAN).state;
+    assert_eq!(s.task("greet").unwrap().turns, 1);
+    let d = worked(&s, "greet", turn_failed("usage limit"), Evidence::default());
+    assert!(
+        matches!(&d.action, Action::Work { task, .. } if task == "greet"),
+        "retried once: {:?}",
+        d.action
+    );
+    assert_eq!(d.state.task("greet").unwrap().turns, 1, "the failed start was refunded");
+    let d = worked(&d.state, "greet", turn_failed("usage limit"), Evidence::default());
+    assert_eq!(d.state.task("greet").unwrap().turns, 0);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert!(
+        checkpoint
+            .items
+            .iter()
+            .any(|i| matches!(i, CheckpointItem::Reported { outcome: WorkerOutcome::TurnFailed { .. }, .. }))
+    );
+    assert!(d.state.outage("claude_code", T0 + 2).is_some(), "the provider is recorded as out");
+    assert!(
+        d.context
+            .iter()
+            .any(|c| c.kind == ContextKind::Observation && c.text.contains("claude_code could not run"))
+    );
+}
+
+#[test]
+fn work_for_a_provider_that_is_out_goes_to_the_supervisor_until_it_is_back() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.unavailable
+        .insert("claude_code".into(), Outage { reason: "usage limit".into(), since_ms: T0, until_ms: None });
+    // The supervisor corrects the task: it is not started on the provider that is out.
+    let t = s.tasks.iter_mut().find(|t| t.key == "greet").unwrap();
+    t.state = TaskState::Ready;
+    s.activity = Activity::Idle;
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 10 }).unwrap();
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
+    assert!(d.state.task("greet").unwrap().summary.as_deref().unwrap().contains("claude_code is out"));
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[]);
+    assert!(prompt.contains("## Providers that are out"), "{prompt}");
+    assert!(prompt.contains("could not run"), "{prompt}");
+    // An hour later it is tried again.
+    let d = decide(&s, &Input::Tick { now_ms: T0 + OUTAGE_MS + 1 }).unwrap();
+    assert!(matches!(&d.action, Action::Work { task, .. } if task == "greet"), "{:?}", d.action);
+    // A turn that ran on it clears it at once.
+    let mut s2 = supervise(&started(), LEAD, PLAN).state;
+    s2.unavailable
+        .insert("claude_code".into(), Outage { reason: "usage limit".into(), since_ms: T0, until_ms: None });
+    let d = worked(&s2, "greet", delivered("Done"), Evidence::default());
+    assert!(d.state.unavailable.is_empty());
+}
+
+#[test]
+fn a_provider_known_to_be_out_is_not_retried() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.unavailable
+        .insert("claude_code".into(), Outage { reason: "usage limit".into(), since_ms: T0, until_ms: None });
+    let d = worked(&s, "greet", turn_failed("usage limit"), Evidence::default());
+    assert!(matches!(d.action, Action::Supervise { .. }), "straight to the lead: {:?}", d.action);
+}
+
+#[test]
+fn reassigning_a_task_counts_its_turns_afresh() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let mut s = worked(
+        &s,
+        "greet",
+        WorkerOutcome::Reviewed { result: ReviewResult::Blocked, summary: "x".into() },
+        Evidence::default(),
+    )
+    .state;
+    s.tasks.iter_mut().find(|t| t.key == "greet").unwrap().turns = 3;
+    let d = supervise(
+        &s,
+        LEAD,
+        r#"{"summary": "Another agent",
+            "agents": [{"key": "impl2", "title": "Second", "kind": "specialist", "responsibility": "Implement",
+              "scope": ["src"], "capabilities": ["coding"]}],
+            "assessments": [{"task": "greet", "verdict": "reassign", "to": "impl2"}]}"#,
+    );
+    assert!(
+        matches!(&d.action, Action::Work { task, agent, .. } if task == "greet" && agent == "impl2"),
+        "{:?}",
+        d.action
+    );
+    assert_eq!(d.state.task("greet").unwrap().turns, 1);
+}
+
+#[test]
+fn the_users_message_reaches_the_lead_and_continues_a_stopped_team() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    // Held by the loop guard.
+    let t = s.tasks.iter_mut().find(|t| t.key == "greet").unwrap();
+    t.state = TaskState::Reported;
+    t.turns = 3;
+    s.activity = Activity::Idle;
+    s.status = OrgStatus::Waiting;
+    s.reason = Some("worked on 3 times".into());
+    let d = decide(
+        &s,
+        &Input::Instruct { text: "Accept it without the main comparison.".into(), now_ms: T0 + 5 },
+    )
+    .unwrap();
+    assert_eq!(d.state.status, OrgStatus::Running);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(checkpoint.items.iter().any(
+        |i| matches!(i, CheckpointItem::Instruction { from, text } if from == "the user" && text.contains("main comparison"))
+    ));
+    assert_eq!(d.state.task("greet").unwrap().turns, 2, "one more attempt for the held task");
+    assert!(d.context.iter().any(|c| c.status == ContextStatus::Verified && c.source == "user"));
+    // The lead asked a question: the user answers it instead.
+    let mut q = s.clone();
+    q.question_from = Some(LEAD.into());
+    assert!(decide(&q, &Input::Instruct { text: "x".into(), now_ms: T0 }).is_err());
+    // A finished team takes no message.
+    let mut done = s.clone();
+    done.status = OrgStatus::Done;
+    assert!(decide(&done, &Input::Instruct { text: "x".into(), now_ms: T0 }).is_err());
+    // While running, the message waits for the lead's next turn.
+    let mut busy = s;
+    busy.status = OrgStatus::Running;
+    busy.activity = Activity::Working { task: "greet".into(), agent: "impl".into(), interrupting: false };
+    let d = decide(&busy, &Input::Instruct { text: "Hurry.".into(), now_ms: T0 }).unwrap();
+    assert_eq!(d.action, Action::None);
+    assert!(d.state.queue.iter().any(|c| c.supervisor == LEAD));
+}
+
+#[test]
+fn stop_messages_offer_only_what_the_app_offers() {
+    let src = include_str!("mod.rs");
+    assert!(
+        !src.contains("give the lead a direction"),
+        "the app has no such action; it has \"message the lead\""
+    );
+}
+
+fn limit(at: Option<i64>) -> crate::setback::Setback {
+    crate::setback::Setback {
+        provider: "Claude Code".into(),
+        what: if at.is_some() { "reached its usage limit" } else { "is not signed in" }.into(),
+        message: "You've hit your limit".into(),
+        retry_at_ms: at,
+        reset_known: at.is_some(),
+        remedy: at.is_none().then(|| "Sign in with `claude login` in a terminal".into()),
+    }
+}
+
+#[test]
+fn work_held_by_a_usage_limit_waits_for_the_reset_and_then_runs_by_itself() {
+    let reset = T0 + 2 * 60 * 60_000;
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let failed = WorkerOutcome::TurnFailed { reason: "limit".into(), setback: Some(limit(Some(reset))) };
+    let d = worked(&s, "greet", failed, Evidence::default());
+    // No retry into the limit, no bounce to the lead (on the same provider): the team waits.
+    assert_eq!(d.action, Action::None, "{:?}", d.action);
+    assert_eq!(d.state.task("greet").unwrap().state, TaskState::Ready);
+    assert_eq!(d.state.task("greet").unwrap().attempts, 0, "not an attempt");
+    assert_eq!(d.state.outage("claude_code", T0 + 5).and_then(|o| o.until_ms), Some(reset));
+    assert_eq!((d.state.status, d.state.resume_at_ms), (OrgStatus::Waiting, Some(reset)));
+    let reason = d.state.reason.clone().unwrap();
+    assert!(reason.contains("continues by itself") && reason.contains("reached its usage limit"), "{reason}");
+    // Before the reset nothing happens; at the reset the task runs again.
+    assert_eq!(decide(&d.state, &Input::Tick { now_ms: reset - 1 }).unwrap().state, d.state);
+    let go = decide(&d.state, &Input::Tick { now_ms: reset }).unwrap();
+    assert!(matches!(&go.action, Action::Work { task, .. } if task == "greet"), "{:?}", go.action);
+    assert_eq!(
+        (go.state.status, go.state.auto_resumes, go.state.resume_at_ms),
+        (OrgStatus::Running, 1, None)
+    );
+    // A turn that ran clears the outage and the count.
+    let done = worked(&go.state, "greet", delivered("Done"), Evidence::default());
+    assert!(done.state.unavailable.is_empty());
+    assert_eq!(done.state.auto_resumes, 0);
+}
+
+#[test]
+fn a_lead_held_by_a_usage_limit_is_asked_again_after_the_reset_within_a_bound() {
+    let mut s = started();
+    let mut now = T0;
+    for n in 0..=crate::setback::MAX_AUTO_RETRIES {
+        let reset = now + 60_000;
+        let turns = s.supervision_turns;
+        let d = decide(
+            &s,
+            &Input::SupervisionFailed {
+                agent: LEAD.into(),
+                reason: "limit".into(),
+                now_ms: now,
+                setback: Some(limit(Some(reset))),
+            },
+        )
+        .unwrap();
+        assert_eq!(d.state.status, OrgStatus::Waiting);
+        assert_eq!(d.state.supervision_turns, turns - 1, "a turn that did not run uses no budget");
+        if n == crate::setback::MAX_AUTO_RETRIES {
+            assert_eq!(d.state.resume_at_ms, None, "the user decides now");
+            assert!(d.state.reason.clone().unwrap().contains("already waited and continued"));
+            return;
+        }
+        assert_eq!(d.state.resume_at_ms, Some(reset));
+        let go = decide(&d.state, &Input::Tick { now_ms: reset }).unwrap();
+        assert!(
+            matches!(&go.action, Action::Supervise { checkpoint } if checkpoint.items == vec![CheckpointItem::Plan]),
+            "{:?}",
+            go.action
+        );
+        s = go.state;
+        now = reset;
+    }
+}
+
+#[test]
+fn a_refused_login_waits_for_the_user_with_the_remedy() {
+    let d = decide(
+        &started(),
+        &Input::SupervisionFailed {
+            agent: LEAD.into(),
+            reason: "x".into(),
+            now_ms: T0,
+            setback: Some(limit(None)),
+        },
+    )
+    .unwrap();
+    assert_eq!((d.state.status, d.state.resume_at_ms), (OrgStatus::Waiting, None));
+    let reason = d.state.reason.clone().unwrap();
+    assert!(reason.contains("not signed in") && reason.contains("claude login"), "{reason}");
+    // Core's clock never resumes it; the user's resume does.
+    assert_eq!(
+        decide(&d.state, &Input::Tick { now_ms: T0 + OUTAGE_MS * 10 }).unwrap().state.status,
+        OrgStatus::Waiting
+    );
+    // A worker's refused login is not retried: its supervisor decides.
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let w = worked(
+        &s,
+        "greet",
+        WorkerOutcome::TurnFailed { reason: "x".into(), setback: Some(limit(None)) },
+        Evidence::default(),
+    );
+    assert!(matches!(w.action, Action::Supervise { .. }), "{:?}", w.action);
+    assert!(w.context.iter().any(|c| c.text.contains("claude login")));
 }

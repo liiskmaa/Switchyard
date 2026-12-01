@@ -27,7 +27,9 @@ without asking.
   `session/new` fails with "Gemini API key is missing or not configured".
 - Free tier: Pro models have a quota of **0**; `gemini-3-flash-preview` ran out after about ten
   requests in a day; quota errors come back as JSON-RPC error `429` on `session/prompt` with
-  Google's explanation and a retry time.
+  Google's explanation and a retry time. The turn's `failure` (ADR 0049) is `usage_limit` (the text
+  names a quota) or `rate_limit`, with the wait from "retry in 23.4s" / `retryDelay`; `401`/`403` are
+  `auth` (a missing or invalid `GEMINI_API_KEY`).
 
 ### Protocol (ACP v1)
 

@@ -90,6 +90,10 @@ pub enum DomainEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<serde_json::Value>,
         result: Option<String>,
+        /// Why a failed turn failed, as the provider reported it (ADR 0049).
+        /// Absent for turns that did not fail and from events journaled before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<crate::TurnFailure>,
     },
     #[serde(rename = "agent.permission_requested")]
     AgentPermissionRequested {

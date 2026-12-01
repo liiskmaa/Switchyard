@@ -66,3 +66,14 @@ export const onCoreEvent = (handler: (event: EventEnvelope) => void): Promise<Un
 
 export const onLive = (handler: (output: LiveOutput) => void): Promise<UnlistenFn> =>
   listen<LiveOutput>("core://live", (e) => handler(e.payload));
+
+/** Apps a workspace's worktree can be opened in (fixed list in the desktop shell). */
+export type OpenApp = "terminal" | "iterm" | "vs_code" | "phpstorm" | "finder";
+/** Opens a workspace's worktree directory in another app; the path comes from Core, not the webview. */
+export async function openWorkspace(workspaceId: string, app: OpenApp): Promise<void> {
+  try {
+    await invoke<void>("workspace_open", { workspaceId, app });
+  } catch (error) {
+    throw toCoreError(error);
+  }
+}

@@ -700,7 +700,7 @@ Everything is in the journal (**Activity**) and the Core log, so you can always 
   are not limited to the workspace. With auto mode on, that applies to every command an agent runs.
 - **One step at a time** per task and per team; parallelism comes from separate tasks/workspaces.
 - **Corrections reach the next turn**: you can't redirect an agent in the middle of a turn.
-- **Agent reports can be wrong or missing.** Long final messages (over about 8 KB) lose their report.
+- **Agent reports can be wrong or missing.** Very long final messages (over about 64 KB) lose their report.
 - **Teams are the newest part** and proven only with scripted test agents so far.
 - **No timeouts on a turn that never ends**: it waits for you.
 - **No provider fallback**: if a chosen AI is unavailable, the step waits.
