@@ -33,8 +33,9 @@ capabilities}`. Background: [agent-integration.md](../architecture/agent-integra
 | `DecisionSource` | `operator`, `timeout`, `agent_cancelled`, `agent_exited`, `core_shutdown`, `core_restart` |
 | `PermissionDecision` | `Allow` (original input) \| `Deny { message }` |
 
-Claude Code: everything is supported except `steer_running_turn` (unsupported, verified) and
-`usage_tokens` (unknown: reported by the CLI, not surfaced). Codex: `denial_reason_to_agent`,
+Claude Code: everything is supported except `steer_running_turn` (unsupported, verified);
+`usage_tokens` comes per turn from `model_usage_since_last_result` (input counts cache reads and
+writes, `cached_input_tokens` the cache reads). Codex: `denial_reason_to_agent`,
 `caller_assigned_session_id`, `cost` and `file_read_tool` are unsupported, `steer_running_turn` is
 unknown (Codex has `turn/steer`; Switchyard does not use it), the rest are supported. See
 [codex-integration.md](../architecture/codex-integration.md).

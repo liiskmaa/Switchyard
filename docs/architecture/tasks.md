@@ -109,7 +109,7 @@ Allowed types per role:
 | review | `review` (with `result`), `blocker`, `question` |
 
 Limits: 6 KiB of JSON, a 2000-character summary, 50 findings, 10 proposed subtasks, 20 test commands. Unknown fields
-are kept in `unexpected_fields` and ignored. Context v5 adds `organization.objective_file` (see organizations.md). Journaled agent text is capped at 64 KiB per message (8 KiB until 2026-12-01), so
+are kept in `unexpected_fields` and ignored. Context v5 adds `organization.objective_file` (see organizations.md); v6 adds `project_instructions`, the project's instruction files present in the workspace, with what each role does with them. Journaled agent text is capped at 64 KiB per message (8 KiB until 2026-12-01), so
 the context asks for a short final message, and a report lost to truncation is recorded as such.
 
 ## Guarantees

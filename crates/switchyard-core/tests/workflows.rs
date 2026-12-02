@@ -495,7 +495,7 @@ async fn step_through_holds_each_hand_off_and_previews_it() {
         .unwrap();
     let preview = f.client.call::<WorkflowsPreviewNext>(TaskIdParams { task_id: task }).await.unwrap();
     assert_eq!((preview.step_key.as_str(), preview.role.as_str()), ("implement#1", "implement"));
-    assert!(preview.prompt.starts_with("SWITCHYARD TASK CONTEXT v5"));
+    assert!(preview.prompt.starts_with("SWITCHYARD TASK CONTEXT v6"));
     assert_eq!(preview.context["investigation"]["summary"], "found");
     assert_eq!(preview.context["operator_notes"], json!(["Keep the change small."]));
 
@@ -615,6 +615,56 @@ async fn a_failed_session_is_retried_once_then_waits() {
     f.client.call::<WorkflowsResume>(TaskIdParams { task_id: task }).await.unwrap();
     let d = wait_delivery(&f, task).await;
     assert_eq!(keys(&d)[..3], ["investigate#1", "investigate#1@2", "investigate#1@3"]);
+}
+
+/// ADR 0050: a workflow that waits for the user is diagnosed by another
+/// provider; a `resume` remedy is taken by itself, once, and journaled.
+#[tokio::test]
+async fn a_diagnosis_that_says_resume_resumes_once() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 1_000;
+    })
+    .await;
+    let d = json!({ "cause": "environment", "summary": "The agent's login failed twice; it works again now.",
+        "evidence": ["agent.failed"], "remedy": "resume" });
+    let spec = json!({
+        "investigate": { "report": report("findings", "found") },
+        "implement": { "report": report("implementation", "done") },
+        "review": { "report": review("approved") },
+        "diagnose": { "text": format!("Checked.\n```switchyard-diagnosis\n{d}\n```") },
+    });
+    let task = create_task(&f, &spec).await;
+    let wf = start(&f, task, claude_everywhere()).await.unwrap();
+    let ws = workspace_dir(&f, wf.workspace_id.unwrap()).await;
+    std::fs::write(ws.join(".fake-claude-fail"), "").unwrap();
+    wait_status(&f, task, "waiting").await;
+    std::fs::remove_file(ws.join(".fake-claude-fail")).unwrap();
+    let d = wait_delivery(&f, task).await;
+    assert_eq!(keys(&d)[..3], ["investigate#1", "investigate#1@2", "investigate#1@3"]);
+    let diagnosed: Vec<Value> = f
+        .client
+        .call::<EventsList>(EventsListParams {
+            event_types: vec!["task.diagnosed".into()],
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(diagnosed.len(), 1, "{diagnosed:?}");
+    assert_eq!(diagnosed[0]["applied"], "Resumed the workflow.");
+    assert!(!diagnosed[0]["by"].as_str().unwrap().starts_with("Claude"), "another provider diagnosed");
+    // The task's usage adds up every turn: the fake Claude reports 100 tokens (60 cached) and a cost
+    // per completed turn; the diagnostician's read-only session counts too.
+    let u = detail(&f, task).await.usage;
+    assert!(u.total_tokens >= 300 && u.total_tokens == u.input_tokens + u.output_tokens, "{u:?}");
+    assert!(u.cached_input_tokens >= 180 && u.cost_usd.is_some_and(|c| c > 0.0), "{u:?}");
+    let sessions = detail(&f, task).await.assignments.iter().filter(|a| a.session_id.is_some()).count();
+    assert!(u.sessions as usize > sessions, "the diagnosis session is counted: {u:?}");
 }
 
 /// ADR 0049: a step whose turn hits the provider's usage limit is not

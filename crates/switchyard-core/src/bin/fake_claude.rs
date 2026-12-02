@@ -242,7 +242,8 @@ impl Fake {
             json!({})
         } else {
             self.total_cost_usd += FAKE_TURN_COST_USD;
-            json!({"fake-model": {"costUSD": FAKE_TURN_COST_USD}})
+            json!({"fake-model": {"costUSD": FAKE_TURN_COST_USD, "inputTokens": 10, "cacheReadInputTokens": 60,
+                "cacheCreationInputTokens": 10, "outputTokens": 20, "thinkingTokens": 5}})
         };
         let mut v = json!({"type": "result", "subtype": if success { "success" } else { "error_during_execution" },
             "is_error": !success, "duration_ms": 10, "num_turns": 1, "total_cost_usd": self.total_cost_usd,

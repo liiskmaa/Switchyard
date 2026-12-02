@@ -187,6 +187,16 @@ impl IntegrationService {
             .await
             .map_err(errors::storage)?;
 
+        // A review stays valid across updates from the target: the source
+        // may be the reviewed content plus clean merges of the target's own
+        // commits, checked from Git (ADR 0034 addendum).
+        let carried = match &task_facts.review {
+            Some((_, Some(reviewed), _)) if *reviewed != source_tree && !uncommitted_changes => git
+                .is_tree_plus_clean_merges(&root, &source_commit, reviewed, &target_commit, 20)
+                .await
+                .map_err(git_err)?,
+            _ => false,
+        };
         let review = review_fact(
             settings.require_review,
             task_id.is_some(),
@@ -194,6 +204,7 @@ impl IntegrationService {
             &source_tree,
             w.id,
             uncommitted_changes,
+            carried,
         );
         // A run counts only for this exact commit and the current command
         // configuration and policy decisions.
@@ -257,6 +268,7 @@ fn review_fact(
     source_tree: &str,
     workspace: Uuid,
     uncommitted: bool,
+    carried: bool,
 ) -> ReviewFact {
     let fail = |detail: &str| ReviewFact { required, satisfied: false, detail: detail.to_owned() };
     if !has_task {
@@ -282,6 +294,13 @@ fn review_fact(
             required,
             satisfied: true,
             detail: "The latest review approved exactly this content.".into(),
+        },
+        Some(_) if carried => ReviewFact {
+            required,
+            satisfied: true,
+            detail: "The latest review approved this work; since then only clean merges of the target branch's own \
+                     commits were added."
+                .into(),
         },
         Some(_) if uncommitted => fail(
             "The source commit does not contain the content the latest review approved: commit the workspace (or, if \

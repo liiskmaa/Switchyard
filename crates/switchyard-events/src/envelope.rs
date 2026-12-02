@@ -468,6 +468,11 @@ pub enum DomainEvent {
     /// now (`code`, `title`), or nothing (`None`), and what Switchyard did.
     #[serde(rename = "task.stuck_changed")]
     TaskStuckChanged { code: Option<String>, title: Option<String>, remedy: Option<String> },
+    /// The diagnostician (ADR 0050) looked at why the work waits: the wait's
+    /// `signature`, its answer (a claim: cause, summary, evidence, remedy,
+    /// message, bug report), who answered, and what Switchyard did by itself.
+    #[serde(rename = "task.diagnosed")]
+    TaskDiagnosed { signature: String, diagnosis: Value, by: String, applied: Option<String> },
     /// Step-through mode turned on or off (ADR 0043).
     #[serde(rename = "workflow.step_through_changed")]
     WorkflowStepThroughChanged { on: bool, by: String },
@@ -645,6 +650,7 @@ impl DomainEvent {
             Self::WorkflowDirected { .. } => "workflow.directed",
             Self::WorkflowStepThroughChanged { .. } => "workflow.step_through_changed",
             Self::TaskStuckChanged { .. } => "task.stuck_changed",
+            Self::TaskDiagnosed { .. } => "task.diagnosed",
             Self::SupervisorAsked { .. } => "supervisor.asked",
             Self::SupervisorAnswered { .. } => "supervisor.answered",
             Self::WorkflowCancelled { .. } => "workflow.cancelled",
@@ -882,6 +888,12 @@ mod tests {
                 code: Some("silent_agent".into()),
                 title: Some("x".into()),
                 remedy: None,
+            },
+            DomainEvent::TaskDiagnosed {
+                signature: "x".into(),
+                diagnosis: serde_json::json!({ "cause": "agent" }),
+                by: "Codex".into(),
+                applied: None,
             },
             DomainEvent::SupervisorAsked { message_id: new_id(), by: "desktop".into() },
             DomainEvent::SupervisorAnswered {

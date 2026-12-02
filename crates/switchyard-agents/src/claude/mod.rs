@@ -65,7 +65,8 @@ pub fn capabilities() -> Capabilities {
         denial_reason_to_agent: Supported,
         caller_assigned_session_id: Supported,
         // Claude reports usage, but Switchyard does not surface it for Claude.
-        usage_tokens: Unknown,
+        // Per turn from `model_usage_since_last_result` (verified 2.1.322 transcripts).
+        usage_tokens: Supported,
         cost: Supported,
         file_read_tool: Supported,
     }

@@ -500,7 +500,7 @@ fn prompts_carry_scope_evidence_and_status_labels() {
             supersedes: None,
         })
         .collect();
-    let p = render_supervisor(&d.state, checkpoint, &entries, &["codex: gpt-6-luna".into()], None);
+    let p = render_supervisor(&d.state, checkpoint, &entries, &["codex: gpt-6-luna".into()], None, &[]);
     assert!(p.contains("\"role\": \"supervise\"") && p.contains("OUTSIDE the task's scope: x"));
     assert!(p.contains("(verified, from core)") && p.contains("```switchyard-org"));
     assert!(p.contains("one session at a time"));
@@ -602,6 +602,24 @@ fn the_watchdog_hands_a_stuck_team_to_its_lead() {
     // Not while the team waits for the user's answer.
     s.question_from = Some(LEAD.into());
     assert_eq!(decide(&s, &Input::Nudge { text: "x".into(), now_ms: T0 }).unwrap().state, s);
+}
+
+/// ADR 0050: the diagnostician's advice continues a stopped team like a
+/// nudge, but it is recorded as a claim, never as verified context.
+#[test]
+fn the_diagnosticians_advice_reaches_the_lead_as_a_claim() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    s.status = OrgStatus::Waiting;
+    s.reason = Some("Nothing can run.".into());
+    let d =
+        decide(&s, &Input::Advise { text: "The plan names a missing file.".into(), now_ms: T0 + 9 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Running);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    let c = d.context.last().unwrap();
+    assert_eq!((c.status, c.source.as_str()), (ContextStatus::Claim, "diagnostician"));
 }
 
 #[test]
@@ -993,7 +1011,7 @@ fn work_for_a_provider_that_is_out_goes_to_the_supervisor_until_it_is_back() {
     assert_eq!(checkpoint.supervisor, LEAD);
     assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
     assert!(d.state.task("greet").unwrap().summary.as_deref().unwrap().contains("claude_code is out"));
-    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None);
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[]);
     assert!(prompt.contains("## Providers that are out"), "{prompt}");
     assert!(prompt.contains("could not run"), "{prompt}");
     // An hour later it is tried again.
@@ -1213,7 +1231,7 @@ fn the_objective_file_carries_the_whole_description() {
 
     let checkpoint =
         Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
-    let with = render_supervisor(&s, &checkpoint, &[], &[], Some(OBJECTIVE_FILE));
+    let with = render_supervisor(&s, &checkpoint, &[], &[], Some(OBJECTIVE_FILE), &[]);
     assert!(with.contains("`.switchyard/objective.md`") && with.contains("name the sections"));
-    assert!(!render_supervisor(&s, &checkpoint, &[], &[], None).contains("objective.md"));
+    assert!(!render_supervisor(&s, &checkpoint, &[], &[], None, &[]).contains("objective.md"));
 }

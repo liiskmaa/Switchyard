@@ -83,6 +83,13 @@ pub(super) async fn ask_supervisor(
     conn.state.tasks.ask_supervisor(p.task_id, p.text, actor(conn)).await
 }
 
+pub(super) async fn diagnosis(
+    conn: &Connection,
+    p: switchyard_protocol::methods::TaskIdParams,
+) -> Result<switchyard_protocol::methods::DiagnosisResult, ProtocolError> {
+    conn.state.tasks.diagnosis(p.task_id).await
+}
+
 pub(super) async fn watchdog(
     conn: &Connection,
     _p: switchyard_protocol::methods::WatchdogListParams,

@@ -636,6 +636,29 @@ pub struct TaskDetail {
     /// The workflow's test gate runs, oldest first (ADR 0039).
     #[serde(default)]
     pub test_runs: Vec<TestRunInfo>,
+    /// What the task's agents used, as their CLIs reported it.
+    #[serde(default)]
+    pub usage: TaskUsage,
+}
+
+/// Tokens and cost of every agent turn on a task: its own and its subtasks'
+/// assignments, a team's supervisors, and the read-only sessions of its
+/// supervisor, goal check and diagnostician. Only what the CLIs reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskUsage {
+    /// Prompt tokens, cache reads and writes included.
+    pub input_tokens: u64,
+    /// The part of `input_tokens` read from the provider's cache.
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    /// Where the provider reports cost (Claude).
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    pub turns: u32,
+    /// Turns whose CLI reported no token counts (an interrupted turn, say).
+    pub turns_without_tokens: u32,
+    pub sessions: u32,
 }
 
 /// One run of the workflow's test gate (ADR 0039): what Core ran, what the
@@ -802,6 +825,20 @@ pub struct WatchdogListResult {
 }
 
 method!(WatchdogList, "watchdog.list", WatchdogListParams, WatchdogListResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisResult {
+    /// The diagnosis of the task's current wait, if there is one.
+    #[serde(default)]
+    pub diagnosis: Option<crate::model::DiagnosisInfo>,
+    /// A diagnosis runs now.
+    pub running: bool,
+    /// Why the last attempt for the current wait gave no diagnosis.
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+method!(DiagnosisGet, "diagnosis.get", TaskIdParams, DiagnosisResult);
 method!(SupervisorGet, "supervisor.get", TaskIdParams, SupervisorInfo);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

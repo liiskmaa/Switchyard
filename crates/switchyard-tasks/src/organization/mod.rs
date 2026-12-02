@@ -575,7 +575,7 @@ pub struct NewContext {
     pub text: String,
     pub task: Option<String>,
     pub agent: Option<String>,
-    /// `core`, `user` or `agent:<key>`.
+    /// `core`, `user`, `diagnostician` (ADR 0050) or `agent:<key>`.
     pub source: String,
     pub supersedes: Option<i64>,
 }
@@ -673,6 +673,13 @@ pub enum Input {
     /// Switchyard's watchdog (ADR 0045) found the team stuck (its resumes
     /// keep stopping at the same place): the lead decides how to continue.
     Nudge {
+        text: String,
+        now_ms: i64,
+    },
+    /// Switchyard's diagnostician (ADR 0050) found why the team stopped: its
+    /// assessment reaches the lead like a nudge, but as an agent's claim, not
+    /// as verified context.
+    Advise {
         text: String,
         now_ms: i64,
     },
@@ -1323,7 +1330,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 schedule(&mut d, *now_ms);
             }
         }
-        Input::Nudge { text, now_ms } => {
+        Input::Nudge { text, now_ms } | Input::Advise { text, now_ms } => {
             if matches!(state.status, OrgStatus::Done | OrgStatus::Cancelled) || state.question_from.is_some()
             {
                 return Ok(d);
@@ -1332,14 +1339,12 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             else {
                 return Ok(d);
             };
+            let (status, author) = match input {
+                Input::Advise { .. } => (ContextStatus::Claim, "diagnostician"),
+                _ => (ContextStatus::Verified, "core"),
+            };
             d.changes.push(Change::Observed { task: ROOT.into(), text: text.clone() });
-            d.context.push(ctx(
-                ContextKind::Observation,
-                ContextStatus::Verified,
-                text.clone(),
-                None,
-                "core",
-            ));
+            d.context.push(ctx(ContextKind::Observation, status, text.clone(), None, author));
             d.state.enqueue(&lead, ROOT, CheckpointItem::Observed { task: ROOT.into(), text: text.clone() });
             if d.state.status == OrgStatus::Waiting {
                 d.state.status = OrgStatus::Running;

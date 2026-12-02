@@ -17,7 +17,40 @@ use crate::report::{MAX_REPORT_BYTES, TestKind, TriageDecision};
 /// `test_results` for the test gate, `subtask` for work on a planned subtask.
 /// v4 (ADR 0043): `investigation`.
 /// v5: `organization.objective_file`, the objective in full in the workspace.
-pub const CONTEXT_VERSION: u32 = 5;
+/// v6: `project_instructions`, the project's own instruction files.
+pub const CONTEXT_VERSION: u32 = 6;
+
+/// The project's own instruction files Core looks for in the workspace, as
+/// the agents' CLIs name them. Claude Code runs with `--restricted`, which
+/// also keeps it from loading CLAUDE.md itself [verified 2.1.334], so every
+/// context points to them instead.
+pub const PROJECT_INSTRUCTION_FILES: [&str; 4] = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+
+/// What an agent is told about the project's instruction files, by role.
+pub fn instructions_note(files: &[String], role: Option<Role>) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let list = files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+    let what = match role {
+        Some(Role::Review) => {
+            "Check whether the change leaves them out of date; if so, report that as a finding."
+        }
+        Some(_) => {
+            "If your work changes what they describe (structure, commands, conventions, decisions), update them as \
+             part of your change when they are in your scope; otherwise say in your report's details what should \
+             change."
+        }
+        None => {
+            "Plan with them, and when the work changes what they describe, make keeping them current part of the \
+             plan (a task whose scope includes them)."
+        }
+    };
+    format!(
+        "\nThe project's own instructions for agents are in {list} in the workspace: read them first; they describe \
+         how this project is built and worked on. {what}\n"
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextDependency {
@@ -154,6 +187,9 @@ pub struct TaskContext {
     /// The investigation's report and the files it opened (context v4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub investigation: Option<ContextInvestigation>,
+    /// The project's instruction files present in the workspace (v6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_instructions: Vec<String>,
 }
 
 impl TaskContext {
@@ -299,6 +335,7 @@ pub fn render(ctx: &TaskContext) -> String {
     ) + &subtask_note(ctx)
         + &reasoning_note(ctx)
         + &investigation_note(ctx)
+        + &instructions_note(&ctx.project_instructions, Some(ctx.role))
 }
 
 #[cfg(test)]
@@ -328,6 +365,7 @@ mod tests {
             reasoning: None,
             test_results: None,
             subtask: None,
+            project_instructions: vec![],
             investigation: None,
         }
     }
@@ -359,7 +397,7 @@ mod tests {
     fn the_rendered_context_contains_the_structured_context_and_the_report_contract() {
         let c = ctx(Role::Implement);
         let p = render(&c);
-        assert!(p.starts_with("SWITCHYARD TASK CONTEXT v5"));
+        assert!(p.starts_with("SWITCHYARD TASK CONTEXT v6"));
         assert!(p.contains(&c.task_id.to_string()) && p.contains("No panic on empty input"));
         assert!(p.contains("```switchyard-report") && p.contains("\"type\": \"implementation\""));
         assert!(p.contains("does not approve, start or authorize anything"));
@@ -393,5 +431,24 @@ mod tests {
         let p = render(&c);
         assert!(p.contains("\"files_read\": [\n      \"src/a.rs\""), "{p}");
         assert!(p.contains("Start from those files"));
+    }
+
+    /// Claude runs with `--restricted`, which keeps it from loading CLAUDE.md
+    /// itself: the context names the project's instruction files, and each
+    /// role is told what to do with them.
+    #[test]
+    fn the_project_instructions_are_named_for_every_role() {
+        let mut c = ctx(Role::Implement);
+        assert!(!render(&c).contains("instructions for agents"), "no files, no note");
+        c.project_instructions = vec!["CLAUDE.md".into(), "AGENTS.md".into()];
+        let p = render(&c);
+        assert!(p.contains("`CLAUDE.md`, `AGENTS.md`") && p.contains("update them as part of your change"));
+        let mut r = ctx(Role::Review);
+        r.project_instructions = vec!["CLAUDE.md".into()];
+        assert!(render(&r).contains("report that as a finding"));
+        assert!(
+            instructions_note(&["AGENTS.md".into()], None)
+                .contains("make keeping them current part of the plan")
+        );
     }
 }

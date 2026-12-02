@@ -18,8 +18,8 @@ use switchyard_protocol::methods::{
     WorkspacesRestore, WorkspacesVerify,
 };
 use switchyard_protocol::methods::{
-    AgentsModels, SupervisorAsk, SupervisorGet, WatchdogList, WorkflowsCancel, WorkflowsGet, WorkflowsPause,
-    WorkflowsPreviewNext, WorkflowsRequestCorrection, WorkflowsResume, WorkflowsSetSettings,
+    AgentsModels, DiagnosisGet, SupervisorAsk, SupervisorGet, WatchdogList, WorkflowsCancel, WorkflowsGet,
+    WorkflowsPause, WorkflowsPreviewNext, WorkflowsRequestCorrection, WorkflowsResume, WorkflowsSetSettings,
     WorkflowsSetStepThrough, WorkflowsSettings, WorkflowsStart,
 };
 use switchyard_protocol::methods::{
@@ -126,6 +126,7 @@ const ALLOWED_METHODS: &[&str] = &[
     WorkflowsResume::NAME,
     SupervisorAsk::NAME,
     WatchdogList::NAME,
+    DiagnosisGet::NAME,
     OrganizationsDecideScope::NAME,
     WorkflowsSetStepThrough::NAME,
     WorkflowsPreviewNext::NAME,

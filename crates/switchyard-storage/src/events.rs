@@ -39,6 +39,21 @@ pub fn append(conn: &Connection, draft: EventDraft) -> Result<EventEnvelope, Sto
 
 /// Reads events in ascending `seq` order.
 pub fn read(conn: &Connection, filter: &EventFilter) -> Result<Vec<EventEnvelope>, StorageError> {
+    read_ordered(conn, filter, false)
+}
+
+/// The newest `filter.limit` events that match, returned oldest first.
+pub fn read_newest(conn: &Connection, filter: &EventFilter) -> Result<Vec<EventEnvelope>, StorageError> {
+    let mut v = read_ordered(conn, filter, true)?;
+    v.reverse();
+    Ok(v)
+}
+
+fn read_ordered(
+    conn: &Connection,
+    filter: &EventFilter,
+    newest: bool,
+) -> Result<Vec<EventEnvelope>, StorageError> {
     let mut sql = format!("SELECT {COLUMNS} FROM events WHERE seq > ?");
     let mut args: Vec<SqlValue> = vec![SqlValue::Integer(filter.after_seq.unwrap_or(0))];
     if let Some(project_id) = filter.project_id {
@@ -59,7 +74,7 @@ pub fn read(conn: &Connection, filter: &EventFilter) -> Result<Vec<EventEnvelope
         sql.push(')');
         args.extend(filter.event_types.iter().cloned().map(SqlValue::Text));
     }
-    sql.push_str(" ORDER BY seq ASC LIMIT ?");
+    sql.push_str(if newest { " ORDER BY seq DESC LIMIT ?" } else { " ORDER BY seq ASC LIMIT ?" });
     args.push(SqlValue::Integer(i64::from(filter.limit)));
 
     let mut stmt = conn.prepare_cached(&sql)?;

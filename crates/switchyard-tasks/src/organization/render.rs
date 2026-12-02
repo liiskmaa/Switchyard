@@ -110,6 +110,7 @@ pub fn render_supervisor(
     entries: &[ContextEntry],
     available: &[String],
     objective_file: Option<&str>,
+    project_instructions: &[String],
 ) -> String {
     let me = state.agent(&checkpoint.supervisor);
     let task = state.task(&checkpoint.task);
@@ -139,6 +140,7 @@ pub fn render_supervisor(
              copying them. Switchyard rewrites it before every turn; it is not part of the change.\n"
         ));
     }
+    p.push_str(&crate::context::instructions_note(project_instructions, None));
     if let Some(t) = task {
         p.push_str(&format!("\n## Your scope: {} (task key {})\n", t.title, t.key));
         if let Some(d) = &t.description {

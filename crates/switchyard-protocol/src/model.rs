@@ -1013,6 +1013,40 @@ pub struct StuckItem {
     pub remedy_applied: Option<String>,
 }
 
+/// A suspected Switchyard bug from a diagnosis (ADR 0050).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisBug {
+    pub title: String,
+    #[serde(default)]
+    pub observed: String,
+    #[serde(default)]
+    pub expected: String,
+    #[serde(default)]
+    pub reproduce: String,
+}
+
+/// The diagnostician's answer for the task's current wait (ADR 0050): a claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisInfo {
+    /// `provider`, `agent`, `task`, `environment`, `switchyard` or `unknown`.
+    pub cause: String,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// `resume`, `message_lead`, `ask_user`, `stop` or `none`.
+    pub remedy: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub bug: Option<DiagnosisBug>,
+    /// Which agent diagnosed (provider).
+    pub by: String,
+    /// What Switchyard did by itself, if anything.
+    #[serde(default)]
+    pub applied: Option<String>,
+    pub at_ms: i64,
+}
+
 /// One message of a task's supervisor conversation (ADR 0041).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorMessage {

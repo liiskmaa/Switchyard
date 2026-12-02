@@ -69,6 +69,18 @@ const WATCHED: [&str; 8] = [
 /// agent reported (ADR 0032's known limitation): preparation is retried.
 const TRANSIENT_BLOCKERS: [&str; 2] = ["agent_working", "workspace_invalid"];
 
+/// Whether delivery may update the workspace from the target by itself: the
+/// integration is open and its only blocker besides validation is that the
+/// target has new commits, which Git found merge cleanly.
+pub(crate) fn auto_update_applies(d: &IntegrationDetail) -> bool {
+    let i = &d.integration;
+    i.status == IntegrationStatus::Open
+        && i.blockers.iter().any(|b| b.code == "out_of_date")
+        && i.blockers
+            .iter()
+            .all(|b| matches!(b.code.as_str(), "out_of_date" | "validation_required" | "validation_failed"))
+}
+
 /// The delivery state of an integration, read from M7's record only (its
 /// status, blockers, runs and the policy's decision for each command).
 pub(crate) fn delivery_fact(d: &IntegrationDetail) -> Delivery {
@@ -206,7 +218,7 @@ pub(super) fn bindings_of(w: &WorkflowRecord) -> Result<RoleBindings, StorageErr
     serde_json::from_value(w.config["bindings"].clone()).map_err(corrupt)
 }
 
-fn resume_text(state: &WorkflowState) -> Option<String> {
+pub(super) fn resume_text(state: &WorkflowState) -> Option<String> {
     if !matches!(state.status, WorkflowStatus::Waiting | WorkflowStatus::Paused) {
         return None;
     }
@@ -927,7 +939,10 @@ impl TaskService {
     async fn sync_delivery(&self, task_id: Uuid, seq: Option<i64>) {
         let fact = match self.delivery_integration(task_id).await {
             Ok(id) => match self.integrations.detail(id).await {
-                Ok(d) => delivery_fact(&d),
+                Ok(d) => {
+                    self.auto_update(&d);
+                    delivery_fact(&d)
+                }
                 Err(e) => {
                     Delivery::Blocked { reason: format!("the integration cannot be read: {}", e.message) }
                 }
@@ -937,6 +952,36 @@ impl TaskService {
         if let Err(e) = self.apply_input(task_id, Input::Delivery(fact), seq, "workflow".into()).await {
             tracing::warn!(%task_id, ?e, "cannot record the delivery state");
         }
+    }
+
+    /// The target branch moved and Git found the merge clean: delivery
+    /// updates the workspace from it by itself (a merge commit inside the
+    /// workspace, never on the target), once per target commit. Conflicts,
+    /// uncommitted work or a busy workspace wait for the user; approving
+    /// what reaches the target always stays with the user. Runs in the
+    /// background; the integration's events bring delivery forward.
+    fn auto_update(&self, d: &IntegrationDetail) {
+        let i = &d.integration;
+        if !auto_update_applies(d) {
+            return;
+        }
+        let key = (i.id, i.target_commit.clone());
+        {
+            let mut tried = self.auto_updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !tried.insert(key) {
+                return;
+            }
+        }
+        let svc = self.clone();
+        let (id, target) = (i.id, i.target_commit.clone());
+        tokio::spawn(async move {
+            if let Err(e) = svc.integrations.update_from_target_clean(id, "workflow".into(), target).await {
+                tracing::info!(%id, error = %e.message, "delivery did not update the workspace by itself");
+                // The target may have moved again: prepare anew, so the next
+                // clean target gets its own try (or the user sees why not).
+                let _ = svc.integrations.refresh(id).await;
+            }
+        });
     }
 
     /// Preparation itself failed (for example the target branch is gone):

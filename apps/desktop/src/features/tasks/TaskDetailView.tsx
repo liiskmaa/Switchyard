@@ -4,11 +4,11 @@ import { Badge, Button, EmptyState, ErrorNotice, Panel } from "../../components/
 import { AutoModeBadge } from "../policies/AutoMode";
 import { providerName } from "../../lib/agents";
 import { toCoreError, type CoreRequestError } from "../../lib/core";
-import { MESSAGE_LABEL, describeEvent, formatClock, formatRelative, shortId } from "../../lib/format";
+import { MESSAGE_LABEL, describeEvent, formatClock, formatRelative, formatTokens, shortId } from "../../lib/format";
 import { useNow } from "../../lib/useNow";
 import { navigate } from "../../stores/navigation";
 import { useCoreQuery } from "../../stores/useCoreQuery";
-import type { AgentProvider, Task, TaskDetail, TaskMessage, TaskRole, Workspace } from "../../types/protocol";
+import type { AgentProvider, Task, TaskDetail, TaskMessage, TaskRole, TaskUsage, Workspace } from "../../types/protocol";
 import { listAgents } from "../agents/api";
 import {
   addDependency,
@@ -220,6 +220,21 @@ function Assign({ task, roles, workspaces, onDone }: { task: Task; roles: TaskRo
   );
 }
 
+/** The task's total token use (and cost where the provider reports it), with the breakdown on hover. */
+function UsageLine({ u }: { u: TaskUsage }) {
+  const detail = [
+    `${u.input_tokens.toLocaleString()} input tokens (${u.cached_input_tokens.toLocaleString()} from cache)`,
+    `${u.output_tokens.toLocaleString()} output tokens`,
+    `${u.turns} agent turns in ${u.sessions} sessions`,
+    ...(u.turns_without_tokens > 0 ? [`${u.turns_without_tokens} turns reported no token counts`] : []),
+    // Claude reports a price for every turn, subscription or not: it is not what a subscription pays.
+    ...(typeof u.cost_usd === "number"
+      ? [`Claude turns at API prices: $${u.cost_usd.toFixed(2)} (an estimate; a subscription does not pay this)`]
+      : []),
+  ].join("\n");
+  return <span title={detail}>{formatTokens(u.total_tokens)} tokens</span>;
+}
+
 export function TaskDetailView({
   taskId,
   tasks,
@@ -281,6 +296,7 @@ export function TaskDetailView({
             <span>Updated {formatRelative(t.updated_at_ms, now)}</span>
             {d.dependencies.length > 0 ? <span>Dependencies {d.readiness}</span> : null}
             {t.origin === "proposal" ? <span>From an approved proposal</span> : null}
+            {d.usage && d.usage.turns > 0 ? <UsageLine u={d.usage} /> : null}
           </div>
         </div>
         <div className="task-header-actions">

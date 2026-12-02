@@ -1,6 +1,13 @@
 import type { EventEnvelope } from "../types/protocol";
 import { providerName } from "./agents";
 
+/** A token count in short form: 950, 12.4k, 3.1M. */
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1)}M`;
+}
+
 export function formatRelative(thenMs: number, nowMs: number): string {
   const seconds = Math.round((nowMs - thenMs) / 1000);
   if (seconds < 5) return "just now";
@@ -330,6 +337,11 @@ export function describeEvent(event: EventEnvelope): string {
     }
     case "organization.scope_proposed":
       return `The lead proposes new work outside the agreed plan: ${str(p, "title") ?? ""} (waits for your approval)`;
+    case "task.diagnosed": {
+      const d = (p as { diagnosis?: { cause?: string; summary?: string } }).diagnosis;
+      const applied = str(p, "applied");
+      return `Diagnosis (${d?.cause ?? "unknown"}): ${d?.summary ?? ""}${applied ? ` ${applied}` : ""}`;
+    }
     case "task.stuck_changed": {
       const title = str(p, "title");
       const remedy = str(p, "remedy");

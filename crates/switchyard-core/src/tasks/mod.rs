@@ -14,12 +14,14 @@
 mod again;
 mod assign;
 mod convert;
+mod diagnose;
 mod goal;
 mod organization;
 mod reactor;
 mod setbacks;
 mod supervisor;
 mod tests;
+mod usage;
 mod watchdog;
 mod workflow;
 
@@ -390,6 +392,9 @@ pub(crate) struct TaskService {
     /// What the stuck-work watchdog last found (ADR 0045).
     findings: watchdog::SharedFindings,
     watchdog_limits: switchyard_tasks::watchdog::Limits,
+    /// (integration, target commit) pairs delivery already tried to update
+    /// the workspace from by itself: one try each, so a failure never loops.
+    auto_updates: Arc<Mutex<std::collections::HashSet<(Uuid, String)>>>,
 }
 
 impl TaskService {
@@ -411,6 +416,7 @@ impl TaskService {
             workflow_locks: Arc::default(),
             findings: Arc::default(),
             watchdog_limits: switchyard_tasks::watchdog::Limits::default(),
+            auto_updates: Arc::default(),
         }
     }
 
@@ -549,6 +555,7 @@ impl TaskService {
                     messages: store::messages_for_task(c, id)?.into_iter().map(convert::message).collect(),
                     findings: store::findings_for_task(c, id)?.into_iter().map(convert::finding).collect(),
                     proposals: store::proposals_for_task(c, id)?.into_iter().map(convert::proposal).collect(),
+                    usage: usage::task_usage(c, id)?,
                     task: convert::task(c, t)?,
                 })
             })

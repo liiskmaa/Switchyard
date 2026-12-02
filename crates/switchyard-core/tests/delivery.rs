@@ -495,3 +495,77 @@ async fn delivery_completes_when_the_approving_client_disconnects() {
     wait_phase(&f, task, "delivered/delivered").await;
     wait_for_task(&f, task, TaskStatus::Completed).await;
 }
+
+fn commit_on_main(f: &Fixture, file: &str, content: &str) -> String {
+    std::fs::write(f.repo.join(file), content).unwrap();
+    git(&f.repo, &["add", file]);
+    git(
+        &f.repo,
+        &["-c", "user.name=Someone", "-c", "user.email=someone@example.com", "commit", "-q", "-m", file],
+    );
+    git(&f.repo, &["rev-parse", "main"])
+}
+
+/// The target branch moved while the team worked, and Git finds the merge
+/// clean: delivery updates the workspace by itself (a merge inside the
+/// workspace, as the workflow), validates the result and waits for the
+/// user's approval. Nothing reaches main without it.
+#[tokio::test]
+async fn a_clean_move_of_the_target_is_merged_into_the_workspace_by_itself() {
+    let f = fixture().await;
+    let task = start_task(&f, &spec_writing("feature.txt")).await;
+    approve_write(&f, task, "implement#1").await;
+    let d = wait_phase(&f, task, "waiting/needs_commit").await;
+    let moved = commit_on_main(&f, "other.txt", "someone else's work\n");
+    commit(&f, &d).await;
+    let d = wait_phase(&f, task, "waiting/awaiting_approval").await;
+    let i = integration(&f, &d).await.integration;
+    assert_eq!(i.target_commit, moved);
+    assert!(i.blockers.is_empty(), "{:?}", i.blockers);
+    let ws = Path::new(&f.core.dir.path().join("data").join("workspaces"))
+        .join(f.project_id.to_string())
+        .join(i.workspace_id.to_string());
+    assert_eq!(git(&ws, &["merge-base", "--is-ancestor", &moved, "HEAD"]), "");
+    assert!(
+        git(&ws, &["log", "-1", "--format=%s"]).starts_with("Merge main into"),
+        "a merge inside the workspace"
+    );
+    assert_eq!(git(&f.repo, &["rev-parse", "main"]), moved, "main itself did not move");
+    let ops = workflow_events(&f, task).await;
+    assert!(
+        ops.iter().any(|e| e == "integration.workspace_changed" || e.starts_with("integration.")),
+        "{ops:?}"
+    );
+    approve(&f, &d).await.unwrap();
+    wait_phase(&f, task, "delivered/delivered").await;
+}
+
+/// A move of the target that conflicts with the work is never merged by
+/// itself: delivery waits for the user and the workspace stays as it was.
+#[tokio::test]
+async fn a_conflicting_move_of_the_target_waits_for_the_user() {
+    let f = fixture().await;
+    let task = start_task(&f, &spec_writing("feature.txt")).await;
+    approve_write(&f, task, "implement#1").await;
+    let d = wait_phase(&f, task, "waiting/needs_commit").await;
+    commit_on_main(&f, "feature.txt", "a different feature\n");
+    commit(&f, &d).await;
+    let d = wait_phase(&f, task, "waiting/blocked").await;
+    let reason = d.workflow.as_ref().unwrap().reason.clone().unwrap();
+    assert!(reason.contains("conflict"), "{reason}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let i = integration(&f, &d).await.integration;
+    assert_eq!(i.status, IntegrationStatus::Conflicted, "conflicts are only predicted: no merge was started");
+    let ws = f
+        .core
+        .dir
+        .path()
+        .join("data")
+        .join("workspaces")
+        .join(f.project_id.to_string())
+        .join(i.workspace_id.to_string());
+    assert!(
+        git(&ws, &["log", "-1", "--format=%s"]) == "Add the feature",
+        "the workspace is at the user's commit"
+    );
+}

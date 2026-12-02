@@ -105,7 +105,7 @@ impl TaskService {
     }
 
     /// The referee: not the lead's provider when another one is available.
-    async fn referee(&self, lead: &str) -> Option<(AgentProvider, String)> {
+    pub(super) async fn referee(&self, lead: &str) -> Option<(AgentProvider, String)> {
         let mut fallback = None;
         let paused: Vec<String> = {
             let now = now_ms();
@@ -172,8 +172,25 @@ impl TaskService {
         };
         let prompt =
             format!("{}\nTask id: {task_id}\n", org::goal::render_prompt(&state, &changes, &decisions));
-        // Always a fresh read-only session: the referee must not carry the
-        // supervisor's conversation, nor replace it.
+        let text = self.side_turn(task_id, provider, &by, prompt).await?;
+        let mut report = org::goal::parse_verdict(&text, &state)?;
+        report.by = by;
+        self.apply_org(task_id, Input::GoalChecked { report, now_ms: now_ms() }, None)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    /// One turn of a fresh read-only session in the task's side workspace (the
+    /// goal check, the diagnostician): never the supervisor's conversation,
+    /// never the task's workspace. A provider whose turn failed is not chosen
+    /// for these checks again for a while.
+    pub(super) async fn side_turn(
+        &self,
+        task_id: Uuid,
+        provider: AgentProvider,
+        by: &str,
+        prompt: String,
+    ) -> Result<String, String> {
         let (workspace, project_id) = self.side_workspace(task_id).await.map_err(|e| e.message)?;
         let after = self
             .storage
@@ -208,22 +225,14 @@ impl TaskService {
             None => Err("Core is stopping".into()),
         };
         self.stop_session(session_id).await;
-        let text = match text {
-            Ok(t) => t,
-            Err(e) => {
-                // The agent itself failed: the next check asks another one.
-                self.findings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .referee_unusable
-                    .insert(provider.as_str().to_owned(), now_ms() + REFEREE_PAUSE_MS);
-                return Err(format!("{by}: {e}"));
-            }
-        };
-        let mut report = org::goal::parse_verdict(&text, &state)?;
-        report.by = by;
-        self.apply_org(task_id, Input::GoalChecked { report, now_ms: now_ms() }, None)
-            .await
-            .map_err(|e| e.message)
+        text.map_err(|e| {
+            // The agent itself failed: the next check asks another one.
+            self.findings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .referee_unusable
+                .insert(provider.as_str().to_owned(), now_ms() + REFEREE_PAUSE_MS);
+            format!("{by}: {e}")
+        })
     }
 }

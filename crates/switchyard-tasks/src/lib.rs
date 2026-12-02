@@ -11,10 +11,12 @@
 //! * [`organization`]: dynamic agent organizations (`organization@1`) as a pure decision function.
 //! * [`watchdog`]: decides whether a workflow or team is stuck, and the safe remedy (ADR 0045).
 //! * [`supervisor`]: the task supervisor's prompt and reply parser (ADR 0041).
+//! * [`diagnosis`]: the diagnostician's case file, answer and safe remedies (ADR 0050).
 //!
 //! Nothing here knows about Claude, Codex or any wire protocol.
 
 pub mod context;
+pub mod diagnosis;
 pub mod graph;
 pub mod model;
 pub mod organization;
@@ -24,7 +26,10 @@ pub mod supervisor;
 pub mod watchdog;
 pub mod workflow;
 
-pub use context::{CONTEXT_VERSION, ContextDependency, ContextFinding, TaskContext, render};
+pub use context::{
+    CONTEXT_VERSION, ContextDependency, ContextFinding, PROJECT_INSTRUCTION_FILES, TaskContext,
+    instructions_note, render,
+};
 pub use graph::{Readiness, readiness, would_create_cycle};
 pub use model::{
     AssignmentStatus, MessageKind, Priority, ProposalStatus, ReviewResult, Role, Severity, TaskKind,

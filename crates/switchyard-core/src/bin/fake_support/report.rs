@@ -101,6 +101,8 @@ impl TaskScript {
             Some("supervisor")
         } else if prompt.starts_with("SWITCHYARD GOAL CHECK") {
             Some("goal")
+        } else if prompt.starts_with("SWITCHYARD DIAGNOSIS") {
+            Some("diagnose")
         } else {
             None
         };

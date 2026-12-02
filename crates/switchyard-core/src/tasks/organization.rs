@@ -763,19 +763,19 @@ impl TaskService {
             .iter()
             .map(profiles::Profile::describe)
             .collect();
+        let w = self.workspaces.record(rec.workspace_id).await?;
         let objective = match org::objective_file(&state) {
-            Some(content) => {
-                let w = self.workspaces.record(rec.workspace_id).await?;
-                write_objective(&w.path, content).await
-            }
+            Some(content) => write_objective(&w.path, content).await,
             None => false,
         };
+        let instructions = super::assign::project_instructions(&w.path);
         let prompt = org::render_supervisor(
             &state,
             &checkpoint,
             &entries,
             &available,
             objective.then_some(org::OBJECTIVE_FILE),
+            &instructions,
         );
         let provider: AgentProvider = agent
             .provider
@@ -2264,5 +2264,18 @@ mod tests {
         std::fs::create_dir(&linked).unwrap();
         std::os::unix::fs::symlink(dir.path(), linked.join(".switchyard")).unwrap();
         assert!(!write_objective_sync(&linked, "v1").unwrap());
+    }
+
+    #[test]
+    fn project_instruction_files_are_found_but_not_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::write(ws.join("CLAUDE.md"), "x").unwrap();
+        std::fs::create_dir(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join(".claude/CLAUDE.md"), "x").unwrap();
+        std::os::unix::fs::symlink(ws.join("CLAUDE.md"), ws.join("AGENTS.md")).unwrap();
+        std::fs::create_dir(ws.join("GEMINI.md")).unwrap();
+        let found = super::super::assign::project_instructions(ws.to_str().unwrap());
+        assert_eq!(found, ["CLAUDE.md", ".claude/CLAUDE.md"]);
     }
 }

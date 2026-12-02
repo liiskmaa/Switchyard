@@ -73,6 +73,12 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   (`switchyard-tasks/src/setback.rs`); a workflow step (`Input::ProviderFailed`/`RetryDue`) or team
   (`Outage::until_ms`, `resume_at_ms`, `Tick`) waits for the reset and continues by itself (at most
   `MAX_AUTO_RETRIES`); auth/billing/model wait for the user. Fake Claude: `{"api_error": {...}}` steps.
+- Diagnostician (ADR 0050): pure `crates/switchyard-tasks/src/diagnosis.rs` (`due`, `signature`, `render_prompt`,
+  `parse`, `automatic`), Core `crates/switchyard-core/src/tasks/diagnose.rs` (started from the watchdog loop, fresh
+  read-only side session on another provider via `goal.rs::side_turn`), `task.diagnosed`, `diagnosis.get`,
+  `organization::Input::Advise` (a claim by `diagnostician`), UI `features/workflows/DiagnosisCard.tsx`. Its only
+  automatic remedies: Resume (at most 2 per task) and the diagnosis handed to a team's lead; once per distinct wait.
+  A suspected Switchyard bug gets a bug report; never work around or patch Switchyard at runtime from it.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.
@@ -261,8 +267,14 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
     never restart agents automatically.
   - Delivery (M8.2, ADR 0034) goes only through `IntegrationService` (create/refresh/validate);
     the delivery state is derived from the integration record (`delivery_fact`), never stored twice.
-    The workflow never commits, never approves an integration, never runs `ask`/`deny` commands,
-    never pushes; it completes the task only after M7 reports `integrated`.
+    The workflow never commits (except the clean update from a moved target inside the workspace,
+    `update_from_target_clean`, ADR 0034 addendum: exactly the checked target commit, once per target
+    commit, never on conflicts), never approves an integration, never runs `ask`/`deny` commands,
+    never pushes; it completes the task only after M7 reports `integrated`. A review carries over only
+    to the reviewed tree plus clean merges of the target's own commits (`is_tree_plus_clean_merges`).
+  - Claude runs with `--restricted`, which also skips every CLAUDE.md (verified 2.1.334): the project's
+    instruction files reach agents only through the context (`project_instructions`, v6) and the
+    supervisor prompt. Never drop `--restricted` to get them loaded.
   - Models are passed to the CLI exactly; choices come only from the installed CLI
     (`agents.models`). Never add a model list to Switchyard, never substitute a model.
   - engineering@2 flags live in the stored state (`review_triage`, `test_gate`, set at start); never change the

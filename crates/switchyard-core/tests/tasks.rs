@@ -320,7 +320,8 @@ async fn investigate_implement_review_loop_across_providers() {
     let a = d.assignments.iter().find(|a| a.id == inv).unwrap();
     assert_eq!(a.status, AssignmentStatus::Reported);
     let ctx = a.context.as_ref().unwrap();
-    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(5), Some("investigate")));
+    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(6), Some("investigate")));
+    assert!(ctx.get("project_instructions").is_none(), "the test repository has no CLAUDE.md or AGENTS.md");
     assert!(d.messages.iter().any(|m| m.kind == MessageKind::Findings && m.sender == "agent"));
     assert_eq!(d.findings.len(), 1);
 

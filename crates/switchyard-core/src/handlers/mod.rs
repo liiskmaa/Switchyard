@@ -237,6 +237,9 @@ pub(crate) async fn dispatch(conn: &Connection, method: &str, params: Value) -> 
         methods::WatchdogList::NAME => {
             typed::<methods::WatchdogList, _, _>(params, |p| tasks::watchdog(conn, p)).await
         }
+        methods::DiagnosisGet::NAME => {
+            typed::<methods::DiagnosisGet, _, _>(params, |p| tasks::diagnosis(conn, p)).await
+        }
         methods::SupervisorGet::NAME => {
             typed::<methods::SupervisorGet, _, _>(params, |p| tasks::supervisor(conn, p)).await
         }

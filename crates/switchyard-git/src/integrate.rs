@@ -353,6 +353,49 @@ impl Git {
         }
     }
 
+    /// The parents of a commit, in order.
+    pub async fn parents(&self, repo: &Path, rev: &str) -> Result<Vec<String>, GitError> {
+        check_rev(rev)?;
+        let args = ["rev-list", "--parents", "-n", "1", "--end-of-options", rev];
+        let out = self.run(repo, &args).await?;
+        if !out.success {
+            return Err(Git::failed(&args, out));
+        }
+        Ok(out.stdout.split_whitespace().skip(1).map(str::to_owned).collect())
+    }
+
+    /// Whether `commit`'s content is exactly the reviewed tree plus clean
+    /// merges of commits already on `target` (following first parents, at
+    /// most `depth` merges): each merge has two parents, its tree is the tree
+    /// Git's own merge of them produces without conflicts, and its second
+    /// parent is contained in `target`. Nothing else was added.
+    pub async fn is_tree_plus_clean_merges(
+        &self,
+        repo: &Path,
+        commit: &str,
+        reviewed_tree: &str,
+        target: &str,
+        depth: usize,
+    ) -> Result<bool, GitError> {
+        let mut at = commit.to_owned();
+        for _ in 0..depth {
+            let parents = self.parents(repo, &at).await?;
+            let [ours, theirs] = parents.as_slice() else { return Ok(false) };
+            if !self.is_ancestor(repo, theirs, target).await? {
+                return Ok(false);
+            }
+            match self.merge_tree(repo, ours, theirs).await? {
+                MergeOutcome::Clean { tree } if tree == self.tree_of(repo, &at).await? => {}
+                _ => return Ok(false),
+            }
+            if self.tree_of(repo, ours).await? == reviewed_tree {
+                return Ok(true);
+            }
+            at = ours.clone();
+        }
+        Ok(false)
+    }
+
     /// The tree of a commit.
     pub async fn tree_of(&self, repo: &Path, rev: &str) -> Result<String, GitError> {
         check_rev(rev)?;

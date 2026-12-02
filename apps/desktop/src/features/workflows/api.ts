@@ -35,6 +35,9 @@ const ORG_EVENTS = [
 ];
 export const listStuck = async () => (await coreRequest("watchdog.list", {})).items;
 export const isStuckEvent = (e: EventEnvelope): boolean => e.event_type === "task.stuck_changed";
+export const getDiagnosis = (taskId: string) => coreRequest("diagnosis.get", { task_id: taskId });
+export const isDiagnosisEvent = (e: EventEnvelope, taskId: string): boolean =>
+  e.event_type === "task.diagnosed" && e.task_id === taskId;
 export const isSupervisorEvent = (e: EventEnvelope): boolean => e.event_type.startsWith("supervisor.");
 
 // --- agent organizations (M8.3) ---------------------------------------------------

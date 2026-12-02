@@ -54,3 +54,23 @@ without adding a second delivery engine and without moving any decision away fro
   explicit approval; the approval view says so.
 - The delivered task is completed by Core on the approver's behalf; a task completed manually during
   delivery cancels the workflow.
+
+## Addendum (2026-12-02): updating from a moved target, and reviews across it
+
+The user asked that delivery not stop for a target branch that merely moved.
+
+- When an open integration's only blocker besides validation is `out_of_date` (Git's preparation
+  found the merge clean), the workflow updates the workspace from the target by itself
+  (`IntegrationService::update_from_target_clean`, actor `workflow`): a merge commit **inside the
+  workspace**, of exactly the target commit the preparation checked; if the target moved since,
+  nothing is merged and the integration is prepared again. One try per (integration, target
+  commit). Conflicts, uncommitted work, a busy workspace or any other blocker wait for the user.
+  This is the one commit the workflow makes; it never touches the target, and approving what reaches
+  the target stays the user's.
+- A review stays valid across such updates: the review fact is satisfied when the source is the
+  reviewed tree plus clean merges of commits already on the target and nothing else
+  (`Git::is_tree_plus_clean_merges`: each merge has two parents, its tree equals Git's own clean
+  merge of them, its second parent is contained in the target, following first parents back to
+  exactly the reviewed tree). An edit after the review, a merge whose content was changed, or a
+  merge of anything not on the target still needs a new review. This applies to the user's own
+  "Update workspace from target" too.

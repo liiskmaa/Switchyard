@@ -374,7 +374,7 @@ impl Normalizer {
             duration_ms: m.get("duration_ms").and_then(Value::as_u64),
             cost_usd: m.get("total_cost_usd").and_then(Value::as_f64),
             turn_cost_usd: turn_cost(m),
-            usage: None,
+            usage: turn_usage(m),
             num_turns: m.get("num_turns").and_then(Value::as_u64),
             result_text,
             failure,
@@ -500,9 +500,56 @@ fn turn_cost(m: &Value) -> Option<f64> {
     if costs.is_empty() { None } else { Some(costs.iter().sum()) }
 }
 
+/// Tokens of one turn, from the same per-model counts as [`turn_cost`]
+/// (verified 2.1.322: they equal the result's `usage` for a single-model turn).
+/// Input counts every prompt token, cache reads and writes included; the cached
+/// part is the cache reads. `None` when the CLI reports no usage for the turn.
+fn turn_usage(m: &Value) -> Option<crate::event::TokenUsage> {
+    let models = m.get("model_usage_since_last_result")?.as_object()?;
+    if models.is_empty() {
+        return None;
+    }
+    let n = |u: &Value, k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut t = crate::event::TokenUsage::default();
+    for u in models.values() {
+        t.input_tokens +=
+            n(u, "inputTokens") + n(u, "cacheReadInputTokens") + n(u, "cacheCreationInputTokens");
+        t.cached_input_tokens += n(u, "cacheReadInputTokens");
+        t.output_tokens += n(u, "outputTokens");
+        t.reasoning_output_tokens += n(u, "thinkingTokens");
+    }
+    t.total_tokens = t.input_tokens + t.output_tokens;
+    Some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_usage_counts_every_prompt_token_and_the_cached_part() {
+        let out = replay("write_allow").1;
+        let usages: Vec<_> = events(&out)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnFinished { usage, .. } => Some(*usage),
+                _ => None,
+            })
+            .collect();
+        let u = usages[0].unwrap();
+        assert_eq!(
+            (u.input_tokens, u.cached_input_tokens, u.output_tokens),
+            (6 + 48_299 + 6_342, 48_299, 561)
+        );
+        assert_eq!((u.reasoning_output_tokens, u.total_tokens), (220, 6 + 48_299 + 6_342 + 561));
+        // An aborted turn reports no usage: unknown, not zero.
+        let interrupted = replay("interrupt").1;
+        assert!(
+            events(&interrupted)
+                .into_iter()
+                .any(|e| matches!(e, AgentEvent::TurnFinished { usage: None, .. }))
+        );
+    }
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude-2.1.322");
 

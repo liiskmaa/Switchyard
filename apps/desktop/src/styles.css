@@ -880,6 +880,8 @@ details.advanced > summary { cursor: pointer; color: var(--muted); font-size: 13
 /* The watchdog's finding on a task (ADR 0045). */
 .stuck-card { border-color: var(--warn); }
 .stuck-done { color: var(--ok); }
+.diagnosis-card { border-left: 2px solid var(--accent); padding: 4px 0 4px 10px; margin: 8px 0; }
+.diagnosis-bug { white-space: pre-wrap; font-size: 12px; max-height: 240px; overflow: auto; }
 
 /* What the agents are doing now, under the graph. */
 .live { display: flex; flex-direction: column; gap: 8px; margin: 0 0 12px; }

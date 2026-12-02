@@ -714,3 +714,105 @@ async fn a_usage_limit_holds_the_team_until_the_reset_then_it_continues() {
         .count();
     assert_eq!(failed, 1, "no retry into the limit: {ended:?}");
 }
+
+/// A lead whose directives keep being refused (one agent allowed, it plans
+/// two): the team stops for the user after the repairs.
+fn refused_lead(diagnosis: &Value, then: Vec<Value>) -> Value {
+    let too_many = || {
+        directive(json!({ "summary": "Two specialists", "agents": [
+            { "key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "scope": ["src"] },
+            { "key": "b", "title": "B", "kind": "specialist", "responsibility": "r", "scope": ["src"] }] }))
+    };
+    let mut supervise = vec![too_many(), too_many(), too_many(), too_many()];
+    supervise.extend(then);
+    json!({
+        "supervise": supervise,
+        "diagnose": { "text": format!("I read the journal.\n\n```switchyard-diagnosis\n{diagnosis}\n```") },
+    })
+}
+
+async fn one_agent_allowed(f: &Fixture) {
+    f.client
+        .call::<OrganizationsSetSettings>(OrganizationsSetSettingsParams {
+            project_id: f.project_id,
+            limits: Some(json!({ "max_agents": 1 })),
+            estimates: None,
+            overrides: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn diagnosis(f: &Fixture, task: Uuid) -> switchyard_protocol::methods::DiagnosisResult {
+    f.client.call::<switchyard_protocol::methods::DiagnosisGet>(TaskIdParams { task_id: task }).await.unwrap()
+}
+
+/// ADR 0050: a team that stops for the user is diagnosed by an independent
+/// agent from Core's records; a `message_lead` remedy reaches the lead by
+/// itself (as a claim, not verified context) and the team continues.
+#[tokio::test]
+async fn a_stopped_team_is_diagnosed_and_the_lead_gets_the_advice() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 0;
+    })
+    .await;
+    one_agent_allowed(&f).await;
+    no_review_required(&f).await;
+    let d = json!({ "cause": "agent", "summary": "The lead plans two specialists where one is allowed.",
+        "evidence": ["organization.directive_rejected: its limit"], "remedy": "message_lead",
+        "message": "Plan with one specialist, or finish." });
+    let lead = refused_lead(&d, vec![directive(json!({ "summary": "Nothing is needed.", "done": true }))]);
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the advice reached the lead", |o, _| {
+        o.context.iter().any(|c| c.source == "diagnostician")
+    })
+    .await;
+    let advice = o.context.iter().find(|c| c.source == "diagnostician").unwrap();
+    assert_eq!(advice.status, "claim", "a diagnosis is never verified context");
+    assert!(advice.text.contains("Plan with one specialist"), "{}", advice.text);
+    let diagnosed = events(&f, "task.diagnosed").await;
+    assert_eq!(diagnosed.len(), 1, "one diagnosis per wait: {diagnosed:?}");
+    let p = &diagnosed[0]["payload"];
+    assert_eq!(p["diagnosis"]["remedy"], "message_lead");
+    assert_eq!(p["applied"], "Handed the diagnosis to the lead.");
+    assert!(!p["by"].as_str().unwrap().is_empty());
+    // The lead continued with the advice: a fifth supervision turn ran.
+    wait_org(&f, task, "the lead's next turn", |o, _| o.usage.supervision_turns >= 5).await;
+}
+
+/// A suspected Switchyard bug: nothing is done by itself; the diagnosis,
+/// with its bug report, is shown for the current wait and only once.
+#[tokio::test]
+async fn a_suspected_switchyard_bug_is_reported_to_the_user_not_worked_around() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 0;
+    })
+    .await;
+    one_agent_allowed(&f).await;
+    let d = json!({ "cause": "switchyard", "summary": "The limit refuses a reasonable plan.",
+        "evidence": ["directive_rejected x4"], "remedy": "ask_user",
+        "message": "Raise the agent limit in the project's team settings, then Resume.",
+        "bug": { "title": "One-agent limit refuses every plan", "observed": "o", "expected": "e", "reproduce": "r" } });
+    let task = create_task(&f, format!("Small change. {}", script(&refused_lead(&d, vec![])))).await;
+    start(&f, task).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let r = loop {
+        let r = diagnosis(&f, task).await;
+        if r.diagnosis.is_some() {
+            break r;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no diagnosis: {r:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let got = r.diagnosis.unwrap();
+    assert_eq!((got.cause.as_str(), got.remedy.as_str()), ("switchyard", "ask_user"));
+    assert_eq!(got.bug.unwrap().title, "One-agent limit refuses every plan");
+    assert_eq!(got.applied, None, "nothing automatic for the user's decision");
+    assert_eq!(org(&f, task).await.status, "waiting");
+    // Not diagnosed again while the same wait lasts.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(events(&f, "task.diagnosed").await.len(), 1);
+}

@@ -171,6 +171,15 @@ nothing earlier can *allow* a call:
   - The requests carry `tool_name`, `display_name`, `input`, `description`, `tool_use_id`,
     `decision_reason_type`, `decision_reason_rule_source` and `server_policy_ask_only`.
     Switchyard keeps the decision reason in the approval details and does not depend on it.
+- **No CLAUDE.md is loaded** under `--restricted` [verified 2.1.334, 2026-12-02: a project CLAUDE.md
+  and the user's global one were both absent from context]. Core names the project's instruction files
+  (`CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) in every context instead
+  (`project_instructions`, context v6).
+- **Tokens per turn** are in the `result` message's `model_usage_since_last_result` (one entry per
+  model since the previous result: `inputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`,
+  `outputTokens`, `thinkingTokens`, `costUSD`) [verified 2.1.322 transcripts: equal to the result's
+  `usage` for a single-model turn; `{}` for an aborted turn]. Switchyard reports input as all three
+  input counts and the cached part as the cache reads.
 - **Reads outside the working directory** never reach Switchyard: [verified] `--restricted` makes
   Claude deny a Read of `../outside.txt` itself (it appears in `permission_denials`).
 - `--strict-mcp-config` loads no MCP servers. Without it, account-level claude.ai connectors were

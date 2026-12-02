@@ -50,6 +50,10 @@ pub(crate) struct Findings {
     /// Providers whose referee turn failed (a usage limit, say): not chosen
     /// as referee again before this time.
     pub(super) referee_unusable: HashMap<String, i64>,
+    /// Tasks whose diagnosis runs now (ADR 0050).
+    pub(super) diag_running: HashSet<Uuid>,
+    /// The wait (signature) whose diagnosis gave no answer, and why: not tried again.
+    pub(super) diag_failed: HashMap<Uuid, (String, String)>,
 }
 
 pub(crate) type SharedFindings = Arc<Mutex<Findings>>;
@@ -65,6 +69,8 @@ struct Gathered {
     /// When a wait for a provider is over (ADR 0049): the workflow's
     /// `retry_at_ms` or the team's `resume_at_ms`.
     wake_at: Option<i64>,
+    /// The workflow is in its delivery stage (its own panel guides the user).
+    delivery: bool,
 }
 
 fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -262,6 +268,7 @@ impl TaskService {
                 open_assignment,
                 open_session,
                 wake_at,
+                delivery: w.stage.as_deref() == Some("delivery"),
             });
         }
         Ok(out)
@@ -296,6 +303,21 @@ impl TaskService {
                     self.maybe_check_goal(id, &state, now);
                 }
             }
+            // A wait for the user gets a diagnosis (ADR 0050).
+            self.maybe_diagnose(
+                g.task_id,
+                switchyard_tasks::diagnosis::Wait {
+                    kind: g.snapshot.kind,
+                    status: g.snapshot.status.clone(),
+                    reason: g.snapshot.reason.clone(),
+                    since_ms: g.snapshot.waiting_since_ms,
+                    question: g.snapshot.question,
+                    delivery: g.delivery,
+                    scheduled: g.wake_at.is_some_and(|t| t > now),
+                    spent_limit: g.snapshot.spent_limit.is_some(),
+                },
+                now,
+            );
             let found = check(&g.snapshot, now, &self.watchdog_limits);
             let mut applied = None;
             if let Some(Stuck { remedy, .. }) = &found {

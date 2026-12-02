@@ -28,6 +28,8 @@ pub struct Limits {
     pub question_wait_ms: i64,
     /// A team idle this long (waiting, or with nothing running) is stopped.
     pub idle_team_ms: i64,
+    /// A wait for the user this old gets a diagnosis (ADR 0050).
+    pub diagnose_after_ms: i64,
 }
 
 impl Default for Limits {
@@ -41,6 +43,7 @@ impl Default for Limits {
             approval_wait_ms: 10 * 60_000,
             question_wait_ms: 30 * 60_000,
             idle_team_ms: 48 * 3_600_000,
+            diagnose_after_ms: 2 * 60_000,
         }
     }
 }

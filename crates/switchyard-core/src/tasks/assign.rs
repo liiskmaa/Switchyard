@@ -671,6 +671,17 @@ pub(super) struct ContextSpec {
 
 /// The task context a step gets, from Core's records, and the pending notes
 /// it carries. Used to start an assignment, and to preview the next step.
+/// The project's instruction files present in the workspace (regular
+/// files, not links), workspace-relative.
+pub(crate) fn project_instructions(workspace: &str) -> Vec<String> {
+    let root = std::path::Path::new(workspace);
+    switchyard_tasks::PROJECT_INSTRUCTION_FILES
+        .iter()
+        .filter(|f| std::fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file()))
+        .map(|f| (*f).to_owned())
+        .collect()
+}
+
 pub(super) fn build_context(
     c: &switchyard_storage::Connection,
     t: &TaskRecord,
@@ -720,6 +731,7 @@ pub(super) fn build_context(
     } else {
         None
     };
+    let ws_path = ws.path.clone();
     let ctx = TaskContext {
         version: CONTEXT_VERSION,
         task_id: t.id,
@@ -738,6 +750,7 @@ pub(super) fn build_context(
         operator_notes: notes.iter().filter_map(|m| m.payload["text"].as_str().map(str::to_owned)).collect(),
         restrictions: TaskContext::standard_restrictions(spec.role),
         organization: super::organization::brief_for(c, t)?,
+        project_instructions: project_instructions(&ws_path),
         review_triage,
         reasoning,
         subtask: subtask_of(c, t.id, spec.step_key.as_deref())?,

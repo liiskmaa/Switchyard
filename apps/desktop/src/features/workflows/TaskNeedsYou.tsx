@@ -19,6 +19,7 @@ import {
   resumeWorkflow,
 } from "./api";
 import { DeliveryPanel } from "./DeliveryPanel";
+import { DiagnosisCard } from "./DiagnosisCard";
 import { NextStepPreview } from "./NextStepPreview";
 import { StuckCard, useStuck } from "./StuckCard";
 import { humanizeSteps, stepName } from "./labels";
@@ -192,6 +193,7 @@ export function TaskNeedsYou({ detail, onChanged }: { detail: TaskDetail; onChan
       {stopped && w && !question && !asked && !(w.step_through && w.next_step) ? (
         <div className="needs-card">
           <p>{humanizeSteps(w.reason ?? "")}</p>
+          {typeof w.retry_at_ms !== "number" ? <DiagnosisCard taskId={w.task_id} team={organizing} onChanged={onChanged} /> : null}
           {typeof w.retry_at_ms === "number" ? (
             <p className="muted small">
               Nothing to do: {organizing ? "the team continues" : "the step runs again"} by itself at {formatWhen(w.retry_at_ms)}.

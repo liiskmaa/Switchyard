@@ -975,6 +975,23 @@ export interface TaskDetail {
   workflow: WorkflowInfo | null;
   /** The workflow's test gate runs, oldest first (ADR 0039). */
   test_runs?: TestRunInfo[];
+  /** What the task's agents used, as their CLIs reported it. */
+  usage?: TaskUsage;
+}
+
+/** Tokens and cost of every agent turn on the task (subtasks, supervisors and checks included). */
+export interface TaskUsage {
+  /** Prompt tokens, cache reads and writes included. */
+  input_tokens: number;
+  /** The part of `input_tokens` read from the provider's cache. */
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd?: number | null;
+  turns: number;
+  /** Turns whose CLI reported no token counts. */
+  turns_without_tokens: number;
+  sessions: number;
 }
 
 export type TestKind = "unit" | "integration" | "regression" | "browser";
@@ -1054,6 +1071,7 @@ export interface TaskMethods {
   "supervisor.ask": { params: { task_id: Uuid; text: string }; result: SupervisorInfo };
   "supervisor.get": { params: { task_id: Uuid }; result: SupervisorInfo };
   "watchdog.list": { params: Record<string, never>; result: { items: StuckItem[] } };
+  "diagnosis.get": { params: { task_id: Uuid }; result: DiagnosisResult };
   "tasks.complete": { params: TaskDecision; result: TaskResult };
   "tasks.fail": { params: TaskDecision; result: TaskResult };
   "tasks.cancel": { params: TaskDecision; result: TaskResult };
@@ -1371,6 +1389,35 @@ export interface SupervisorInfo {
   thinking: boolean;
   messages: SupervisorMessage[];
   workspace_id?: Uuid | null;
+}
+
+/** A suspected Switchyard bug from a diagnosis (ADR 0050). */
+export interface DiagnosisBug {
+  title: string;
+  observed: string;
+  expected: string;
+  reproduce: string;
+}
+
+/** The diagnostician's answer for the task's current wait (ADR 0050): a claim. */
+export interface DiagnosisInfo {
+  cause: "provider" | "agent" | "task" | "environment" | "switchyard" | "unknown";
+  summary: string;
+  evidence: string[];
+  remedy: "resume" | "message_lead" | "ask_user" | "stop" | "none";
+  message?: string | null;
+  bug?: DiagnosisBug | null;
+  /** Which agent diagnosed. */
+  by: string;
+  /** What Switchyard did by itself. */
+  applied?: string | null;
+  at_ms: number;
+}
+
+export interface DiagnosisResult {
+  diagnosis?: DiagnosisInfo | null;
+  running: boolean;
+  last_error?: string | null;
 }
 
 /** Work the watchdog finds stuck (ADR 0045). */
