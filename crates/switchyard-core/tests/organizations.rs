@@ -322,6 +322,21 @@ async fn a_dynamic_organization_supervises_corrects_and_delivers() {
     assert!(ctx["organization"]["instructions"][0].as_str().unwrap().contains("inside src/"));
     assert!(ctx["organization"]["supervisor"].as_str().unwrap().contains("Lead supervisor"));
 
+    // The objective in full is a file in the workspace that every role is
+    // pointed to, and that Git ignores: it is never part of the change.
+    assert_eq!(ctx["organization"]["objective_file"], ".switchyard/objective.md");
+    let objective = std::fs::read_to_string(workspace.join(".switchyard/objective.md")).unwrap();
+    assert!(objective.contains("# Greet users in Estonian") && objective.contains("- Greets in Estonian"));
+    assert!(objective.contains(&scenario()), "the user's description, word for word");
+    let prompts = events(&f, "agent.turn_started").await;
+    let unpointed: Vec<String> = prompts
+        .iter()
+        .filter_map(|e| e["payload"]["prompt"].as_str())
+        .filter(|p| p.contains("You are a supervisor") && !p.contains("`.switchyard/objective.md`"))
+        .map(|p| p.chars().take(600).collect())
+        .collect();
+    assert!(unpointed.is_empty(), "every supervision prompt points to the file: {unpointed:#?}");
+
     // Delivery stays with the user: commit, then approve the exact commits.
     let d = detail(&f, task).await;
     assert_eq!(d.task.status, TaskStatus::AwaitingReview);
@@ -358,6 +373,7 @@ async fn a_dynamic_organization_supervises_corrects_and_delivers() {
     .await;
     assert_eq!(d.workflow.unwrap().definition, "organization");
     assert!(f.repo.join("src/greet.txt").exists(), "M7 moved the target checkout");
+    assert!(!f.repo.join(".switchyard").exists(), "the objective file was not delivered");
 }
 
 #[tokio::test]

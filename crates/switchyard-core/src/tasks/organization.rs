@@ -125,6 +125,66 @@ pub(crate) fn settings_of(c: &Connection, project: Uuid) -> Result<(OrgSettings,
     })
 }
 
+/// The content of the objective file for `task`'s organization, if `task` is
+/// work in one and the objective has a description.
+pub(crate) fn objective_for(c: &Connection, task: &TaskRecord) -> Result<Option<String>, StorageError> {
+    let Some(rec) = org_store::for_task(c, task.id)? else { return Ok(None) };
+    Ok(org::objective_file(&state_of(&rec)?))
+}
+
+/// Writes the objective file into an organization's workspace (in
+/// `org::BRIEFING_DIR`, which ignores itself in Git). Returns whether it is
+/// there to point to. Never writes through a symlink and never touches a
+/// `.switchyard` folder of the project's own (one without Switchyard's
+/// `.gitignore`); a failure only means the prompts do not mention the file.
+pub(crate) async fn write_objective(workspace: &str, content: String) -> bool {
+    let workspace = std::path::PathBuf::from(workspace);
+    let result = tokio::task::spawn_blocking(move || write_objective_sync(&workspace, &content)).await;
+    match result {
+        Ok(Ok(written)) => written,
+        Ok(Err(err)) => {
+            tracing::warn!(?err, "cannot write the objective file");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(?err, "cannot write the objective file");
+            false
+        }
+    }
+}
+
+fn write_objective_sync(workspace: &std::path::Path, content: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    let dir = workspace.join(org::BRIEFING_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if !m.is_dir() => return Ok(false),
+        Ok(_) => {
+            let ours = std::fs::symlink_metadata(dir.join(".gitignore")).is_ok_and(|m| m.is_file())
+                && std::fs::read_to_string(dir.join(".gitignore"))
+                    .is_ok_and(|s| s == org::BRIEFING_GITIGNORE);
+            if !ours {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&dir)?,
+        Err(e) => return Err(e),
+    }
+    // A fresh file renamed into place replaces whatever is at the name (a
+    // symlink included) instead of writing through it.
+    let put = |name: &str, text: &str| -> std::io::Result<()> {
+        let tmp = dir.join(format!(".{name}.{}.tmp", new_id()));
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    };
+    put(".gitignore", org::BRIEFING_GITIGNORE)?;
+    put("objective.md", content)?;
+    Ok(true)
+}
+
 /// The organization brief of a specialist's task context, if `task` is work
 /// in an organization.
 pub(crate) fn brief_for(c: &Connection, task: &TaskRecord) -> Result<Option<org::OrgBrief>, StorageError> {
@@ -703,7 +763,20 @@ impl TaskService {
             .iter()
             .map(profiles::Profile::describe)
             .collect();
-        let prompt = org::render_supervisor(&state, &checkpoint, &entries, &available);
+        let objective = match org::objective_file(&state) {
+            Some(content) => {
+                let w = self.workspaces.record(rec.workspace_id).await?;
+                write_objective(&w.path, content).await
+            }
+            None => false,
+        };
+        let prompt = org::render_supervisor(
+            &state,
+            &checkpoint,
+            &entries,
+            &available,
+            objective.then_some(org::OBJECTIVE_FILE),
+        );
         let provider: AgentProvider = agent
             .provider
             .parse()
@@ -2160,5 +2233,36 @@ mod tests {
         );
         assert!(changed_paths("Read", &json!({"file_path": "/data/ws/1/a"}), ws).is_empty());
         assert!(!org::in_scope("/etc/passwd", &["src".to_owned()]));
+    }
+
+    #[test]
+    fn the_objective_file_ignores_itself_and_never_writes_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        assert!(write_objective_sync(&ws, "v1").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".switchyard/.gitignore")).unwrap(),
+            org::BRIEFING_GITIGNORE
+        );
+        // An agent's edit is not kept, and a link planted at the name is
+        // replaced, not followed.
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(ws.join(".switchyard/objective.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".switchyard/objective.md")).unwrap();
+        assert!(write_objective_sync(&ws, "v2").unwrap());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(ws.join(".switchyard/objective.md")).unwrap(), "v2");
+        // A project's own .switchyard folder, or a link in its place, is left alone.
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(own.join(".switchyard")).unwrap();
+        std::fs::write(own.join(".switchyard/config"), "x").unwrap();
+        assert!(!write_objective_sync(&own, "v1").unwrap());
+        assert!(!own.join(".switchyard/objective.md").exists());
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(dir.path(), linked.join(".switchyard")).unwrap();
+        assert!(!write_objective_sync(&linked, "v1").unwrap());
     }
 }

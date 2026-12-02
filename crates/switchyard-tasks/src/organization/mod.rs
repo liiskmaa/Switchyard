@@ -33,7 +33,10 @@ pub use directive::{
     AgentRequest, Assessment, ContextNote, Directive, DirectiveError, EscalateTo, Escalation, FENCE,
     MAX_DIRECTIVE_BYTES, TaskRequest, Verdict, parse_directive, parse_reply, valid_key, valid_scope,
 };
-pub use render::{ContextEntry, OrgBrief, current, render_supervisor, supervisor_marker, worker_brief};
+pub use render::{
+    BRIEFING_DIR, BRIEFING_GITIGNORE, ContextEntry, OBJECTIVE_FILE, OrgBrief, current, objective_file,
+    render_supervisor, supervisor_marker, worker_brief,
+};
 
 use crate::model::{ReviewResult, Role, TaskKind};
 use crate::setback::{MAX_AUTO_RETRIES, Setback};

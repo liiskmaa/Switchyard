@@ -250,8 +250,41 @@ pub fn parse_report(text: &str, role: Role) -> Result<Report, ReportError> {
     let mut report: Report =
         serde_json::from_value(Value::Object(known)).map_err(|e| ReportError::Invalid(e.to_string()))?;
     report.unexpected_fields = unexpected;
+    drop_misplaced(&mut report);
     validate(&report, role)?;
     Ok(report)
+}
+
+/// A field this kind of report does not carry is dropped, never a reason to
+/// reject the whole report: the rest of the turn's work stays usable (a
+/// findings report that also proposed subtasks was rejected three times in
+/// real use, 2026-12-02). The drop is named in `unexpected_fields` for the
+/// operator. Nothing here can grant anything: a report is a claim.
+fn drop_misplaced(r: &mut Report) {
+    let mut ignored = Vec::new();
+    let mut note = |field: &str, why: &str| ignored.push(format!("{field} (ignored: {why})"));
+    let kind = r.kind;
+    if kind != ReportKind::Proposal && !r.proposed_subtasks.is_empty() {
+        r.proposed_subtasks.clear();
+        note("proposed_subtasks", "only a proposal proposes subtasks");
+    }
+    if kind != ReportKind::Implementation && !r.tests.is_empty() {
+        r.tests.clear();
+        note("tests", "only an implementation report names test commands");
+    }
+    if kind != ReportKind::Review && r.result.is_some() {
+        r.result = None;
+        note("result", "only a review has a result");
+    }
+    if kind != ReportKind::Triage && r.decision.is_some() {
+        r.decision = None;
+        note("decision", "only a triage report has a decision");
+    }
+    if kind == ReportKind::Triage && !r.findings.is_empty() {
+        r.findings.clear();
+        note("findings", "a triage report has no findings of its own");
+    }
+    r.unexpected_fields.extend(ignored);
 }
 
 fn too_long(field: &str, s: &str, max: usize) -> Result<(), ReportError> {
@@ -284,24 +317,11 @@ fn validate(r: &Report, role: Role) -> Result<(), ReportError> {
             too_long("finding text", t, MAX_TEXT)?;
         }
     }
-    match (r.kind, r.result) {
-        (ReportKind::Review, None) => return Err(ReportError::Invalid("a review needs a result".into())),
-        (k, Some(_)) if k != ReportKind::Review => {
-            return Err(ReportError::Invalid("only a review has a result".into()));
-        }
-        _ => {}
+    if r.kind == ReportKind::Review && r.result.is_none() {
+        return Err(ReportError::Invalid("a review needs a result".into()));
     }
-    match (r.kind, r.decision) {
-        (ReportKind::Triage, None) => {
-            return Err(ReportError::Invalid("a triage report needs a decision: fix or dispute".into()));
-        }
-        (k, Some(_)) if k != ReportKind::Triage => {
-            return Err(ReportError::Invalid("only a triage report has a decision".into()));
-        }
-        _ => {}
-    }
-    if !r.tests.is_empty() && r.kind != ReportKind::Implementation {
-        return Err(ReportError::Invalid("only an implementation report names test commands".into()));
+    if r.kind == ReportKind::Triage && r.decision.is_none() {
+        return Err(ReportError::Invalid("a triage report needs a decision: fix or dispute".into()));
     }
     if r.tests.len() > MAX_TESTS {
         return Err(ReportError::Invalid(format!("more than {MAX_TESTS} test commands")));
@@ -316,14 +336,6 @@ fn validate(r: &Report, role: Role) -> Result<(), ReportError> {
         if let Some(n) = &t.name {
             too_long("test name", n, 200)?;
         }
-    }
-    if r.kind == ReportKind::Triage && !r.findings.is_empty() {
-        return Err(ReportError::Invalid(
-            "a triage report has no findings of its own: put the reasoning in summary and details".into(),
-        ));
-    }
-    if !r.proposed_subtasks.is_empty() && r.kind != ReportKind::Proposal {
-        return Err(ReportError::Invalid("only a proposal can propose subtasks".into()));
     }
     if r.proposed_subtasks.len() > MAX_SUBTASKS {
         return Err(ReportError::Invalid(format!("more than {MAX_SUBTASKS} proposed subtasks")));
@@ -415,12 +427,10 @@ mod tests {
         );
         let cases = [
             (r#"{"type":"review","summary":"x"}"#, Role::Review),
-            (r#"{"type":"findings","summary":"x","result":"approved"}"#, Role::Investigate),
             (r#"{"type":"findings","summary":"  "}"#, Role::Investigate),
             (r#"{"type":"teleport","summary":"x"}"#, Role::Investigate),
             (r#"{"type":"question","summary":"x"}"#, Role::Investigate),
             (r#"[1,2]"#, Role::Investigate),
-            (r#"{"type":"findings","summary":"x","proposed_subtasks":[{"title":"a"}]}"#, Role::Investigate),
         ];
         for (json, role) in cases {
             assert!(parse_report(&wrap(json), role).is_err(), "{json}");
@@ -448,9 +458,7 @@ mod tests {
         assert_eq!((r.kind, r.decision), (ReportKind::Triage, Some(TriageDecision::Dispute)));
         for bad in [
             r#"{"type":"triage","summary":"no decision"}"#,
-            r#"{"type":"findings","decision":"fix","summary":"decision on findings"}"#,
             r#"{"type":"triage","decision":"maybe","summary":"x"}"#,
-            r#"{"type":"triage","decision":"fix","summary":"x","findings":[{"severity":"low","title":"t"}]}"#,
         ] {
             assert!(parse_report(&wrap(bad), Role::Investigate).is_err(), "{bad}");
         }
@@ -480,7 +488,40 @@ mod tests {
         ] {
             assert!(parse_report(&wrap(bad), Role::Implement).is_err(), "{bad}");
         }
-        let findings = r#"{"type":"findings","summary":"x","tests":[{"kind":"unit","command":["a"]}]}"#;
-        assert!(parse_report(&wrap(findings), Role::Investigate).is_err());
+    }
+
+    /// The real stall of 2026-12-02: a findings report that also proposed
+    /// subtasks was rejected whole, three turns in a row. A misplaced field is
+    /// dropped and named; the report counts.
+    #[test]
+    fn a_misplaced_field_is_dropped_not_the_report() {
+        for (json, role, field) in [
+            (
+                r#"{"type":"findings","summary":"x","proposed_subtasks":[{"title":"a"}]}"#,
+                Role::Investigate,
+                "proposed_subtasks",
+            ),
+            (
+                r#"{"type":"findings","summary":"x","tests":[{"kind":"unit","command":["a"]}]}"#,
+                Role::Investigate,
+                "tests",
+            ),
+            (r#"{"type":"findings","summary":"x","result":"approved"}"#, Role::Investigate, "result"),
+            (r#"{"type":"findings","decision":"fix","summary":"x"}"#, Role::Investigate, "decision"),
+            (
+                r#"{"type":"triage","decision":"fix","summary":"x","findings":[{"severity":"low","title":"t"}]}"#,
+                Role::Investigate,
+                "findings",
+            ),
+        ] {
+            let r = parse_report(&wrap(json), role).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert!(r.proposed_subtasks.is_empty() || r.kind == ReportKind::Proposal, "{json}");
+            assert!(
+                r.unexpected_fields.iter().any(|f| f.starts_with(field) && f.contains("ignored")),
+                "{json}"
+            );
+        }
+        // A needed field is still needed.
+        assert!(parse_report(&wrap(r#"{"type":"review","summary":"x"}"#), Role::Review).is_err());
     }
 }

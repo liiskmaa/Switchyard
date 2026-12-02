@@ -33,6 +33,15 @@ Objective (root task) ── organization@1 workflow ── organizations row (p
 3. A specialist works through an ordinary assignment (policies, approvals, review sessions, reports).
    Its context carries `organization`: its supervisor, scope, the supervisor's instructions and the
    shared context that concerns it.
+
+   **The objective in full.** Before every supervision turn and every specialist turn, Core writes the
+   objective as the user wrote it (title, description, acceptance criteria) to `.switchyard/objective.md`
+   in the workspace, next to `.switchyard/.gitignore` (`*`), so Git ignores the folder: it is never
+   committed, delivered, reviewed as a change or counted as out of scope. Every prompt points to it
+   (`organization.objective_file`, context v5), and the lead is told to name the sections a task needs
+   instead of copying them, which keeps directives small for long objectives. Core rewrites it each turn
+   (an agent's edit is not kept), replaces rather than follows a link at the name, and leaves a
+   `.switchyard` folder of the project's own alone (then the prompts do not mention the file).
 4. While it works, Core interrupts the turn if it starts to change a file outside its scope (or fails
    repeatedly). Either way, its supervisor gets a checkpoint: the report or interruption, plus the
    workspace's changed files and the out-of-scope ones, verified from Git.

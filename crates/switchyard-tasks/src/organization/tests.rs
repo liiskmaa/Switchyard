@@ -500,7 +500,7 @@ fn prompts_carry_scope_evidence_and_status_labels() {
             supersedes: None,
         })
         .collect();
-    let p = render_supervisor(&d.state, checkpoint, &entries, &["codex: gpt-6-luna".into()]);
+    let p = render_supervisor(&d.state, checkpoint, &entries, &["codex: gpt-6-luna".into()], None);
     assert!(p.contains("\"role\": \"supervise\"") && p.contains("OUTSIDE the task's scope: x"));
     assert!(p.contains("(verified, from core)") && p.contains("```switchyard-org"));
     assert!(p.contains("one session at a time"));
@@ -993,7 +993,7 @@ fn work_for_a_provider_that_is_out_goes_to_the_supervisor_until_it_is_back() {
     assert_eq!(checkpoint.supervisor, LEAD);
     assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
     assert!(d.state.task("greet").unwrap().summary.as_deref().unwrap().contains("claude_code is out"));
-    let prompt = render_supervisor(&d.state, checkpoint, &[], &[]);
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None);
     assert!(prompt.contains("## Providers that are out"), "{prompt}");
     assert!(prompt.contains("could not run"), "{prompt}");
     // An hour later it is tried again.
@@ -1197,4 +1197,23 @@ fn a_refused_login_waits_for_the_user_with_the_remedy() {
     );
     assert!(matches!(w.action, Action::Supervise { .. }), "{:?}", w.action);
     assert!(w.context.iter().any(|c| c.text.contains("claude login")));
+}
+
+/// The objective in full goes to a file every role is pointed to, so the
+/// lead names sections instead of copying a long brief into every task.
+#[test]
+fn the_objective_file_carries_the_whole_description() {
+    let s = started();
+    let file = objective_file(&s).unwrap();
+    assert!(file.contains("# Greet users in their language\n\nAdd a greeting\n"));
+    assert!(file.contains("## Done when\n- Greets in Estonian\n"));
+    let mut bare = s.clone();
+    bare.tasks.iter_mut().find(|t| t.key == ROOT).unwrap().description = Some("  ".into());
+    assert_eq!(objective_file(&bare), None, "no description, no file");
+
+    let checkpoint =
+        Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
+    let with = render_supervisor(&s, &checkpoint, &[], &[], Some(OBJECTIVE_FILE));
+    assert!(with.contains("`.switchyard/objective.md`") && with.contains("name the sections"));
+    assert!(!render_supervisor(&s, &checkpoint, &[], &[], None).contains("objective.md"));
 }

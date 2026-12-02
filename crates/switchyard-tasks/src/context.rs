@@ -15,7 +15,9 @@ use crate::report::{MAX_REPORT_BYTES, TestKind, TriageDecision};
 /// v2 (M8.3): `organization`, for work in an agent organization.
 /// v3 (ADRs 0038–0040): `review_triage` and `reasoning` for review triage,
 /// `test_results` for the test gate, `subtask` for work on a planned subtask.
-pub const CONTEXT_VERSION: u32 = 4;
+/// v4 (ADR 0043): `investigation`.
+/// v5: `organization.objective_file`, the objective in full in the workspace.
+pub const CONTEXT_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextDependency {
@@ -267,7 +269,11 @@ pub fn render(ctx: &TaskContext) -> String {
              (your supervisor's decisions). `organization.shared_context` entries are labelled verified (checked by \
              Switchyard), claim (stated by an agent), proposal or decided. If you disagree with an instruction, do \
              not ignore it silently: end with \"type\": \"proposal\", your alternative in \"summary\" and your \
-             evidence in \"details\"; your supervisor decides.\n",
+             evidence in \"details\"; your supervisor decides.\n{objective}",
+            objective = o.objective_file.as_deref().map_or_else(String::new, |f| format!(
+                "The objective in full, as the user wrote it, is in `{f}` in the workspace: read the parts your \
+                 task needs. Switchyard rewrites it before every turn; it is not part of the change.\n"
+            )),
             sup = o.supervisor,
             scope =
                 if o.scope.is_empty() { "none: do not change files".to_owned() } else { o.scope.join(", ") },
@@ -353,7 +359,7 @@ mod tests {
     fn the_rendered_context_contains_the_structured_context_and_the_report_contract() {
         let c = ctx(Role::Implement);
         let p = render(&c);
-        assert!(p.starts_with("SWITCHYARD TASK CONTEXT v4"));
+        assert!(p.starts_with("SWITCHYARD TASK CONTEXT v5"));
         assert!(p.contains(&c.task_id.to_string()) && p.contains("No panic on empty input"));
         assert!(p.contains("```switchyard-report") && p.contains("\"type\": \"implementation\""));
         assert!(p.contains("does not approve, start or authorize anything"));

@@ -103,11 +103,13 @@ fn outcome_text(o: &WorkerOutcome) -> String {
 
 /// The prompt of one supervision turn. `available` lists the providers and
 /// models Core can run, with their capability facts (one line each).
+/// `objective_file` is set when Core wrote [`OBJECTIVE_FILE`] for this turn.
 pub fn render_supervisor(
     state: &OrgState,
     checkpoint: &Checkpoint,
     entries: &[ContextEntry],
     available: &[String],
+    objective_file: Option<&str>,
 ) -> String {
     let me = state.agent(&checkpoint.supervisor);
     let task = state.task(&checkpoint.task);
@@ -128,6 +130,13 @@ pub fn render_supervisor(
                 .as_deref()
                 .and_then(|r| state.agent(r))
                 .map_or_else(|| "the user".to_owned(), |b| format!("{} (key {})", b.title, b.key)),
+        ));
+    }
+    if let Some(f) = objective_file {
+        p.push_str(&format!(
+            "\nThe objective in full, as the user wrote it, is in `{f}` in the workspace (read the parts your \
+             scope needs). Every agent can read it: in task descriptions, name the sections that apply instead of \
+             copying them. Switchyard rewrites it before every turn; it is not part of the change.\n"
         ));
     }
     if let Some(t) = task {
@@ -324,6 +333,38 @@ pub struct OrgBrief {
     /// Decisions, facts and risks that concern this task, each labelled.
     #[serde(default)]
     pub shared_context: Vec<String>,
+    /// Workspace-relative path of the objective as the user wrote it
+    /// ([`OBJECTIVE_FILE`]), when Core wrote it for this turn (context v5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_file: Option<String>,
+}
+
+/// The folder Core writes into an organization's workspace. Its own
+/// `.gitignore` ignores everything in it, itself included, so Git never sees
+/// it: nothing in it is committed, delivered or counted as a change.
+pub const BRIEFING_DIR: &str = ".switchyard";
+/// The `.gitignore` Core writes into [`BRIEFING_DIR`].
+pub const BRIEFING_GITIGNORE: &str = "# Written by Switchyard: this folder is not part of the project.\n*\n";
+/// The objective in full, as the user wrote it, for every role to read
+/// instead of the lead copying it into each task.
+pub const OBJECTIVE_FILE: &str = ".switchyard/objective.md";
+
+/// The content of [`OBJECTIVE_FILE`]; `None` when the objective has no
+/// description (its title, in every prompt, is all there is).
+pub fn objective_file(state: &OrgState) -> Option<String> {
+    let root = state.task(ROOT)?;
+    let description = root.description.as_deref().map(str::trim).filter(|d| !d.is_empty())?;
+    let mut s = format!(
+        "<!-- Written by Switchyard before every turn: changes to this file are not kept. -->\n# {}\n\n{description}\n",
+        root.title
+    );
+    if !root.acceptance.is_empty() {
+        s.push_str("\n## Done when\n");
+        for c in &root.acceptance {
+            s.push_str(&format!("- {c}\n"));
+        }
+    }
+    Some(s)
 }
 
 /// The brief for the owner of `task`, for the turn that carries `instructions`.
@@ -379,5 +420,6 @@ pub fn worker_brief(
         supervisor,
         instructions: instructions.to_vec(),
         shared_context: shared,
+        objective_file: None,
     })
 }

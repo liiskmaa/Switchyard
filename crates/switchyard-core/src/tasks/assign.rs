@@ -332,8 +332,8 @@ impl TaskService {
         &self,
         assignment_id: Uuid,
     ) -> Result<TaskAssignmentResult, ProtocolError> {
-        type Prepared = (AssignmentRecord, TaskRecord, TaskContext, Vec<Uuid>, Option<Uuid>);
-        let (a, t, ctx, note_ids, reuse): Prepared = self
+        type Prepared = (AssignmentRecord, TaskRecord, TaskContext, Vec<Uuid>, Option<Uuid>, Option<String>);
+        let (a, t, mut ctx, note_ids, reuse, objective): Prepared = self
             .storage
             .call(move |c| -> Result<Result<Prepared, ProtocolError>, StorageError> {
                 let a = match store::get_assignment(c, assignment_id) {
@@ -379,11 +379,21 @@ impl TaskService {
                             && switchyard_agents::capabilities(s.provider).resume_session.is_supported()
                     })
                     .map(|s| s.id);
-                Ok(Ok((a, t, ctx, notes.iter().map(|m| m.id).collect(), reuse)))
+                let objective = match ctx.organization {
+                    Some(_) => super::organization::objective_for(c, &t)?,
+                    None => None,
+                };
+                Ok(Ok((a, t, ctx, notes.iter().map(|m| m.id).collect(), reuse, objective)))
             })
             .await
             .map_err(errors::storage)??;
 
+        // The objective in full, in the workspace, for the brief to point to.
+        if let (Some(content), Some(brief)) = (objective, ctx.organization.as_mut())
+            && super::organization::write_objective(&ctx.workspace_path, content).await
+        {
+            brief.objective_file = Some(switchyard_tasks::organization::OBJECTIVE_FILE.to_owned());
+        }
         let provider = parse_provider(&a.provider)?;
         let access = access_for(a.role);
         let context_json =
