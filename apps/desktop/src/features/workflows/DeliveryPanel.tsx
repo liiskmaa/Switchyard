@@ -12,9 +12,10 @@ import {
   getIntegration,
   isIntegrationEvent,
   runValidation,
+  updateFromTarget,
 } from "../integrations/api";
 import { Changes, Runs } from "../integrations/IntegrationDetailView";
-import { consequences, shortOid } from "../integrations/labels";
+import { consequences, integrationActions, shortOid } from "../integrations/labels";
 import { isWorkflowEvent, requestCorrection, resumeWorkflow } from "./api";
 import { DELIVERY_LABEL, humanizeSteps } from "./labels";
 
@@ -136,6 +137,7 @@ export function DeliveryPanel({ detail, onChanged }: { detail: TaskDetail; onCha
   const phase = w.delivery;
   const d = integration.data;
   const i = d?.integration;
+  const canUpdate = i ? integrationActions(i).update : false;
   const failedStep = d?.runs[0]?.steps.find((s) => s.status !== "passed" && s.status !== "skipped");
   const tone = phase === "delivered" ? "ok" : ["blocked", "validation_failed", "delivery_failed"].includes(phase) ? "error" : "accent";
   return (
@@ -288,9 +290,25 @@ export function DeliveryPanel({ detail, onChanged }: { detail: TaskDetail; onCha
         </details>
       ) : null}
 
+      {(phase === "blocked" || phase === "delivery_failed" || phase === "cancelled") && w.status === "waiting" && i && canUpdate ? (
+        <p className="muted small">
+          Merges {i.target_branch} into the workspace branch; delivery continues by itself afterwards. Conflicts stay in the
+          workspace for you to resolve (send it back for correction to have an agent do it); {i.target_branch} itself is never
+          changed.
+        </p>
+      ) : null}
       {(phase === "blocked" || phase === "delivery_failed" || phase === "cancelled") && w.status === "waiting" ? (
         <div className="form-actions start">
-          <Button variant="primary" disabled={action.busy} onClick={() => action.run(() => resumeWorkflow(detail.task.id))}>
+          {i && canUpdate ? (
+            <Button variant="primary" disabled={action.busy} onClick={() => action.run(() => updateFromTarget(i.id))}>
+              Update workspace from {i.target_branch}
+            </Button>
+          ) : null}
+          <Button
+            variant={canUpdate ? "default" : "primary"}
+            disabled={action.busy}
+            onClick={() => action.run(() => resumeWorkflow(detail.task.id))}
+          >
             Check again
           </Button>
           {phase !== "cancelled" ? (
