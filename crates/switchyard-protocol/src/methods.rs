@@ -9,12 +9,16 @@ use uuid::Uuid;
 use crate::model::{
     AgentAvailability, Approval, ApprovalStatus, CleanupReport, ClientInfo, CoreInfo, EffectivePolicy,
     GitStatusReport, HealthReport, OperationCategory, PolicyConditions, PolicyDecision, PolicyEvaluation,
-    PolicyRule, PolicyRuleRevision, Priority, Project, Role, Session, Task, TaskAssignment, TaskFinding,
-    TaskKind, TaskMessage, TaskProposal, TaskReadiness, TaskRef, Workspace, WorkspaceGitStatus,
+    PolicyRule, PolicyRuleRevision, PolicySettings, Priority, Project, Role, Session, Task, TaskAssignment,
+    TaskFinding, TaskKind, TaskMessage, TaskProposal, TaskReadiness, TaskRef, Workspace, WorkspaceGitStatus,
 };
 
 use crate::model::{
     Integration, IntegrationChanges, IntegrationSettingsInfo, ValidationPlanEntry, ValidationRunInfo,
+};
+use crate::model::{
+    ModelCatalog, OrgSettingsInfo, OrganizationInfo, RoleBinding, RoleBindings, RoleBindingsPatch,
+    WorkflowInfo, WorkflowSettingsInfo,
 };
 
 pub trait Method {
@@ -525,6 +529,33 @@ pub struct PoliciesEffectiveParams {
 
 method!(PoliciesEffective, "policies.effective", PoliciesEffectiveParams, EffectivePolicy);
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoliciesSettingsParams {
+    pub project_id: Uuid,
+}
+
+method!(PoliciesSettings, "policies.settings", PoliciesSettingsParams, PolicySettings);
+
+/// Turns the project's auto mode on or off (ADR 0037).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoliciesSetAutoModeParams {
+    pub project_id: Uuid,
+    pub enabled: bool,
+    /// The settings revision the change is based on (0 when never set).
+    pub expected_revision: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySettingsResult {
+    pub settings: PolicySettings,
+    /// Global policy revision created by this change.
+    pub policy_revision: i64,
+}
+
+method!(PoliciesSetAutoMode, "policies.set_auto_mode", PoliciesSetAutoModeParams, PolicySettingsResult);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoliciesEvaluationsParams {
@@ -599,6 +630,55 @@ pub struct TaskDetail {
     pub messages: Vec<TaskMessage>,
     pub findings: Vec<TaskFinding>,
     pub proposals: Vec<TaskProposal>,
+    /// The task's workflow run, if it has one (M8.1).
+    #[serde(default)]
+    pub workflow: Option<WorkflowInfo>,
+    /// The workflow's test gate runs, oldest first (ADR 0039).
+    #[serde(default)]
+    pub test_runs: Vec<TestRunInfo>,
+    /// What the task's agents used, as their CLIs reported it.
+    #[serde(default)]
+    pub usage: TaskUsage,
+}
+
+/// Tokens and cost of every agent turn on a task: its own and its subtasks'
+/// assignments, a team's supervisors, and the read-only sessions of its
+/// supervisor, goal check and diagnostician. Only what the CLIs reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskUsage {
+    /// Prompt tokens, cache reads and writes included.
+    pub input_tokens: u64,
+    /// The part of `input_tokens` read from the provider's cache.
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    /// Where the provider reports cost (Claude).
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    pub turns: u32,
+    /// Turns whose CLI reported no token counts (an interrupted turn, say).
+    pub turns_without_tokens: u32,
+    pub sessions: u32,
+}
+
+/// One run of the workflow's test gate (ADR 0039): what Core ran, what the
+/// policy decided for each command, and every result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestRunInfo {
+    pub id: Uuid,
+    /// The implementation step tested, e.g. `implement#2`.
+    pub step_key: String,
+    /// `passed`, `failed` or `needs_authorization`.
+    pub status: String,
+    pub summary: String,
+    /// `[{kind, name?, command, policy, status, exit_code?, duration_ms?, stdout_tail?, stderr_tail?, detail?}]`.
+    pub results: serde_json::Value,
+    /// The change touched UI files, so browser tests were required.
+    pub ui_change: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_by: Option<String>,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
 }
 
 method!(TasksGet, "tasks.get", TaskIdParams, TaskDetail);
@@ -665,12 +745,15 @@ method!(TasksRemoveDependency, "tasks.remove_dependency", TaskDependencyParams, 
 pub struct TasksAssignParams {
     pub task_id: Uuid,
     pub role: Role,
-    /// `claude_code` or `codex`.
+    /// `claude_code`, `codex` or `gemini`.
     pub provider: String,
     pub workspace_id: Uuid,
     /// Start the session right away (default true).
     #[serde(default = "default_true")]
     pub start: bool,
+    /// Model passed to the CLI; `None` = its default (M8.1).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -709,6 +792,54 @@ pub struct TasksNoteResult {
 }
 
 method!(TasksNote, "tasks.note", TasksNoteParams, TasksNoteResult);
+
+/// The operator's question or request to the task's supervisor (ADR 0041).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorAskParams {
+    pub task_id: Uuid,
+    pub text: String,
+}
+
+/// The task's conversation with its supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorInfo {
+    pub task_id: Uuid,
+    /// The supervisor is answering the operator's last message.
+    pub thinking: bool,
+    /// Oldest first.
+    pub messages: Vec<crate::model::SupervisorMessage>,
+    /// The supervisor's own read-only workspace, once it has one.
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+}
+
+method!(SupervisorAsk, "supervisor.ask", SupervisorAskParams, SupervisorInfo);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogListParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchdogListResult {
+    /// Newest first.
+    pub items: Vec<crate::model::StuckItem>,
+}
+
+method!(WatchdogList, "watchdog.list", WatchdogListParams, WatchdogListResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisResult {
+    /// The diagnosis of the task's current wait, if there is one.
+    #[serde(default)]
+    pub diagnosis: Option<crate::model::DiagnosisInfo>,
+    /// A diagnosis runs now.
+    pub running: bool,
+    /// Why the last attempt for the current wait gave no diagnosis.
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+method!(DiagnosisGet, "diagnosis.get", TaskIdParams, DiagnosisResult);
+method!(SupervisorGet, "supervisor.get", TaskIdParams, SupervisorInfo);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDecisionParams {
@@ -952,4 +1083,216 @@ method!(
     "integrations.delete_command",
     IntegrationsDeleteCommandParams,
     IntegrationSettingsInfo
+);
+
+// --- workflows (M8.1, ADR 0033) ---------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsModelsParams {
+    /// `claude_code`, `codex` or `gemini`.
+    pub provider: String,
+    /// Ask the CLI again instead of using the cached answer.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsModelsResult {
+    pub catalog: ModelCatalog,
+}
+
+method!(AgentsModels, "agents.models", AgentsModelsParams, AgentsModelsResult);
+
+method!(WorkflowsSettings, "workflows.settings", ProjectIdParams, WorkflowSettingsInfo);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowsSetSettingsParams {
+    pub project_id: Uuid,
+    pub bindings: RoleBindings,
+}
+
+method!(WorkflowsSetSettings, "workflows.set_settings", WorkflowsSetSettingsParams, WorkflowSettingsInfo);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowsStartParams {
+    pub task_id: Uuid,
+    /// Task-level overrides of the project's role bindings.
+    #[serde(default)]
+    pub overrides: RoleBindingsPatch,
+    /// Work in this workspace; by default Core creates one for the task.
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    /// `engineering` (default: the fixed M8.1 sequence) or `organization`
+    /// (M8.3: a supervisor builds the team for the objective).
+    #[serde(default)]
+    pub definition: Option<String>,
+    /// `organization` only: the lead supervisor's provider and model, instead
+    /// of Core's capability-aware choice.
+    #[serde(default)]
+    pub lead: Option<RoleBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowResult {
+    pub workflow: WorkflowInfo,
+}
+
+method!(WorkflowsStart, "workflows.start", WorkflowsStartParams, WorkflowResult);
+
+/// Starts a cancelled or failed task again as a new task (same title,
+/// description and criteria) with its workflow or team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TasksStartAgainParams {
+    pub task_id: Uuid,
+    /// Continue in the old task's workspace, with the work already done
+    /// (default); `false` starts from the project's current branch.
+    #[serde(default = "yes")]
+    pub keep_work: bool,
+    /// As in `workflows.start`: `engineering` or `organization`; by default
+    /// the old task's definition.
+    #[serde(default)]
+    pub definition: Option<String>,
+    #[serde(default)]
+    pub lead: Option<RoleBinding>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TasksStartAgainResult {
+    pub task: Task,
+    /// The new workflow, or why it did not start (the task exists either way).
+    pub workflow: Option<WorkflowInfo>,
+    pub start_error: Option<String>,
+}
+
+method!(TasksStartAgain, "tasks.start_again", TasksStartAgainParams, TasksStartAgainResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowsGetResult {
+    pub workflow: Option<WorkflowInfo>,
+}
+
+method!(WorkflowsGet, "workflows.get", TaskIdParams, WorkflowsGetResult);
+method!(WorkflowsPause, "workflows.pause", TaskIdParams, WorkflowResult);
+method!(WorkflowsResume, "workflows.resume", TaskIdParams, WorkflowResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowsCancelParams {
+    pub task_id: Uuid,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+method!(WorkflowsCancel, "workflows.cancel", WorkflowsCancelParams, WorkflowResult);
+
+/// Step-through mode (ADR 0043): wait before each hand-off to the next role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowsSetStepThroughParams {
+    pub task_id: Uuid,
+    pub on: bool,
+}
+
+method!(WorkflowsSetStepThrough, "workflows.set_step_through", WorkflowsSetStepThroughParams, WorkflowResult);
+
+/// What the step the workflow waits to start would receive, built by the
+/// same code that starts it (pending notes included).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowsPreviewNextResult {
+    pub step_key: String,
+    pub role: String,
+    pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The rendered prompt, exactly as it would be sent now.
+    pub prompt: String,
+    /// The structured context inside it.
+    pub context: serde_json::Value,
+}
+
+method!(WorkflowsPreviewNext, "workflows.preview_next", TaskIdParams, WorkflowsPreviewNextResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowsRequestCorrectionParams {
+    pub task_id: Uuid,
+    /// Given to the correcting agent with the task context (for example what failed).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+method!(
+    WorkflowsRequestCorrection,
+    "workflows.request_correction",
+    WorkflowsRequestCorrectionParams,
+    WorkflowResult
+);
+
+// --- agent organizations (M8.3) -------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrganizationsGetResult {
+    pub organization: Option<OrganizationInfo>,
+}
+
+method!(OrganizationsGet, "organizations.get", TaskIdParams, OrganizationsGetResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsAnswerParams {
+    pub task_id: Uuid,
+    /// The user's answer to a supervisor's escalation.
+    pub text: String,
+}
+
+method!(OrganizationsAnswer, "organizations.answer", OrganizationsAnswerParams, OrganizationsGetResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsInstructParams {
+    pub task_id: Uuid,
+    /// The user's message to the lead supervisor.
+    pub text: String,
+}
+
+method!(OrganizationsInstruct, "organizations.instruct", OrganizationsInstructParams, OrganizationsGetResult);
+
+/// The user's decision on work proposed outside the agreed scope (ADR 0046).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsDecideScopeParams {
+    pub task_id: Uuid,
+    /// The proposed organization task's key.
+    pub key: String,
+    pub approve: bool,
+}
+
+method!(
+    OrganizationsDecideScope,
+    "organizations.decide_scope",
+    OrganizationsDecideScopeParams,
+    OrganizationsGetResult
+);
+
+method!(OrganizationsSettings, "organizations.settings", ProjectIdParams, OrgSettingsInfo);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsSetSettingsParams {
+    pub project_id: Uuid,
+    /// Each omitted part keeps its current value.
+    #[serde(default)]
+    pub limits: Option<serde_json::Value>,
+    #[serde(default)]
+    pub estimates: Option<serde_json::Value>,
+    #[serde(default)]
+    pub overrides: Option<serde_json::Value>,
+}
+
+method!(
+    OrganizationsSetSettings,
+    "organizations.set_settings",
+    OrganizationsSetSettingsParams,
+    OrgSettingsInfo
 );

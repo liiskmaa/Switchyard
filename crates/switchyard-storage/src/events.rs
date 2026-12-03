@@ -39,6 +39,21 @@ pub fn append(conn: &Connection, draft: EventDraft) -> Result<EventEnvelope, Sto
 
 /// Reads events in ascending `seq` order.
 pub fn read(conn: &Connection, filter: &EventFilter) -> Result<Vec<EventEnvelope>, StorageError> {
+    read_ordered(conn, filter, false)
+}
+
+/// The newest `filter.limit` events that match, returned oldest first.
+pub fn read_newest(conn: &Connection, filter: &EventFilter) -> Result<Vec<EventEnvelope>, StorageError> {
+    let mut v = read_ordered(conn, filter, true)?;
+    v.reverse();
+    Ok(v)
+}
+
+fn read_ordered(
+    conn: &Connection,
+    filter: &EventFilter,
+    newest: bool,
+) -> Result<Vec<EventEnvelope>, StorageError> {
     let mut sql = format!("SELECT {COLUMNS} FROM events WHERE seq > ?");
     let mut args: Vec<SqlValue> = vec![SqlValue::Integer(filter.after_seq.unwrap_or(0))];
     if let Some(project_id) = filter.project_id {
@@ -59,7 +74,7 @@ pub fn read(conn: &Connection, filter: &EventFilter) -> Result<Vec<EventEnvelope
         sql.push(')');
         args.extend(filter.event_types.iter().cloned().map(SqlValue::Text));
     }
-    sql.push_str(" ORDER BY seq ASC LIMIT ?");
+    sql.push_str(if newest { " ORDER BY seq DESC LIMIT ?" } else { " ORDER BY seq ASC LIMIT ?" });
     args.push(SqlValue::Integer(i64::from(filter.limit)));
 
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -149,6 +164,30 @@ impl EventJournal for Storage {
     fn read(&self, filter: &EventFilter) -> Result<Vec<EventEnvelope>, JournalError> {
         Ok(self.with_conn(|c| read(c, filter))?)
     }
+}
+
+/// Inputs of a session's `agent.tool_started` events within `[from, until]`
+/// (ms), oldest first, at most `limit`. Undecodable payloads are skipped.
+pub fn tool_inputs(
+    conn: &Connection,
+    session: uuid::Uuid,
+    from: i64,
+    until: i64,
+    limit: u32,
+) -> Result<Vec<serde_json::Value>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT payload FROM events WHERE session_id = ?1 AND event_type = 'agent.tool_started' \
+         AND occurred_at >= ?2 AND occurred_at <= ?3 ORDER BY seq LIMIT ?4",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![session.to_string(), from, until, limit], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row?) {
+            out.push(v["input"].clone());
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -86,6 +86,36 @@ Constraints: a `worktree` row must have `branch` and `base_commit`. Indexes:
   - the global policy revision and system policy version;
   - the approval it created or settled.
 
+### `policy_project_settings` and `policy_settings_revisions` (v11)
+- `policy_project_settings`: one row per project once auto mode was changed (`auto_mode`,
+  `revision`, who and when); `ON DELETE CASCADE` with the project. No row means off (ADR 0037).
+- `policy_settings_revisions`: append-only history; each change takes the next global
+  `policy_revision`, shared with `policy_rule_revisions` (triggers refuse a collision either way).
+- Migration 0011 also rebuilds `policy_evaluations` so `reason` accepts `auto_mode`; existing rows
+  are copied unchanged.
+
+### `workflow_test_runs` (v12)
+- One row per run of a workflow's test gate (ADR 0039): the implementation step tested, status
+  (`passed`, `failed`, `needs_authorization`), summary, every command with its policy decision and
+  result (output tails), whether the change touched UI files, and who authorized `ask` commands.
+- Append-only (trigger); `task_id` → `tasks` (`ON DELETE CASCADE`).
+
+### `task_supervisors`, `supervisor_messages` (v13)
+- The task supervisor (ADR 0041). `task_supervisors`: one row per task with its own read-only
+  workspace and last session (resumed for the next question).
+- `supervisor_messages`: the conversation, append-only (trigger): sender (`operator`, `supervisor`,
+  `core`), text, the requested route and instruction, what Core did (`outcome`), and the follow-up
+  task Core opened for a delivered task. The supervisor owes an answer while the last message is
+  the operator's.
+- Both cascade with `tasks`.
+
+### Gemini provider (v14)
+- Migration 0014 rebuilds `agents`, `sessions` and `task_assignments` so `vendor`/`provider` accept
+  `gemini` (ADR 0044); rows, indexes and triggers are unchanged. It starts with
+  `-- switchyard: foreign_keys=off`: the runner switches foreign keys off for it (dropping
+  `sessions` would otherwise cascade into `approvals`), requires `PRAGMA foreign_key_check` to be
+  empty before committing, and switches them back on.
+
 ### `agents`
 One row per detected executable and vendor.
 
@@ -125,6 +155,17 @@ Migration 0005 replaces the never-written milestone-1 placeholders `tasks`, `mes
   (`running` | `completed` | `failed` | `interrupted`), requester, error and the workspace status it
   replaced. At most one `running` per integration (unique partial index). Rows still `running` at
   startup were interrupted and are settled from Git.
+
+### Workflows (migration 0008)
+- `task_workflows`: one `engineering@1` run per task: snapshotted role bindings (`config`), the pure
+  workflow state, status, stage, current step, reason, the last journal event processed and a
+  revision guard. See [workflows.md](workflows.md).
+- `workflow_settings`: a project's provider + model per role.
+- `task_assignments.origin` (`operator` | `workflow`), `step_key` (unique per task) and `model`.
+
+### Workflow delivery (migration 0009)
+- `task_workflows` rebuilt (SQLite cannot change a CHECK): status `delivered` added, and
+  `integration_id`, the M7 integration the workflow delivers through. Existing rows are copied.
 
 ### Reserved, not written yet
 `decisions`.

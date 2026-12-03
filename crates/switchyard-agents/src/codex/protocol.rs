@@ -13,9 +13,10 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::{Map, Value, json};
 
 use crate::event::{
-    AdapterOutput, AgentEvent, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_TEXT, PermissionRequest,
-    TokenUsage, ToolOutcome, bound_json, truncate,
+    AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
+    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, TokenUsage, ToolOutcome, bound_json, truncate,
 };
+use crate::failure;
 use crate::model::PermissionDecision;
 
 /// Approval policy sent with every thread (ADR 0021): ask before every
@@ -98,6 +99,43 @@ struct Turn {
     id: Option<String>,
     usage: Option<TokenUsage>,
     last_message: Option<String>,
+    /// The last final (`willRetry: false`) `error` notification of the turn.
+    error: Option<Value>,
+}
+
+/// One window of the account's rate limits (`account/rateLimits/updated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct LimitWindow {
+    used_percent: i64,
+    resets_at_ms: Option<i64>,
+}
+
+/// Unix seconds (as Codex sends them) or ms, to ms.
+fn epoch_ms(v: &Value) -> Option<i64> {
+    let n = v.as_i64()?;
+    Some(if n < 100_000_000_000 { n * 1000 } else { n })
+}
+
+/// The kind of a `codexErrorInfo` (codex-cli 0.166.0's `CodexErrorInfo`).
+fn kind_of_codex_error(info: &Value) -> Option<FailureKind> {
+    if let Some(name) = info.as_str() {
+        return Some(match name {
+            "usageLimitExceeded" => FailureKind::UsageLimit,
+            "rateLimitExceeded" => FailureKind::RateLimit,
+            "serverOverloaded" | "internalServerError" | "flexUnavailable" | "policyCapacityUnavailable" => {
+                FailureKind::Overloaded
+            }
+            "unauthorized" => FailureKind::Auth,
+            "sessionBudgetExceeded" => FailureKind::Billing,
+            "modelNotFound" => FailureKind::Model,
+            "contextWindowExceeded" => FailureKind::ContextWindow,
+            _ => return None,
+        });
+    }
+    let obj = info.as_object()?;
+    let (_, detail) = obj.iter().next()?;
+    let status = detail.get("httpStatusCode").and_then(Value::as_i64);
+    Some(status.and_then(failure::kind_from_status).unwrap_or(FailureKind::Network))
 }
 
 /// Output of one protocol step.
@@ -150,6 +188,9 @@ pub struct Protocol {
     instance: String,
     /// Foreign (sub-agent) threads already reported.
     foreign_threads: std::collections::HashSet<String>,
+    /// The account's rate-limit windows (primary, secondary), merged from
+    /// sparse `account/rateLimits/updated` notifications (ADR 0049).
+    limits: [Option<LimitWindow>; 2],
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -291,6 +332,7 @@ impl Protocol {
             server_requests: HashMap::new(),
             instance: uuid::Uuid::now_v7().simple().to_string(),
             foreign_threads: std::collections::HashSet::new(),
+            limits: [None, None],
         }
     }
 
@@ -519,6 +561,7 @@ impl Protocol {
                         usage: None,
                         num_turns: None,
                         result_text: None,
+                        failure: Some(failure::from_text(&e, None)),
                     });
                     self.next_queued(step);
                     return;
@@ -579,6 +622,10 @@ impl Protocol {
             "warning" | "configWarning" => {
                 let text = str_of(params, "message").or_else(|| str_of(params, "summary")).unwrap_or(method);
                 step.warn(format!("Codex: {}", truncate(text, 1000).0));
+                return;
+            }
+            "account/rateLimits/updated" => {
+                self.note_limits(params.get("rateLimits").unwrap_or(&Value::Null));
                 return;
             }
             "serverRequest/resolved" => {
@@ -663,9 +710,44 @@ impl Protocol {
         step.writes.push(msg);
     }
 
+    fn note_limits(&mut self, snapshot: &Value) {
+        for (i, key) in ["primary", "secondary"].into_iter().enumerate() {
+            if let Some(w) = snapshot.get(key).filter(|w| w.is_object()) {
+                self.limits[i] = Some(LimitWindow {
+                    used_percent: w.get("usedPercent").and_then(Value::as_i64).unwrap_or(0),
+                    resets_at_ms: w.get("resetsAt").and_then(epoch_ms),
+                });
+            }
+        }
+    }
+
+    /// When the account's exhausted windows reset: the latest of them, since
+    /// nothing runs before all have.
+    fn limit_reset_ms(&self) -> Option<i64> {
+        self.limits.iter().flatten().filter(|w| w.used_percent >= 100).filter_map(|w| w.resets_at_ms).max()
+    }
+
+    /// Why a failed turn failed: `codexErrorInfo` first, then the text.
+    fn failure(&self, error: Option<&Value>, message: &str) -> ProviderFailure {
+        let mut f = failure::from_text(message, None);
+        if let Some(k) = error.and_then(|e| e.get("codexErrorInfo")).and_then(kind_of_codex_error) {
+            f.kind = k;
+        }
+        if matches!(f.kind, FailureKind::UsageLimit | FailureKind::RateLimit) {
+            f.resets_at_ms = self.limit_reset_ms();
+            if f.resets_at_ms.is_some() {
+                f.kind = FailureKind::UsageLimit;
+            }
+        }
+        f
+    }
+
     fn error_notification(&mut self, params: &Value, step: &mut Step) {
         if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
             return;
+        }
+        if let (Some(turn), Some(e)) = (&mut self.turn, params.get("error")) {
+            turn.error = Some(e.clone());
         }
         let message = params.get("error").and_then(|e| str_of(e, "message")).unwrap_or("unknown error");
         step.warn(format!("Codex error: {}", truncate(message, 1000).0));
@@ -724,7 +806,7 @@ impl Protocol {
         match kind {
             "agentMessage" => {
                 let text = str_of(item, "text").unwrap_or_default();
-                let (bounded, truncated) = truncate(text, MAX_DURABLE_TEXT);
+                let (bounded, truncated) = truncate(text, MAX_DURABLE_MESSAGE);
                 if let Some(turn) = &mut self.turn {
                     turn.last_message = Some(bounded.clone());
                 }
@@ -782,7 +864,10 @@ impl Protocol {
         let state = self.turn.take().unwrap_or_default();
         self.interrupt_pending = false;
         let status = str_of(turn, "status").unwrap_or("failed");
-        let error = turn.get("error").and_then(|e| str_of(e, "message")).map(str::to_owned);
+        let error_value = turn.get("error").filter(|e| e.is_object()).or(state.error.as_ref());
+        let error = error_value.and_then(|e| str_of(e, "message")).map(str::to_owned);
+        let failure = (status != "completed" && status != "interrupted")
+            .then(|| self.failure(error_value, error.as_deref().unwrap_or(status)));
         step.event(AgentEvent::TurnFinished {
             success: status == "completed",
             interrupted: status == "interrupted",
@@ -797,6 +882,7 @@ impl Protocol {
             usage: state.usage,
             num_turns: None,
             result_text: state.last_message,
+            failure,
         });
         self.next_queued(step);
     }
@@ -1450,5 +1536,60 @@ mod tests {
             !evs(&r).iter().any(|e| matches!(e, AgentEvent::ToolStarted { tool_name, .. } if tool_name != "shell" && tool_name != "apply_patch")),
             "no web search, MCP or other tool ran"
         );
+    }
+
+    fn failure_of(s: &Step) -> Option<ProviderFailure> {
+        events(s).into_iter().find_map(|e| match e {
+            AgentEvent::TurnFinished { failure, .. } => failure.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_usage_limit_carries_the_exhausted_window_reset() {
+        let mut p = ready();
+        // Thread-less, sparse: the secondary window is merged into what was known.
+        p.ingest(&line(json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1764500000},
+            "secondary": {"usedPercent": 40, "resetsAt": 1765000000}}}})));
+        p.ingest(&line(json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "secondary": {"usedPercent": 41, "resetsAt": 1765000000}}}})));
+        p.send_user_message("go".into());
+        p.ingest(&line(json!({"id": 3, "result": {"turn": {"id": "u1"}}})));
+        let s = p.ingest(&line(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {
+            "id": "u1", "status": "failed",
+            "error": {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}}}})));
+        let f = failure_of(&s).unwrap();
+        assert_eq!(f.kind, FailureKind::UsageLimit);
+        assert_eq!(f.resets_at_ms, Some(1_764_500_000_000));
+    }
+
+    #[test]
+    fn codex_error_info_classifies_failed_turns() {
+        let mut p = ready();
+        p.send_user_message("go".into());
+        p.ingest(&line(json!({"id": 3, "result": {"turn": {"id": "u1"}}})));
+        // The final error notification is kept when the turn's own error is bare.
+        p.ingest(&line(
+            json!({"method": "error", "params": {"threadId": "t1", "turnId": "u1", "willRetry": false,
+            "error": {"message": "unexpected status 401", "codexErrorInfo": "unauthorized"}}}),
+        ));
+        let s = p.ingest(&line(
+            json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "failed"}}}),
+        ));
+        assert_eq!(failure_of(&s).unwrap().kind, FailureKind::Auth);
+        p.send_user_message("again".into());
+        p.ingest(&line(json!({"id": 4, "result": {"turn": {"id": "u2"}}})));
+        let s = p.ingest(&line(json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {
+            "id": "u2", "status": "failed",
+            "error": {"message": "stream failed", "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 503}}}}}})));
+        assert_eq!(failure_of(&s).unwrap().kind, FailureKind::Overloaded);
+        // Completed and interrupted turns carry none.
+        p.send_user_message("ok".into());
+        p.ingest(&line(json!({"id": 5, "result": {"turn": {"id": "u3"}}})));
+        let s = p.ingest(&line(
+            json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u3", "status": "completed"}}}),
+        ));
+        assert_eq!(failure_of(&s), None);
     }
 }

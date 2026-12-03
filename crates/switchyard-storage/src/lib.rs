@@ -13,11 +13,14 @@ mod error;
 pub mod events;
 pub mod integrations;
 mod migrations;
+pub mod organizations;
 pub mod policies;
 pub mod projects;
 pub mod sessions;
 pub mod stats;
+pub mod supervisor;
 pub mod tasks;
+pub mod workflows;
 pub mod workspaces;
 
 use std::path::{Path, PathBuf};

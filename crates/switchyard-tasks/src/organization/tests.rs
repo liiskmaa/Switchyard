@@ -1,0 +1,1237 @@
+use std::collections::BTreeMap;
+
+use super::*;
+
+const T0: i64 = 1_000_000;
+
+fn lead() -> Agent {
+    Agent {
+        id: Uuid::now_v7(),
+        key: LEAD.into(),
+        title: "Engineering lead".into(),
+        kind: AgentKind::Supervisor,
+        reports_to: None,
+        responsibility: "Deliver the objective".into(),
+        scope: vec![],
+        capabilities: vec!["reasoning".into()],
+        provider: "codex".into(),
+        model: None,
+        selection: "chosen by the user".into(),
+        status: AgentStatus::Idle,
+        created_by: "user".into(),
+        depth: 1,
+    }
+}
+
+fn objective() -> OrgTask {
+    OrgTask {
+        key: ROOT.into(),
+        task_id: Some(Uuid::now_v7()),
+        title: "Greet users in their language".into(),
+        description: Some("Add a greeting".into()),
+        work: WorkKind::Coordination,
+        parent: None,
+        owner: LEAD.into(),
+        scope: vec![],
+        acceptance: vec!["Greets in Estonian".into()],
+        depends_on: vec![],
+        state: TaskState::Planning,
+        corrections: 0,
+        attempts: 0,
+        turns: 0,
+        late: false,
+        instructions: vec![],
+        current_instructions: vec![],
+        summary: None,
+        created_by: "user".into(),
+    }
+}
+
+fn empty() -> OrgState {
+    OrgState {
+        status: OrgStatus::Running,
+        reason: None,
+        limits: Limits::default(),
+        agents: vec![],
+        tasks: vec![],
+        queue: vec![],
+        activity: Activity::Idle,
+        repairs: 0,
+        supervision_turns: 0,
+        started_at_ms: 0,
+        cost_usd: 0.0,
+        tokens: 0,
+        question_from: None,
+        final_summary: None,
+        sessions: BTreeMap::new(),
+        turn_after_seq: 0,
+        dead_ends_reported: vec![],
+        scope_agreed: false,
+        turns_since_progress: 0,
+        supervision_turns_granted: 0,
+        goal: None,
+        goal_due: false,
+        last_goal_check_ms: 0,
+        supervision_failures: 0,
+        unavailable: Default::default(),
+        resume_at_ms: None,
+        auto_resumes: 0,
+    }
+}
+
+fn started() -> OrgState {
+    let d = decide(
+        &empty(),
+        &Input::Start { objective: Box::new(objective()), lead: Box::new(lead()), now_ms: T0 },
+    )
+    .unwrap();
+    assert!(
+        matches!(&d.action, Action::Supervise { checkpoint } if checkpoint.supervisor == LEAD && checkpoint.items == vec![CheckpointItem::Plan])
+    );
+    assert!(
+        d.context.iter().any(|c| c.kind == ContextKind::Objective && c.status == ContextStatus::Verified)
+    );
+    d.state
+}
+
+fn directive(json: &str) -> Directive {
+    parse_directive(&format!("```switchyard-org\n{json}\n```")).unwrap()
+}
+
+/// Supervises with Core's usual answers: every requested agent gets `codex`.
+fn supervise(state: &OrgState, agent: &str, json: &str) -> Decision {
+    let dir = directive(json);
+    let mut selections = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    for a in &dir.agents {
+        selections.insert(
+            a.key.clone(),
+            Ok(Selected { provider: "claude_code".into(), model: None, rationale: "test".into() }),
+        );
+        ids.insert(format!("agent:{}", a.key), Uuid::now_v7());
+    }
+    for t in &dir.tasks {
+        ids.insert(format!("task:{}", t.key), Uuid::now_v7());
+    }
+    decide(
+        state,
+        &Input::Supervised {
+            agent: agent.into(),
+            directive: Ok(dir),
+            selections,
+            new_ids: ids,
+            now_ms: T0 + 1,
+        },
+    )
+    .unwrap()
+}
+
+fn worked(state: &OrgState, task: &str, outcome: WorkerOutcome, evidence: Evidence) -> Decision {
+    decide(state, &Input::Worked { task: task.into(), outcome, evidence, now_ms: T0 + 2 }).unwrap()
+}
+
+const PLAN: &str = r#"{"summary": "One implementer is enough",
+  "agents": [{"key": "impl", "title": "Implementation specialist", "kind": "specialist",
+    "responsibility": "Implement the greeting", "scope": ["src"], "capabilities": ["coding"]}],
+  "tasks": [{"key": "greet", "title": "Implement the greeting", "work": "implementation", "owner": "impl",
+    "acceptance": ["Greets in Estonian"]}]}"#;
+
+fn delivered(s: &str) -> WorkerOutcome {
+    WorkerOutcome::Delivered { summary: s.into() }
+}
+
+#[test]
+fn a_plan_creates_agents_and_tasks_and_starts_the_first_work() {
+    let d = supervise(&started(), LEAD, PLAN);
+    assert_eq!(d.created_tasks, vec!["greet"]);
+    let impl_agent = d.state.agent("impl").unwrap();
+    assert_eq!((impl_agent.depth, impl_agent.reports_to.as_deref()), (2, Some(LEAD)));
+    let greet = d.state.task("greet").unwrap();
+    assert_eq!(greet.scope, vec!["src"], "work inherits its owner's scope");
+    assert!(greet.task_id.is_some(), "Core pre-allocates the M6 task id");
+    assert_eq!(d.state.task(ROOT).unwrap().state, TaskState::Delegated);
+    assert_eq!(d.action, Action::Work { task: "greet".into(), agent: "impl".into(), instructions: vec![] });
+    assert!(matches!(d.state.activity, Activity::Working { ref task, .. } if task == "greet"));
+    assert_eq!(d.state.supervision_turns, 1);
+}
+
+#[test]
+fn the_supervisor_reviews_verified_evidence_and_corrects_scope_drift() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let evidence = Evidence {
+        changed_files: vec!["src/greet.txt".into(), "scratch.txt".into()],
+        outside_scope: vec!["scratch.txt".into()],
+    };
+    let d = worked(&s, "greet", delivered("Added the greeting"), evidence);
+    // The verified observation goes into the shared context and the checkpoint.
+    assert!(d.context.iter().any(|c| c.kind == ContextKind::Observation
+        && c.status == ContextStatus::Verified
+        && c.text.contains("scratch.txt")));
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(
+        matches!(&checkpoint.items[0], CheckpointItem::Reported { evidence, .. } if evidence.outside_scope == vec!["scratch.txt"])
+    );
+    // Correction goes back to the same specialist with the instruction.
+    let d = supervise(
+        &d.state,
+        LEAD,
+        r#"{"summary": "Out of scope", "assessments": [{"task": "greet", "verdict": "correct",
+            "instructions": "Delete scratch.txt; change only src/", "evidence": "Switchyard saw scratch.txt"}]}"#,
+    );
+    assert_eq!(
+        d.action,
+        Action::Work {
+            task: "greet".into(),
+            agent: "impl".into(),
+            instructions: vec!["Delete scratch.txt; change only src/".into()]
+        }
+    );
+    assert_eq!(d.state.task("greet").unwrap().corrections, 1);
+    assert!(
+        d.context.iter().any(|c| c.kind == ContextKind::Instruction && c.status == ContextStatus::Decided)
+    );
+    // The corrected work is accepted; then the lead sees everything finished and reports done.
+    let d = worked(&d.state, "greet", delivered("Removed scratch.txt"), Evidence::default());
+    let d = supervise(
+        &d.state,
+        LEAD,
+        r#"{"summary": "Good", "assessments": [{"task": "greet", "verdict": "accept"}]}"#,
+    );
+    assert_eq!(d.closed_tasks, vec![("greet".to_owned(), true)], "{:?}", d.changes);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.items, vec![CheckpointItem::ChildrenFinished]);
+    let d = supervise(&d.state, LEAD, r#"{"summary": "Done. Outstanding: none.", "done": true}"#);
+    assert_eq!(d.action, Action::Deliver { summary: "Done. Outstanding: none.".into() });
+    assert_eq!(d.state.status, OrgStatus::Done);
+    // Delivery can send it back to the lead.
+    let back = decide(&d.state, &Input::Reopen { text: "validation failed".into(), now_ms: T0 + 9 }).unwrap();
+    let Action::Supervise { checkpoint } = &back.action else { panic!("{:?}", back.action) };
+    assert!(
+        matches!(&checkpoint.items[0], CheckpointItem::Instruction { text, .. } if text == "validation failed")
+    );
+    // Inputs after the end change nothing.
+    let after = worked(&d.state, "greet", delivered("late"), Evidence::default());
+    assert_eq!(after.state, d.state);
+}
+
+#[test]
+fn done_is_refused_while_work_is_open_and_the_directive_changes_nothing() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let s = worked(&s, "greet", delivered("x"), Evidence::default()).state;
+    let d = supervise(&s, LEAD, r#"{"summary": "All done", "done": true}"#);
+    assert!(matches!(&d.changes[0], Change::DirectiveRejected { error, .. } if error.contains("still open")));
+    let Action::Supervise { checkpoint } = &d.action else { panic!() };
+    assert!(checkpoint.items.iter().any(|i| matches!(i, CheckpointItem::Rejected { .. })));
+    assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
+}
+
+#[test]
+fn limits_and_authority_are_enforced() {
+    let s = started();
+    let mut few = s.clone();
+    few.limits.max_agents = 1;
+    for (state, json, expect) in [
+        (&few, PLAN, "its limit"),
+        (
+            &s,
+            r#"{"summary": "x", "agents": [{"key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "reports_to": "nobody"}]}"#,
+            "not in the organization",
+        ),
+        (
+            &s,
+            r#"{"summary": "x", "tasks": [{"key": "t", "title": "T", "work": "implementation", "owner": "lead", "scope": ["src"]}]}"#,
+            "specialist",
+        ),
+        (
+            &s,
+            r#"{"summary": "x", "agents": [{"key": "a", "title": "A", "kind": "specialist", "responsibility": "r"}],
+              "tasks": [{"key": "t", "title": "T", "work": "implementation", "owner": "a"}]}"#,
+            "needs a scope",
+        ),
+        (
+            &s,
+            r#"{"summary": "x", "agents": [{"key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "scope": ["src"]}],
+              "tasks": [{"key": "t", "title": "T", "work": "implementation", "owner": "a"},
+                        {"key": "u", "title": " t ", "work": "implementation", "owner": "a"}]}"#,
+            "already exists",
+        ),
+        (
+            &s,
+            r#"{"summary": "x", "agents": [{"key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "scope": ["src"]}],
+              "tasks": [{"key": "t", "title": "T", "work": "implementation", "owner": "a", "depends_on": ["zz"]}]}"#,
+            "does not exist",
+        ),
+        (
+            &s,
+            r#"{"summary": "x", "agents": [{"key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "scope": ["src"]},
+                                          {"key": "b", "title": "B", "kind": "specialist", "responsibility": "r", "reports_to": "a"}]}"#,
+            "not a supervisor",
+        ),
+        (&s, r#"{"summary": "Nothing"}"#, "a plan needs at least one task"),
+    ] {
+        let d = supervise(state, LEAD, json);
+        let err = d.changes.iter().find_map(|c| match c {
+            Change::DirectiveRejected { error, .. } => Some(error.clone()),
+            _ => None,
+        });
+        assert!(err.as_deref().is_some_and(|e| e.contains(expect)), "{json}: {err:?}");
+        assert!(
+            d.state.agents.len() == state.agents.len() && d.state.tasks.len() == state.tasks.len(),
+            "atomic: {json}"
+        );
+    }
+    // Depth.
+    let mut shallow = s.clone();
+    shallow.limits.max_depth = 2;
+    let d = supervise(
+        &shallow,
+        LEAD,
+        r#"{"summary": "x", "agents": [{"key": "sub", "title": "Sub", "kind": "supervisor", "responsibility": "r"},
+            {"key": "deep", "title": "Deep", "kind": "specialist", "responsibility": "r", "reports_to": "sub", "scope": ["a"]}]}"#,
+    );
+    assert!(
+        d.changes
+            .iter()
+            .any(|c| matches!(c, Change::DirectiveRejected { error, .. } if error.contains("levels")))
+    );
+}
+
+#[test]
+fn corrections_are_bounded() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.limits.max_corrections = 1;
+    let s = worked(&s, "greet", delivered("x"), Evidence::default()).state;
+    let correct = r#"{"summary": "again", "assessments": [{"task": "greet", "verdict": "correct", "instructions": "fix it"}]}"#;
+    let s = supervise(&s, LEAD, correct).state;
+    let s = worked(&s, "greet", delivered("y"), Evidence::default()).state;
+    let d = supervise(&s, LEAD, correct);
+    assert!(d.changes.iter().any(
+        |c| matches!(c, Change::DirectiveRejected { error, .. } if error.contains("correction rounds"))
+    ));
+}
+
+#[test]
+fn invalid_directives_are_retried_then_a_person_decides() {
+    let mut s = started();
+    for n in 1..=MAX_REPAIRS + 1 {
+        let d = decide(
+            &s,
+            &Input::Supervised {
+                agent: LEAD.into(),
+                directive: Err("the turn ended without a switchyard-org block".into()),
+                selections: BTreeMap::new(),
+                new_ids: BTreeMap::new(),
+                now_ms: T0,
+            },
+        )
+        .unwrap();
+        s = d.state;
+        if n <= MAX_REPAIRS {
+            assert!(matches!(d.action, Action::Supervise { .. }), "repair turn {n}");
+        } else {
+            assert_eq!(s.status, OrgStatus::Waiting);
+            assert!(s.reason.as_deref().unwrap().contains("rejected"));
+        }
+    }
+    // Resume asks the same supervisor again, with the error.
+    let d = decide(&s, &Input::Resume { now_ms: T0 }).unwrap();
+    let Action::Supervise { checkpoint } = d.action else { panic!() };
+    assert!(checkpoint.items.iter().any(|i| matches!(i, CheckpointItem::Rejected { .. })));
+}
+
+#[test]
+fn several_supervisors_report_through_the_hierarchy() {
+    let s = supervise(
+        &started(),
+        LEAD,
+        r#"{"summary": "Code and docs",
+          "agents": [{"key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "code", "scope": ["src"]},
+                     {"key": "docs-lead", "title": "Documentation supervisor", "kind": "supervisor", "responsibility": "docs", "scope": ["docs"]}],
+          "tasks": [{"key": "code", "title": "Code", "work": "implementation", "owner": "impl"},
+                    {"key": "docs", "title": "Document it", "work": "coordination", "owner": "docs-lead", "depends_on": ["code"]}]}"#,
+    )
+    .state;
+    assert!(matches!(&d_action(&s), Some(t) if t == "code"));
+    let s = worked(&s, "code", delivered("done"), Evidence::default()).state;
+    let d =
+        supervise(&s, LEAD, r#"{"summary": "ok", "assessments": [{"task": "code", "verdict": "accept"}]}"#);
+    // The documentation supervisor now plans its own scope.
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!((checkpoint.supervisor.as_str(), checkpoint.task.as_str()), ("docs-lead", "docs"));
+    let d = supervise(
+        &d.state,
+        "docs-lead",
+        r#"{"summary": "One writer", "agents": [{"key": "writer", "title": "API docs writer", "kind": "specialist", "responsibility": "write", "scope": ["docs"]}],
+           "tasks": [{"key": "api-docs", "title": "API docs", "work": "documentation", "owner": "writer"}]}"#,
+    );
+    assert_eq!(d.state.agent("writer").unwrap().depth, 3);
+    assert_eq!(d.state.reviewer_of("api-docs").as_deref(), Some("docs-lead"));
+    // The lead cannot assess work in the docs supervisor's scope.
+    let s = worked(&d.state, "api-docs", delivered("written"), Evidence::default()).state;
+    let Activity::Supervising { checkpoint } = &s.activity else { panic!() };
+    assert_eq!(checkpoint.supervisor, "docs-lead");
+    let s = supervise(
+        &s,
+        "docs-lead",
+        r#"{"summary": "fine", "assessments": [{"task": "api-docs", "verdict": "accept"}]}"#,
+    )
+    .state;
+    // All its work is finished: it reports done; the lead reviews the coordination task.
+    let d = supervise(&s, "docs-lead", r#"{"summary": "Docs complete", "done": true}"#);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(matches!(&checkpoint.items[0], CheckpointItem::Reported { task, .. } if task == "docs"));
+    let d = supervise(
+        &d.state,
+        LEAD,
+        r#"{"summary": "ok", "assessments": [{"task": "docs", "verdict": "accept"}]}"#,
+    );
+    let d = supervise(&d.state, LEAD, r#"{"summary": "All done", "done": true}"#);
+    assert!(matches!(d.action, Action::Deliver { .. }));
+}
+
+fn d_action(s: &OrgState) -> Option<String> {
+    match &s.activity {
+        Activity::Working { task, .. } => Some(task.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_observation_interrupts_the_turn_once_and_the_supervisor_decides() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let obs = Input::Observed {
+        task: "greet".into(),
+        observation: Observation::OutsideScope { paths: vec!["README.md".into()] },
+    };
+    let d = decide(&s, &obs).unwrap();
+    assert_eq!(d.action, Action::Interrupt { task: "greet".into() });
+    assert!(d.context.iter().any(|c| c.kind == ContextKind::Observation && c.text.contains("README.md")));
+    assert_eq!(decide(&d.state, &obs).unwrap().action, Action::None, "interrupted once");
+    let d = worked(
+        &d.state,
+        "greet",
+        WorkerOutcome::Interrupted { reason: "interrupted by Switchyard".into() },
+        Evidence::default(),
+    );
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert!(checkpoint.items.iter().any(|i| matches!(i, CheckpointItem::Observed { .. })));
+    assert!(checkpoint.items.iter().any(|i| matches!(i, CheckpointItem::Reported { .. })));
+}
+
+#[test]
+fn failed_turns_are_retried_once_then_reviewed() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let d = worked(&s, "greet", WorkerOutcome::Failed { reason: "no report".into() }, Evidence::default());
+    let Action::Work { instructions, .. } = &d.action else { panic!("{:?}", d.action) };
+    assert!(instructions[0].contains("no report"));
+    let d = worked(&d.state, "greet", WorkerOutcome::Failed { reason: "again".into() }, Evidence::default());
+    assert!(matches!(d.action, Action::Supervise { .. }));
+}
+
+#[test]
+fn escalations_reach_the_user_and_the_answer_returns_to_the_supervisor() {
+    let d = supervise(
+        &started(),
+        LEAD,
+        r#"{"summary": "Unclear", "escalate": {"to": "user", "question": "Which languages?"}}"#,
+    );
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    assert_eq!(d.state.question_from.as_deref(), Some(LEAD));
+    assert!(decide(&d.state, &Input::Resume { now_ms: T0 }).is_err(), "an escalation needs an answer");
+    let d = decide(&d.state, &Input::Answer { text: "Estonian and English".into(), now_ms: T0 }).unwrap();
+    let Action::Supervise { checkpoint } = d.action else { panic!() };
+    assert_eq!(checkpoint.items[0], CheckpointItem::Answer { text: "Estonian and English".into() });
+}
+
+#[test]
+fn stale_inputs_cancel_pause_and_limits() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    assert_eq!(worked(&s, "other", delivered("x"), Evidence::default()).state, s, "not the running task");
+    let d = decide(&s, &Input::Pause).unwrap();
+    let paused = worked(&d.state, "greet", delivered("x"), Evidence::default());
+    assert_eq!(paused.action, Action::None, "nothing new starts while paused");
+    assert_eq!(paused.state.queue.len(), 1, "the checkpoint waits");
+    let d = decide(&paused.state, &Input::Resume { now_ms: T0 + 5 }).unwrap();
+    assert!(matches!(d.action, Action::Supervise { .. }));
+    let d = decide(&d.state, &Input::Cancel { reason: "no longer needed".into() }).unwrap();
+    assert_eq!((d.state.status, d.action.clone()), (OrgStatus::Cancelled, Action::Stop));
+    // Time limit.
+    let mut s = started();
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    s.tasks[0].state = TaskState::Delegated;
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 241 * 60_000 }).unwrap();
+    assert!(d.state.reason.as_deref().unwrap().contains("time limit"));
+}
+
+#[test]
+fn scope_matching() {
+    let scope = vec!["src/".to_owned(), "docs/api.md".to_owned()];
+    assert!(in_scope("src/a.rs", &scope) && in_scope("./src/x/y", &scope) && in_scope("docs/api.md", &scope));
+    assert!(
+        !in_scope("srcx/a", &scope) && !in_scope("docs/other.md", &scope) && !in_scope("README.md", &scope)
+    );
+    assert!(in_scope("anything", &[".".to_owned()]));
+}
+
+#[test]
+fn prompts_carry_scope_evidence_and_status_labels() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let d = worked(
+        &s,
+        "greet",
+        delivered("Added"),
+        Evidence { changed_files: vec!["x".into()], outside_scope: vec!["x".into()] },
+    );
+    let Action::Supervise { checkpoint } = &d.action else { panic!() };
+    let entries: Vec<ContextEntry> = d
+        .context
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ContextEntry {
+            seq: i as i64 + 1,
+            kind: c.kind,
+            status: c.status,
+            text: c.text.clone(),
+            task: c.task.clone(),
+            source: c.source.clone(),
+            supersedes: None,
+        })
+        .collect();
+    let p = render_supervisor(&d.state, checkpoint, &entries, &["codex: gpt-6-luna".into()], None, &[]);
+    assert!(p.contains("\"role\": \"supervise\"") && p.contains("OUTSIDE the task's scope: x"));
+    assert!(p.contains("(verified, from core)") && p.contains("```switchyard-org"));
+    assert!(p.contains("one session at a time"));
+    let b = worker_brief(&d.state, "greet", &entries, &["do it".into()]).unwrap();
+    assert_eq!(b.scope, vec!["src"]);
+    assert!(b.supervisor.contains("Engineering lead"));
+    let superseding = ContextEntry { seq: 99, supersedes: Some(1), ..entries[0].clone() };
+    let all = [entries.clone(), vec![superseding]].concat();
+    assert_eq!(current(&all)[0].status, ContextStatus::Superseded);
+}
+
+#[test]
+fn a_subtask_the_user_cancels_is_closed_and_its_supervisor_decides() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    assert!(matches!(s.activity, Activity::Working { ref task, .. } if task == "greet"));
+    let closed = Input::TaskClosed { task: "greet".into(), status: "cancelled".into(), now_ms: T0 + 5 };
+    let d = decide(&s, &closed).unwrap();
+    assert_eq!(d.state.task("greet").unwrap().state, TaskState::Cancelled);
+    assert!(d.closed_tasks.is_empty(), "its own M6 task is already closed");
+    assert!(d.context.iter().any(|c| c.kind == ContextKind::Observation && c.text.contains("cancelled")));
+    // The worker stopped; the lead looks at it next.
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(
+        checkpoint
+            .items
+            .iter()
+            .any(|i| matches!(i, CheckpointItem::Observed { task, .. } if task == "greet"))
+    );
+    // Repeats and the objective itself change nothing here.
+    assert_eq!(decide(&d.state, &closed).unwrap().state, d.state);
+    let root = Input::TaskClosed { task: ROOT.into(), status: "cancelled".into(), now_ms: T0 + 6 };
+    assert_eq!(decide(&s, &root).unwrap().state, s);
+
+    // A team stuck waiting (not on a question) carries on.
+    let mut stuck = s.clone();
+    stuck.activity = Activity::Idle;
+    stuck.status = OrgStatus::Waiting;
+    stuck.reason = Some("greet could not be started".into());
+    let d = decide(&stuck, &closed).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Running);
+    assert!(matches!(d.action, Action::Supervise { .. }));
+}
+
+#[test]
+fn work_waiting_on_cancelled_work_goes_to_its_supervisor_once() {
+    // The situation after a cancellation: greet cancelled, "check" still waits for it, nothing runs.
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    let mut follow = s.task("greet").unwrap().clone();
+    follow.key = "check".into();
+    follow.title = "Check the greeting".into();
+    follow.state = TaskState::Waiting;
+    follow.depends_on = vec!["greet".into()];
+    follow.task_id = Some(uuid::Uuid::now_v7());
+    s.tasks.push(follow);
+    s.task_mut("greet").unwrap().state = TaskState::Cancelled;
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    s.status = OrgStatus::Waiting;
+    let resume = Input::Resume { now_ms: T0 + 5 };
+    let d = decide(&s, &resume).unwrap();
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(
+        checkpoint
+            .items
+            .iter()
+            .any(|i| matches!(i, CheckpointItem::Observed { task, text } if task == "check" && text.contains("can never start"))),
+        "{:?}",
+        checkpoint.items
+    );
+    assert_eq!(d.state.dead_ends_reported, vec!["check".to_owned()]);
+    // Told once: if the lead leaves it, the team waits for the user instead of looping.
+    let mut after = d.state.clone();
+    after.activity = Activity::Idle;
+    after.queue.clear();
+    after.status = OrgStatus::Waiting;
+    let d = decide(&after, &resume).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    assert!(d.state.reason.unwrap().contains("Tell the lead how to continue"));
+}
+
+#[test]
+fn the_watchdog_hands_a_stuck_team_to_its_lead() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    s.status = OrgStatus::Waiting;
+    s.reason = Some("Nothing can run.".into());
+    let d = decide(&s, &Input::Nudge { text: "Resuming keeps stopping.".into(), now_ms: T0 + 9 }).unwrap();
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(
+        checkpoint
+            .items
+            .iter()
+            .any(|i| matches!(i, CheckpointItem::Observed { text, .. } if text.contains("keeps stopping")))
+    );
+    // Not while the team waits for the user's answer.
+    s.question_from = Some(LEAD.into());
+    assert_eq!(decide(&s, &Input::Nudge { text: "x".into(), now_ms: T0 }).unwrap().state, s);
+}
+
+/// ADR 0050: the diagnostician's advice continues a stopped team like a
+/// nudge, but it is recorded as a claim, never as verified context.
+#[test]
+fn the_diagnosticians_advice_reaches_the_lead_as_a_claim() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    s.status = OrgStatus::Waiting;
+    s.reason = Some("Nothing can run.".into());
+    let d =
+        decide(&s, &Input::Advise { text: "The plan names a missing file.".into(), now_ms: T0 + 9 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Running);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    let c = d.context.last().unwrap();
+    assert_eq!((c.status, c.source.as_str()), (ContextStatus::Claim, "diagnostician"));
+}
+
+#[test]
+fn after_the_first_plan_new_work_must_continue_a_task_or_wait_for_the_user() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    assert!(s.scope_agreed);
+    assert_eq!(s.task("greet").unwrap().state, TaskState::Working, "the first plan is agreed");
+    let s = worked(&s, "greet", delivered("done"), Evidence::default()).state;
+    let d = supervise(
+        &s,
+        LEAD,
+        r#"{"summary": "More", "assessments": [{"task": "greet", "verdict": "accept"}],
+            "tasks": [{"key": "farewell", "title": "Also say goodbye", "work": "implementation", "owner": "impl"},
+                      {"key": "polish", "title": "Polish the greeting", "work": "implementation", "owner": "impl", "continues": "greet"},
+                      {"key": "check", "title": "Review it", "work": "review", "owner": "impl"},
+                      {"key": "doc", "title": "Document it", "work": "documentation", "owner": "impl", "scope": ["src"]}]}"#,
+    );
+    assert_eq!(d.state.task("farewell").unwrap().state, TaskState::Proposed, "new scope waits");
+    assert_ne!(
+        d.state.task("polish").unwrap().state,
+        TaskState::Proposed,
+        "continuing an agreed task is in scope"
+    );
+    assert_ne!(d.state.task("check").unwrap().state, TaskState::Proposed, "reviews are exempt");
+    assert_ne!(
+        d.state.task("doc").unwrap().state,
+        TaskState::Proposed,
+        "documentation does not widen the product"
+    );
+    assert!(d.changes.contains(&Change::ScopeProposed { key: "farewell".into() }));
+    assert!(
+        !matches!(&d.action, Action::Work { task, .. } if task == "farewell"),
+        "proposed work never starts"
+    );
+
+    // Declined: cancelled, and the lead hears it.
+    let declined =
+        decide(&d.state, &Input::ScopeDecision { key: "farewell".into(), approve: false, now_ms: T0 + 9 })
+            .unwrap();
+    assert_eq!(declined.state.task("farewell").unwrap().state, TaskState::Cancelled);
+    assert!(declined.context.iter().any(|c| c.text.contains("declined")));
+    // Approved: part of the plan.
+    let approved =
+        decide(&d.state, &Input::ScopeDecision { key: "farewell".into(), approve: true, now_ms: T0 + 9 })
+            .unwrap();
+    assert!(matches!(
+        approved.state.task("farewell").unwrap().state,
+        TaskState::Waiting | TaskState::Ready | TaskState::Working
+    ));
+    assert!(
+        decide(&approved.state, &Input::ScopeDecision { key: "farewell".into(), approve: true, now_ms: T0 })
+            .is_err()
+    );
+}
+
+#[test]
+fn a_task_worked_on_too_often_waits_and_resume_allows_one_more_attempt() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    // Back to ready after 3 turns that were not accepted.
+    let t = s.tasks.iter_mut().find(|t| t.key == "greet").unwrap();
+    t.state = TaskState::Ready;
+    t.turns = 3;
+    t.summary = Some("no usable report".into());
+    s.activity = Activity::Idle;
+    s.status = OrgStatus::Waiting;
+    let d = decide(&s, &Input::Resume { now_ms: T0 + 5 }).unwrap();
+    // Resume grants exactly one more attempt.
+    assert!(matches!(&d.action, Action::Work { task, .. } if task == "greet"), "{:?}", d.action);
+    assert_eq!(d.state.task("greet").unwrap().turns, 3);
+    // The next time it would start a fourth turn, it waits instead.
+    let mut again = d.state.clone();
+    let t = again.tasks.iter_mut().find(|t| t.key == "greet").unwrap();
+    t.state = TaskState::Ready;
+    again.activity = Activity::Idle;
+    let held = decide(&again, &Input::Tick { now_ms: T0 + 6 }).unwrap();
+    assert_eq!(held.state.status, OrgStatus::Waiting);
+    assert!(held.state.reason.unwrap().contains("worked on 3 times"));
+}
+
+#[test]
+fn supervision_turns_without_progress_wait_for_the_user() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.turns_since_progress = 8;
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    assert!(d.state.reason.unwrap().contains("going in circles"));
+}
+
+#[test]
+fn a_spent_turn_budget_is_named_for_the_watchdog() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    assert_eq!(s.spent_limit(), None);
+    s.supervision_turns = s.limits.max_supervision_turns;
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    // The wait and the watchdog's view of it are the same words.
+    assert_eq!(d.state.reason, s.spent_limit());
+    s.limits.max_supervision_turns += 10;
+    assert_eq!(s.spent_limit(), None, "a raised limit is no longer spent");
+}
+
+/// The loop of 2026-11-30: Resume at a spent turn budget stopped at the same
+/// limit at once, again and again. The user's Resume (or a message to the
+/// lead) grants a fresh batch, and the next turn runs.
+#[test]
+fn resume_at_a_spent_turn_budget_grants_a_fresh_batch() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    let max = s.limits.max_supervision_turns;
+    s.supervision_turns = max;
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    let waiting = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap().state;
+    assert_eq!(waiting.status, OrgStatus::Waiting);
+    assert!(waiting.reason.as_deref().unwrap().contains("Resume to give it"));
+    for input in [Input::Resume { now_ms: T0 + 6 }, Input::Instruct { text: "go on".into(), now_ms: T0 + 6 }]
+    {
+        let d = decide(&waiting, &input).unwrap();
+        assert_eq!(d.state.status, OrgStatus::Running, "{input:?}");
+        assert_eq!(d.state.supervision_turns, max + 1, "the next supervision turn started: {input:?}");
+        assert_eq!(d.state.supervision_turn_budget(), 2 * max);
+        assert_eq!(d.state.spent_limit(), None);
+    }
+    // A Resume with budget left grants nothing.
+    let d = decide(&supervise(&started(), LEAD, PLAN).state, &Input::Resume { now_ms: T0 + 6 }).unwrap();
+    assert_eq!(d.state.supervision_turns_granted, 0);
+}
+
+/// A started organization with these extra implementation tasks (for other modules' tests).
+pub(crate) fn state_with_tasks(keys: &[&str]) -> OrgState {
+    let mut s = started();
+    for k in keys {
+        let mut t = objective();
+        t.key = (*k).into();
+        t.title = format!("Task {k}");
+        t.work = WorkKind::Implementation;
+        t.parent = Some(ROOT.into());
+        t.state = TaskState::Waiting;
+        s.tasks.push(t);
+    }
+    s
+}
+
+fn report(
+    verdict: crate::organization::goal::Verdict,
+    off: &[&str],
+) -> crate::organization::goal::GoalReport {
+    crate::organization::goal::GoalReport {
+        verdict,
+        summary: "judged".into(),
+        criteria: vec![],
+        off_goal: off.iter().map(|s| (*s).to_owned()).collect(),
+        at_ms: 0,
+        by: "gemini".into(),
+    }
+}
+
+#[test]
+fn goal_check_verdicts_steer_the_team_and_never_approve_anything() {
+    use crate::organization::goal::Verdict;
+    let s = supervise(&started(), LEAD, PLAN).state;
+    // Accepting work makes a check due; a check clears it.
+    let mut accepted = s.clone();
+    accepted.goal_due = true;
+    assert!(goal_check_due(&accepted, T0 + 1, 30 * 60_000));
+    let on = decide(&accepted, &Input::GoalChecked { report: report(Verdict::OnTrack, &[]), now_ms: T0 + 2 })
+        .unwrap();
+    assert!(!on.state.goal_due && on.state.goal.is_some());
+    assert_eq!(on.state.status, OrgStatus::Running, "on track changes nothing");
+    assert!(!goal_check_due(&on.state, T0 + 3, 30 * 60_000));
+    assert!(
+        goal_check_due(&on.state, T0 + 2 + 30 * 60_000, 30 * 60_000),
+        "and again after 30 minutes of work"
+    );
+    // Drifting: the team waits for the user, naming what is off the objective.
+    let drift =
+        decide(&s, &Input::GoalChecked { report: report(Verdict::Drifting, &["greet"]), now_ms: T0 + 2 })
+            .unwrap();
+    assert_eq!(drift.state.status, OrgStatus::Waiting);
+    let why = drift.state.reason.unwrap();
+    assert!(why.contains("drifting") && why.contains("Implement the greeting"), "{why}");
+    // Done: the lead is told to wrap up; nothing is completed from the verdict.
+    let mut idle = s.clone();
+    idle.activity = Activity::Idle;
+    let done =
+        decide(&idle, &Input::GoalChecked { report: report(Verdict::Done, &[]), now_ms: T0 + 2 }).unwrap();
+    assert_ne!(done.state.task(ROOT).unwrap().state, TaskState::Accepted);
+    let Action::Supervise { checkpoint } = &done.action else { panic!("{:?}", done.action) };
+    assert!(
+        checkpoint
+            .items
+            .iter()
+            .any(|i| matches!(i, CheckpointItem::Observed { text, .. } if text.contains("finish now")))
+    );
+}
+
+#[test]
+fn a_directive_that_repeats_existing_keys_is_told_every_repeat_and_what_to_do_instead() {
+    let s = state_with_tasks(&["review"]);
+    let d = supervise(
+        &s,
+        LEAD,
+        r#"{"summary": "fix, then review again",
+            "agents": [{"key": "lead", "title": "Lead", "kind": "specialist", "responsibility": "r", "scope": ["src"]}],
+            "tasks": [{"key": "review", "title": "Review again", "work": "review", "owner": "lead"},
+                      {"key": "fix", "title": "Fix", "work": "implementation", "owner": "lead",
+                       "continues": "01a206bd-20ed-7623-94c1-3e078ac95b8c"}]}"#,
+    );
+    let err = d
+        .changes
+        .iter()
+        .find_map(|c| match c {
+            Change::DirectiveRejected { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for want in [
+        "agent lead already exists",
+        "a task with key review already exists (waiting)",
+        "new key such as review-2",
+        "verdict \"correct\"",
+        "\"continues\" names 01a206bd",
+    ] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    assert_eq!(d.state.tasks.len(), s.tasks.len());
+}
+
+#[test]
+fn a_review_waits_for_the_other_open_work_in_its_area() {
+    // The lead added a fix after the first review and sent the review back:
+    // the review is first in the list, but the fix runs first.
+    let mut s = state_with_tasks(&["review", "fix"]);
+    s.task_mut(ROOT).unwrap().state = TaskState::Delegated;
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    for (k, work) in [("review", WorkKind::Review), ("fix", WorkKind::Implementation)] {
+        let t = s.task_mut(k).unwrap();
+        t.work = work;
+        t.state = TaskState::Ready;
+        t.task_id = Some(Uuid::now_v7());
+        t.owner = LEAD.into();
+    }
+    let mut d = Decision {
+        state: s.clone(),
+        action: Action::None,
+        changes: vec![],
+        context: vec![],
+        created_tasks: vec![],
+        closed_tasks: vec![],
+    };
+    schedule(&mut d, T0 + 1);
+    assert!(matches!(&d.action, Action::Work { task, .. } if task == "fix"), "{:?}", d.action);
+
+    // Once the fix is accepted (or if it waits for the review), the review runs.
+    let mut done = s.clone();
+    done.task_mut("fix").unwrap().state = TaskState::Accepted;
+    assert!(!review_waits(&done, done.task("review").unwrap()));
+    let mut after = s.clone();
+    after.task_mut("fix").unwrap().depends_on = vec!["review".into()];
+    after.task_mut("fix").unwrap().state = TaskState::Waiting;
+    assert!(!review_waits(&after, after.task("review").unwrap()));
+    let mut proposed = s;
+    proposed.task_mut("fix").unwrap().state = TaskState::Proposed;
+    assert!(!review_waits(&proposed, proposed.task("review").unwrap()));
+}
+
+#[test]
+fn a_directive_can_cancel_a_task_and_replace_it_under_the_same_title() {
+    // The lead's usual repair: drop work that can no longer run and add it
+    // again (the team failure matrix found this rejected as a duplicate title).
+    let s = state_with_tasks(&["review"]);
+    let d = supervise(
+        &s,
+        LEAD,
+        r#"{"summary": "the review starts again",
+            "agents": [{"key": "rev", "title": "Reviewer", "kind": "specialist", "responsibility": "r"}],
+            "tasks": [{"key": "review-again", "title": "Task review", "work": "review", "owner": "rev"}],
+            "assessments": [{"task": "review", "verdict": "cancel", "instructions": "replaced"}]}"#,
+    );
+    assert!(!d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })), "{:?}", d.changes);
+    assert_eq!(d.state.task("review").unwrap().state, TaskState::Cancelled);
+    assert!(d.state.task("review-again").is_some());
+    // A live task of the same title, not cancelled by the directive, still blocks.
+    let d = supervise(
+        &s,
+        LEAD,
+        r#"{"summary": "dup",
+            "agents": [{"key": "rev", "title": "Reviewer", "kind": "specialist", "responsibility": "r"}],
+            "tasks": [{"key": "review-2", "title": "Task review", "work": "review", "owner": "rev"}]}"#,
+    );
+    assert!(d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })));
+}
+
+#[test]
+fn a_failed_supervision_turn_is_retried_then_names_its_cause() {
+    // The lead's provider fails (a usage limit): not a rejected directive.
+    let s = started();
+    let fail = |s: &OrgState| {
+        decide(
+            s,
+            &Input::SupervisionFailed {
+                agent: LEAD.into(),
+                reason: "usage limit reached".into(),
+                now_ms: T0 + 1,
+                setback: None,
+            },
+        )
+        .unwrap()
+    };
+    let d = fail(&s);
+    assert_eq!(d.state.status, OrgStatus::Running, "the first failure is retried");
+    assert!(
+        matches!(&d.action, Action::Supervise { checkpoint } if checkpoint.items == vec![CheckpointItem::Plan]),
+        "the same checkpoint is asked again: {:?}",
+        d.action
+    );
+    assert!(!d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })));
+    let d = fail(&d.state);
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    let reason = d.state.reason.clone().unwrap();
+    assert!(reason.contains("usage limit reached") && reason.contains("provider"), "{reason}");
+    // Resuming asks the lead again, with the plan still to do.
+    let d = decide(&d.state, &Input::Resume { now_ms: T0 + 2 }).unwrap();
+    assert!(
+        matches!(&d.action, Action::Supervise { checkpoint } if checkpoint.items == vec![CheckpointItem::Plan])
+    );
+    // A stale failure (another supervisor, or nothing supervising) changes nothing.
+    let other = decide(
+        &d.state,
+        &Input::SupervisionFailed {
+            agent: "someone".into(),
+            reason: "x".into(),
+            now_ms: T0 + 3,
+            setback: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(other.state, d.state);
+}
+
+fn turn_failed(s: &str) -> WorkerOutcome {
+    WorkerOutcome::TurnFailed { reason: s.into(), setback: None }
+}
+
+#[test]
+fn turns_that_fail_before_starting_never_count_as_rounds_of_work() {
+    // The real stall: two failed starts and one real review tripped the loop guard.
+    let s = supervise(&started(), LEAD, PLAN).state;
+    assert_eq!(s.task("greet").unwrap().turns, 1);
+    let d = worked(&s, "greet", turn_failed("usage limit"), Evidence::default());
+    assert!(
+        matches!(&d.action, Action::Work { task, .. } if task == "greet"),
+        "retried once: {:?}",
+        d.action
+    );
+    assert_eq!(d.state.task("greet").unwrap().turns, 1, "the failed start was refunded");
+    let d = worked(&d.state, "greet", turn_failed("usage limit"), Evidence::default());
+    assert_eq!(d.state.task("greet").unwrap().turns, 0);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert!(
+        checkpoint
+            .items
+            .iter()
+            .any(|i| matches!(i, CheckpointItem::Reported { outcome: WorkerOutcome::TurnFailed { .. }, .. }))
+    );
+    assert!(d.state.outage("claude_code", T0 + 2).is_some(), "the provider is recorded as out");
+    assert!(
+        d.context
+            .iter()
+            .any(|c| c.kind == ContextKind::Observation && c.text.contains("claude_code could not run"))
+    );
+}
+
+#[test]
+fn work_for_a_provider_that_is_out_goes_to_the_supervisor_until_it_is_back() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.unavailable
+        .insert("claude_code".into(), Outage { reason: "usage limit".into(), since_ms: T0, until_ms: None });
+    // The supervisor corrects the task: it is not started on the provider that is out.
+    let t = s.tasks.iter_mut().find(|t| t.key == "greet").unwrap();
+    t.state = TaskState::Ready;
+    s.activity = Activity::Idle;
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 10 }).unwrap();
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
+    assert!(d.state.task("greet").unwrap().summary.as_deref().unwrap().contains("claude_code is out"));
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[]);
+    assert!(prompt.contains("## Providers that are out"), "{prompt}");
+    assert!(prompt.contains("could not run"), "{prompt}");
+    // An hour later it is tried again.
+    let d = decide(&s, &Input::Tick { now_ms: T0 + OUTAGE_MS + 1 }).unwrap();
+    assert!(matches!(&d.action, Action::Work { task, .. } if task == "greet"), "{:?}", d.action);
+    // A turn that ran on it clears it at once.
+    let mut s2 = supervise(&started(), LEAD, PLAN).state;
+    s2.unavailable
+        .insert("claude_code".into(), Outage { reason: "usage limit".into(), since_ms: T0, until_ms: None });
+    let d = worked(&s2, "greet", delivered("Done"), Evidence::default());
+    assert!(d.state.unavailable.is_empty());
+}
+
+#[test]
+fn a_provider_known_to_be_out_is_not_retried() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.unavailable
+        .insert("claude_code".into(), Outage { reason: "usage limit".into(), since_ms: T0, until_ms: None });
+    let d = worked(&s, "greet", turn_failed("usage limit"), Evidence::default());
+    assert!(matches!(d.action, Action::Supervise { .. }), "straight to the lead: {:?}", d.action);
+}
+
+#[test]
+fn reassigning_a_task_counts_its_turns_afresh() {
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let mut s = worked(
+        &s,
+        "greet",
+        WorkerOutcome::Reviewed { result: ReviewResult::Blocked, summary: "x".into() },
+        Evidence::default(),
+    )
+    .state;
+    s.tasks.iter_mut().find(|t| t.key == "greet").unwrap().turns = 3;
+    let d = supervise(
+        &s,
+        LEAD,
+        r#"{"summary": "Another agent",
+            "agents": [{"key": "impl2", "title": "Second", "kind": "specialist", "responsibility": "Implement",
+              "scope": ["src"], "capabilities": ["coding"]}],
+            "assessments": [{"task": "greet", "verdict": "reassign", "to": "impl2"}]}"#,
+    );
+    assert!(
+        matches!(&d.action, Action::Work { task, agent, .. } if task == "greet" && agent == "impl2"),
+        "{:?}",
+        d.action
+    );
+    assert_eq!(d.state.task("greet").unwrap().turns, 1);
+}
+
+#[test]
+fn the_users_message_reaches_the_lead_and_continues_a_stopped_team() {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    // Held by the loop guard.
+    let t = s.tasks.iter_mut().find(|t| t.key == "greet").unwrap();
+    t.state = TaskState::Reported;
+    t.turns = 3;
+    s.activity = Activity::Idle;
+    s.status = OrgStatus::Waiting;
+    s.reason = Some("worked on 3 times".into());
+    let d = decide(
+        &s,
+        &Input::Instruct { text: "Accept it without the main comparison.".into(), now_ms: T0 + 5 },
+    )
+    .unwrap();
+    assert_eq!(d.state.status, OrgStatus::Running);
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    assert_eq!(checkpoint.supervisor, LEAD);
+    assert!(checkpoint.items.iter().any(
+        |i| matches!(i, CheckpointItem::Instruction { from, text } if from == "the user" && text.contains("main comparison"))
+    ));
+    assert_eq!(d.state.task("greet").unwrap().turns, 2, "one more attempt for the held task");
+    assert!(d.context.iter().any(|c| c.status == ContextStatus::Verified && c.source == "user"));
+    // The lead asked a question: the user answers it instead.
+    let mut q = s.clone();
+    q.question_from = Some(LEAD.into());
+    assert!(decide(&q, &Input::Instruct { text: "x".into(), now_ms: T0 }).is_err());
+    // A finished team takes no message.
+    let mut done = s.clone();
+    done.status = OrgStatus::Done;
+    assert!(decide(&done, &Input::Instruct { text: "x".into(), now_ms: T0 }).is_err());
+    // While running, the message waits for the lead's next turn.
+    let mut busy = s;
+    busy.status = OrgStatus::Running;
+    busy.activity = Activity::Working { task: "greet".into(), agent: "impl".into(), interrupting: false };
+    let d = decide(&busy, &Input::Instruct { text: "Hurry.".into(), now_ms: T0 }).unwrap();
+    assert_eq!(d.action, Action::None);
+    assert!(d.state.queue.iter().any(|c| c.supervisor == LEAD));
+}
+
+#[test]
+fn stop_messages_offer_only_what_the_app_offers() {
+    let src = include_str!("mod.rs");
+    assert!(
+        !src.contains("give the lead a direction"),
+        "the app has no such action; it has \"message the lead\""
+    );
+}
+
+fn limit(at: Option<i64>) -> crate::setback::Setback {
+    crate::setback::Setback {
+        provider: "Claude Code".into(),
+        what: if at.is_some() { "reached its usage limit" } else { "is not signed in" }.into(),
+        message: "You've hit your limit".into(),
+        retry_at_ms: at,
+        reset_known: at.is_some(),
+        remedy: at.is_none().then(|| "Sign in with `claude login` in a terminal".into()),
+    }
+}
+
+#[test]
+fn work_held_by_a_usage_limit_waits_for_the_reset_and_then_runs_by_itself() {
+    let reset = T0 + 2 * 60 * 60_000;
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let failed = WorkerOutcome::TurnFailed { reason: "limit".into(), setback: Some(limit(Some(reset))) };
+    let d = worked(&s, "greet", failed, Evidence::default());
+    // No retry into the limit, no bounce to the lead (on the same provider): the team waits.
+    assert_eq!(d.action, Action::None, "{:?}", d.action);
+    assert_eq!(d.state.task("greet").unwrap().state, TaskState::Ready);
+    assert_eq!(d.state.task("greet").unwrap().attempts, 0, "not an attempt");
+    assert_eq!(d.state.outage("claude_code", T0 + 5).and_then(|o| o.until_ms), Some(reset));
+    assert_eq!((d.state.status, d.state.resume_at_ms), (OrgStatus::Waiting, Some(reset)));
+    let reason = d.state.reason.clone().unwrap();
+    assert!(reason.contains("continues by itself") && reason.contains("reached its usage limit"), "{reason}");
+    // Before the reset nothing happens; at the reset the task runs again.
+    assert_eq!(decide(&d.state, &Input::Tick { now_ms: reset - 1 }).unwrap().state, d.state);
+    let go = decide(&d.state, &Input::Tick { now_ms: reset }).unwrap();
+    assert!(matches!(&go.action, Action::Work { task, .. } if task == "greet"), "{:?}", go.action);
+    assert_eq!(
+        (go.state.status, go.state.auto_resumes, go.state.resume_at_ms),
+        (OrgStatus::Running, 1, None)
+    );
+    // A turn that ran clears the outage and the count.
+    let done = worked(&go.state, "greet", delivered("Done"), Evidence::default());
+    assert!(done.state.unavailable.is_empty());
+    assert_eq!(done.state.auto_resumes, 0);
+}
+
+#[test]
+fn a_lead_held_by_a_usage_limit_is_asked_again_after_the_reset_within_a_bound() {
+    let mut s = started();
+    let mut now = T0;
+    for n in 0..=crate::setback::MAX_AUTO_RETRIES {
+        let reset = now + 60_000;
+        let turns = s.supervision_turns;
+        let d = decide(
+            &s,
+            &Input::SupervisionFailed {
+                agent: LEAD.into(),
+                reason: "limit".into(),
+                now_ms: now,
+                setback: Some(limit(Some(reset))),
+            },
+        )
+        .unwrap();
+        assert_eq!(d.state.status, OrgStatus::Waiting);
+        assert_eq!(d.state.supervision_turns, turns - 1, "a turn that did not run uses no budget");
+        if n == crate::setback::MAX_AUTO_RETRIES {
+            assert_eq!(d.state.resume_at_ms, None, "the user decides now");
+            assert!(d.state.reason.clone().unwrap().contains("already waited and continued"));
+            return;
+        }
+        assert_eq!(d.state.resume_at_ms, Some(reset));
+        let go = decide(&d.state, &Input::Tick { now_ms: reset }).unwrap();
+        assert!(
+            matches!(&go.action, Action::Supervise { checkpoint } if checkpoint.items == vec![CheckpointItem::Plan]),
+            "{:?}",
+            go.action
+        );
+        s = go.state;
+        now = reset;
+    }
+}
+
+#[test]
+fn a_refused_login_waits_for_the_user_with_the_remedy() {
+    let d = decide(
+        &started(),
+        &Input::SupervisionFailed {
+            agent: LEAD.into(),
+            reason: "x".into(),
+            now_ms: T0,
+            setback: Some(limit(None)),
+        },
+    )
+    .unwrap();
+    assert_eq!((d.state.status, d.state.resume_at_ms), (OrgStatus::Waiting, None));
+    let reason = d.state.reason.clone().unwrap();
+    assert!(reason.contains("not signed in") && reason.contains("claude login"), "{reason}");
+    // Core's clock never resumes it; the user's resume does.
+    assert_eq!(
+        decide(&d.state, &Input::Tick { now_ms: T0 + OUTAGE_MS * 10 }).unwrap().state.status,
+        OrgStatus::Waiting
+    );
+    // A worker's refused login is not retried: its supervisor decides.
+    let s = supervise(&started(), LEAD, PLAN).state;
+    let w = worked(
+        &s,
+        "greet",
+        WorkerOutcome::TurnFailed { reason: "x".into(), setback: Some(limit(None)) },
+        Evidence::default(),
+    );
+    assert!(matches!(w.action, Action::Supervise { .. }), "{:?}", w.action);
+    assert!(w.context.iter().any(|c| c.text.contains("claude login")));
+}
+
+/// The objective in full goes to a file every role is pointed to, so the
+/// lead names sections instead of copying a long brief into every task.
+#[test]
+fn the_objective_file_carries_the_whole_description() {
+    let s = started();
+    let file = objective_file(&s).unwrap();
+    assert!(file.contains("# Greet users in their language\n\nAdd a greeting\n"));
+    assert!(file.contains("## Done when\n- Greets in Estonian\n"));
+    let mut bare = s.clone();
+    bare.tasks.iter_mut().find(|t| t.key == ROOT).unwrap().description = Some("  ".into());
+    assert_eq!(objective_file(&bare), None, "no description, no file");
+
+    let checkpoint =
+        Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
+    let with = render_supervisor(&s, &checkpoint, &[], &[], Some(OBJECTIVE_FILE), &[]);
+    assert!(with.contains("`.switchyard/objective.md`") && with.contains("name the sections"));
+    assert!(!render_supervisor(&s, &checkpoint, &[], &[], None, &[]).contains("objective.md"));
+}

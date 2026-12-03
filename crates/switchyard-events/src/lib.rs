@@ -9,6 +9,7 @@
 
 pub mod bus;
 pub mod envelope;
+pub mod failure;
 pub mod ids;
 pub mod journal;
 
@@ -16,5 +17,6 @@ pub use bus::{EventBus, EventBusConfig, EventSubscription, PublishError, RecvErr
 pub use envelope::{
     DomainEvent, EVENT_SCHEMA_VERSION, EventContext, EventDecodeError, EventDraft, EventEnvelope, FileChange,
 };
+pub use failure::{FailureKind, ProviderFailure, TurnFailure};
 pub use ids::{EventId, new_id, now_ms};
 pub use journal::{EventFilter, EventJournal, JournalError};

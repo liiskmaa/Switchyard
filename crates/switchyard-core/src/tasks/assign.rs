@@ -95,6 +95,135 @@ pub(super) fn abandon_assignment(
     Ok(Ok(ended))
 }
 
+/// What a new assignment is (an operator's or a workflow step's).
+pub(super) struct NewAssignment {
+    pub task_id: Uuid,
+    pub role: Role,
+    pub provider: String,
+    pub model: Option<String>,
+    pub workspace_id: Uuid,
+    pub workspace_project: Uuid,
+    /// `operator` or `workflow`.
+    pub origin: &'static str,
+    pub step_key: Option<String>,
+    pub by: String,
+    /// Review work in an agent organization (ADR 0035): it reviews the shared
+    /// workspace, not earlier work on its own task, so it starts from `ready`.
+    pub workspace_review: bool,
+}
+
+/// The capabilities every workflow role needs from a provider. All roles
+/// need tool permission requests routed to Switchyard: that is how policies
+/// apply and how review sessions are kept read-only (ADR 0027).
+pub(super) fn role_capabilities(role: Role, caps: &switchyard_agents::Capabilities) -> Result<(), String> {
+    if !caps.permission_requests.is_supported() {
+        return Err(format!(
+            "it does not route permission requests to Switchyard, so it cannot {} on a task",
+            role.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Creates a pending assignment and moves the task to `assigned`, in `tx`.
+/// A workflow step that already has an assignment is refused (`step_key` is unique).
+pub(super) fn create_assignment(
+    tx: &Connection,
+    n: &NewAssignment,
+    now: i64,
+    drafts: &mut Vec<EventDraft>,
+) -> Checked<Uuid> {
+    let t = check!(lookup(store::get_task(tx, n.task_id), ErrorCode::NotFound)?);
+    if n.workspace_project != t.project_id {
+        return Ok(Err(invalid_params("the workspace belongs to another project")));
+    }
+    let allowed = match n.role {
+        Role::Review if n.workspace_review => {
+            matches!(t.status, TaskStatus::Ready | TaskStatus::AwaitingReview)
+        }
+        Role::Review => t.status == TaskStatus::AwaitingReview,
+        Role::Investigate | Role::Implement => {
+            matches!(t.status, TaskStatus::Ready | TaskStatus::AwaitingReview)
+        }
+    };
+    if !allowed {
+        let need = if n.role == Role::Review { "awaiting_review" } else { "ready or awaiting_review" };
+        return Ok(Err(invalid_state(format!(
+            "a {} assignment needs a task that is {need}; the task is {}",
+            n.role, t.status
+        ))));
+    }
+    let others = store::open_assignments_on_workspace(tx, n.workspace_id, n.task_id)?;
+    if let Some((other, other_role)) = others.first() {
+        return Ok(Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            format!(
+                "workspace is in use by a {other_role} assignment of task {other}; one task works in a workspace at a \
+                 time"
+            ),
+        )
+        .with_data(json!({ "task_id": other }))));
+    }
+    let id = new_id();
+    let record = AssignmentRecord {
+        id,
+        task_id: n.task_id,
+        project_id: t.project_id,
+        role: n.role,
+        provider: n.provider.clone(),
+        workspace_id: n.workspace_id,
+        session_id: None,
+        status: AssignmentStatus::Pending,
+        context: None,
+        context_version: None,
+        review_fingerprint: None,
+        last_event_seq: 0,
+        outcome: None,
+        created_at_ms: now,
+        started_at_ms: None,
+        ended_at_ms: None,
+        origin: n.origin.into(),
+        step_key: n.step_key.clone(),
+        model: n.model.clone(),
+    };
+    match store::insert_assignment(tx, &record) {
+        Ok(()) => {}
+        Err(StorageError::Conflict(m)) => return Ok(Err(ProtocolError::new(ErrorCode::Conflict, m))),
+        Err(e) => return Err(e),
+    }
+    drafts.push(draft(
+        DomainEvent::TaskAssigned {
+            assignment_id: id,
+            role: n.role.as_str().into(),
+            provider: n.provider.clone(),
+            workspace_id: n.workspace_id,
+            model: n.model.clone(),
+            step_key: n.step_key.clone(),
+        },
+        &EventContext { workspace_id: Some(n.workspace_id), ..task_context(&t) },
+    )?);
+    let m = new_message(
+        &t,
+        Some(id),
+        MessageKind::TaskAssignment,
+        if n.origin == "workflow" { "core" } else { "operator" },
+        None,
+        "agent",
+        json!({ "role": n.role, "provider": n.provider, "model": n.model, "workspace_id": n.workspace_id,
+                "by": n.by, "step_key": n.step_key }),
+        None,
+        "recorded",
+        now,
+    );
+    let summary = match &n.model {
+        Some(model) => format!("{} assigned to {} ({model})", n.role, n.provider),
+        None => format!("{} assigned to {}", n.role, n.provider),
+    };
+    record_message(tx, &t, &m, Some(&summary), drafts)?;
+    check!(set_status(tx, n.task_id, TaskStatus::Assigned, Some(summary), None, None, now, drafts)?);
+    Ok(Ok(id))
+}
+
 fn access_for(role: Role) -> SessionAccess {
     if role == Role::Review { SessionAccess::Review } else { SessionAccess::Write }
 }
@@ -122,108 +251,33 @@ impl TaskService {
         actor: String,
     ) -> Result<TaskAssignmentResult, ProtocolError> {
         let provider = parse_provider(&p.provider)?;
-        let availability = self.agents.availability(provider, false).await;
-        if let Some(error) = availability.error.clone().or_else(|| {
-            (!availability.installed).then(|| format!("{} is not installed", availability.display_name))
-        }) {
-            return Err(ProtocolError::new(ErrorCode::AgentUnavailable, error));
-        }
-        if !switchyard_agents::capabilities(provider).permission_requests.is_supported() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "{} does not route permission requests to Switchyard; it cannot work on tasks",
-                    availability.display_name
-                ),
-            ));
-        }
+        self.check_provider(provider, p.role).await?;
+        self.agents.validate_model(provider, p.model.as_deref()).await?;
         let workspace = self.workspaces.record(p.workspace_id).await?;
-        let (task_id, role, workspace_id, provider_name) =
-            (p.task_id, p.role, p.workspace_id, provider.as_str());
-        let assignment_id = new_id();
-        commit_checked(&self.storage, &self.bus, move |tx| {
-            let now = now_ms();
+        let new = NewAssignment {
+            task_id: p.task_id,
+            role: p.role,
+            provider: provider.as_str().into(),
+            model: p.model,
+            workspace_id: p.workspace_id,
+            workspace_project: workspace.project_id,
+            origin: "operator",
+            step_key: None,
+            by: actor,
+            workspace_review: false,
+        };
+        let assignment_id = commit_checked(&self.storage, &self.bus, move |tx| {
             let mut drafts = Vec::new();
-            let t = check!(lookup(store::get_task(tx, task_id), ErrorCode::NotFound)?);
-            if workspace.project_id != t.project_id {
-                return Ok(Err(invalid_params("the workspace belongs to another project")));
+            // An operator assignment is a takeover: never while a workflow drives the task.
+            if let Some(w) = switchyard_storage::workflows::find_workflow(tx, new.task_id)?
+                && matches!(w.status.as_str(), "pending" | "running")
+            {
+                return Ok(Err(invalid_state(
+                    "the task's workflow is running; pause or cancel it before assigning manually",
+                )));
             }
-            let allowed = match role {
-                Role::Review => t.status == TaskStatus::AwaitingReview,
-                Role::Investigate | Role::Implement => {
-                    matches!(t.status, TaskStatus::Ready | TaskStatus::AwaitingReview)
-                }
-            };
-            if !allowed {
-                let need = if role == Role::Review { "awaiting_review" } else { "ready or awaiting_review" };
-                return Ok(Err(invalid_state(format!(
-                    "a {role} assignment needs a task that is {need}; the task is {}",
-                    t.status
-                ))));
-            }
-            let others = store::open_assignments_on_workspace(tx, workspace_id, task_id)?;
-            if let Some((other, other_role)) = others.first() {
-                return Ok(Err(ProtocolError::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "workspace is in use by a {other_role} assignment of task {other}; one task works in a \
-                         workspace at a time"
-                    ),
-                )
-                .with_data(json!({ "task_id": other }))));
-            }
-            let record = AssignmentRecord {
-                id: assignment_id,
-                task_id,
-                project_id: t.project_id,
-                role,
-                provider: provider_name.into(),
-                workspace_id,
-                session_id: None,
-                status: AssignmentStatus::Pending,
-                context: None,
-                context_version: None,
-                review_fingerprint: None,
-                last_event_seq: 0,
-                outcome: None,
-                created_at_ms: now,
-                started_at_ms: None,
-                ended_at_ms: None,
-            };
-            store::insert_assignment(tx, &record)?;
-            drafts.push(draft(
-                DomainEvent::TaskAssigned {
-                    assignment_id,
-                    role: role.as_str().into(),
-                    provider: provider_name.into(),
-                    workspace_id,
-                },
-                &EventContext { workspace_id: Some(workspace_id), ..task_context(&t) },
-            )?);
-            let m = new_message(
-                &t,
-                Some(assignment_id),
-                MessageKind::TaskAssignment,
-                "operator",
-                None,
-                "agent",
-                json!({ "role": role, "provider": provider_name, "workspace_id": workspace_id, "by": actor }),
-                None,
-                "recorded",
-                now,
-            );
-            record_message(tx, &t, &m, Some(&format!("{role} assigned to {provider_name}")), &mut drafts)?;
-            check!(set_status(
-                tx,
-                task_id,
-                TaskStatus::Assigned,
-                Some(format!("{role} assigned to {provider_name}")),
-                None,
-                None,
-                now,
-                &mut drafts
-            )?);
-            Ok(Ok(((), drafts)))
+            let id = check!(create_assignment(tx, &new, now_ms(), &mut drafts)?);
+            Ok(Ok((id, drafts)))
         })
         .await?;
         if p.start {
@@ -232,13 +286,31 @@ impl TaskService {
         self.assignment_result(assignment_id).await
     }
 
+    /// Refuses a provider that is not installed or cannot do `role` (its
+    /// declared capabilities, ADR 0022/0033).
+    pub(super) async fn check_provider(
+        &self,
+        provider: AgentProvider,
+        role: Role,
+    ) -> Result<(), ProtocolError> {
+        let availability = self.agents.availability(provider, false).await;
+        if let Some(error) = availability.error.clone().or_else(|| {
+            (!availability.installed).then(|| format!("{} is not installed", availability.display_name))
+        }) {
+            return Err(ProtocolError::new(ErrorCode::AgentUnavailable, error));
+        }
+        role_capabilities(role, &switchyard_agents::capabilities(provider)).map_err(|m| {
+            ProtocolError::new(ErrorCode::Unsupported, format!("{}: {m}", availability.display_name))
+        })
+    }
+
     async fn assignment_result(&self, id: Uuid) -> Result<TaskAssignmentResult, ProtocolError> {
         let (task, assignment) = self
             .storage
             .call(move |c| {
                 let a = store::get_assignment(c, id)?;
                 let t = store::get_task(c, a.task_id)?;
-                Ok((convert::task(c, t)?, convert::assignment(a)))
+                Ok((convert::task(c, t)?, convert::assignment(c, a)?))
             })
             .await
             .map_err(errors::storage)?;
@@ -260,8 +332,8 @@ impl TaskService {
         &self,
         assignment_id: Uuid,
     ) -> Result<TaskAssignmentResult, ProtocolError> {
-        type Prepared = (AssignmentRecord, TaskRecord, TaskContext, Vec<Uuid>, Option<Uuid>);
-        let (a, t, ctx, note_ids, reuse): Prepared = self
+        type Prepared = (AssignmentRecord, TaskRecord, TaskContext, Vec<Uuid>, Option<Uuid>, Option<String>);
+        let (a, t, mut ctx, note_ids, reuse, objective): Prepared = self
             .storage
             .call(move |c| -> Result<Result<Prepared, ProtocolError>, StorageError> {
                 let a = match store::get_assignment(c, assignment_id) {
@@ -278,60 +350,14 @@ impl TaskService {
                 if t.status != TaskStatus::Assigned {
                     return Ok(Err(invalid_state(format!("the task is {}, not assigned", t.status))));
                 }
-                let ws = switchyard_storage::workspaces::get(c, a.workspace_id)?;
-                let project = projects::get(c, t.project_id)?;
-                let mut dependencies = Vec::new();
-                for (id, _) in store::dependencies_of(c, t.id)? {
-                    let d = store::get_task(c, id)?;
-                    dependencies.push(ContextDependency {
-                        task_id: d.id,
-                        title: d.title.clone(),
-                        status: d.status,
-                        result_summary: d
-                            .result
-                            .as_ref()
-                            .and_then(|r| r["summary"].as_str())
-                            .map(|s| super::bounded(s, 2000)),
-                    });
-                }
-                let review_findings = if a.role == Role::Implement {
-                    store::findings_for_task(c, t.id)?
-                        .into_iter()
-                        .filter(|f| f.status == "open")
-                        .map(|f| ContextFinding {
-                            severity: f.severity,
-                            title: f.title,
-                            path: f.path,
-                            line: f.line,
-                            explanation: f.explanation,
-                            suggestion: f.suggestion,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let notes = store::pending_notes(c, t.id)?;
-                let ctx = TaskContext {
-                    version: CONTEXT_VERSION,
-                    task_id: t.id,
+                let spec = ContextSpec {
                     assignment_id: a.id,
                     role: a.role,
-                    title: t.title.clone(),
-                    description: t.description.clone(),
-                    kind: t.kind,
-                    priority: t.priority,
-                    acceptance_criteria: t.acceptance_criteria.clone(),
-                    project_name: project.name,
-                    workspace_path: ws.path,
-                    workspace_branch: ws.branch,
-                    dependencies,
-                    review_findings,
-                    operator_notes: notes
-                        .iter()
-                        .filter_map(|m| m.payload["text"].as_str().map(str::to_owned))
-                        .collect(),
-                    restrictions: TaskContext::standard_restrictions(a.role),
+                    step_key: a.step_key.clone(),
+                    origin: a.origin.clone(),
+                    workspace_id: a.workspace_id,
                 };
+                let (ctx, notes) = build_context(c, &t, &spec)?;
                 // Continue the conversation of this task's previous session for
                 // the same role, provider and workspace, when it can be resumed.
                 let reuse = store::assignments_for_task(c, t.id)?
@@ -341,6 +367,7 @@ impl TaskService {
                         p.id != a.id
                             && p.role == a.role
                             && p.provider == a.provider
+                            && p.model == a.model
                             && p.workspace_id == a.workspace_id
                     })
                     .find_map(|p| p.session_id)
@@ -352,11 +379,21 @@ impl TaskService {
                             && switchyard_agents::capabilities(s.provider).resume_session.is_supported()
                     })
                     .map(|s| s.id);
-                Ok(Ok((a, t, ctx, notes.iter().map(|m| m.id).collect(), reuse)))
+                let objective = match ctx.organization {
+                    Some(_) => super::organization::objective_for(c, &t)?,
+                    None => None,
+                };
+                Ok(Ok((a, t, ctx, notes.iter().map(|m| m.id).collect(), reuse, objective)))
             })
             .await
             .map_err(errors::storage)??;
 
+        // The objective in full, in the workspace, for the brief to point to.
+        if let (Some(content), Some(brief)) = (objective, ctx.organization.as_mut())
+            && super::organization::write_objective(&ctx.workspace_path, content).await
+        {
+            brief.objective_file = Some(switchyard_tasks::organization::OBJECTIVE_FILE.to_owned());
+        }
         let provider = parse_provider(&a.provider)?;
         let access = access_for(a.role);
         let context_json =
@@ -391,7 +428,9 @@ impl TaskService {
             Some(session_id) => self.agents.resume(session_id, None).await.map(|s| (s, true)),
             None => self
                 .agents
-                .start(provider, access, a.workspace_id, Some(t.project_id), None, None)
+                // The assignment's model goes to the native adapter exactly
+                // (`--model` for Claude, `model` on Codex's thread/start).
+                .start(provider, access, a.workspace_id, Some(t.project_id), None, a.model.clone())
                 .await
                 .map(|s| (s, false)),
         };
@@ -550,6 +589,7 @@ impl TaskService {
     ) -> Result<TasksNoteResult, ProtocolError> {
         let text = super::validate_note(Some(text))?.ok_or_else(|| invalid_params("the note is empty"))?;
         let payload_text = text.clone();
+        let by = actor.clone();
         let (message, live) = commit_checked(&self.storage, &self.bus, move |tx| {
             let now = now_ms();
             let mut drafts = Vec::new();
@@ -572,11 +612,12 @@ impl TaskService {
                 now,
             );
             record_message(tx, &t, &m, Some(&payload_text), &mut drafts)?;
-            Ok(Ok(((m, active.and_then(|a| a.session_id.map(|s| (a.id, s)))), drafts)))
+            Ok(Ok(((m, active.and_then(|a| a.session_id.map(|s| (a.id, s, a.step_key)))), drafts)))
         })
         .await?;
         let mut delivered = false;
-        if let Some((assignment, session)) = live
+        let mut answered = None;
+        if let Some((assignment, session, step)) = live
             && self.agents.is_attached(session)
         {
             let body = format!(
@@ -593,9 +634,16 @@ impl TaskService {
                         .await
                         .map_err(errors::storage)?
                         > 0;
+                    answered = step;
                 }
                 Err(err) => tracing::info!(%task_id, ?err, "note kept for the next assignment"),
             }
+        }
+        // The agent is working again: a workflow waiting for its answer runs.
+        if let Some(step) = answered
+            && let Err(err) = self.answered(task_id, step, by).await
+        {
+            tracing::warn!(%task_id, ?err, "workflow did not take the answer");
         }
         let id = message.id;
         let message = self
@@ -610,4 +658,210 @@ impl TaskService {
             .map_err(errors::storage)?;
         Ok(TasksNoteResult { message: convert::message(message), delivered })
     }
+}
+
+/// What a step needs to build its task context.
+pub(super) struct ContextSpec {
+    pub(super) assignment_id: Uuid,
+    pub(super) role: Role,
+    pub(super) step_key: Option<String>,
+    pub(super) origin: String,
+    pub(super) workspace_id: Uuid,
+}
+
+/// The task context a step gets, from Core's records, and the pending notes
+/// it carries. Used to start an assignment, and to preview the next step.
+/// The project's instruction files present in the workspace (regular
+/// files, not links), workspace-relative.
+pub(crate) fn project_instructions(workspace: &str) -> Vec<String> {
+    let root = std::path::Path::new(workspace);
+    switchyard_tasks::PROJECT_INSTRUCTION_FILES
+        .iter()
+        .filter(|f| std::fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file()))
+        .map(|f| (*f).to_owned())
+        .collect()
+}
+
+pub(super) fn build_context(
+    c: &switchyard_storage::Connection,
+    t: &TaskRecord,
+    spec: &ContextSpec,
+) -> Result<(TaskContext, Vec<switchyard_storage::tasks::MessageRecord>), StorageError> {
+    let ws = switchyard_storage::workspaces::get(c, spec.workspace_id)?;
+    let project = projects::get(c, t.project_id)?;
+    let mut dependencies = Vec::new();
+    for (id, _) in store::dependencies_of(c, t.id)? {
+        let d = store::get_task(c, id)?;
+        dependencies.push(ContextDependency {
+            task_id: d.id,
+            title: d.title.clone(),
+            status: d.status,
+            result_summary: d
+                .result
+                .as_ref()
+                .and_then(|r| r["summary"].as_str())
+                .map(|s| super::bounded(s, 2000)),
+        });
+    }
+    // Review triage (ADR 0038): the reasoning step sees the review's
+    // findings; the next implementation or review sees its answer.
+    let review_triage = spec.role == Role::Investigate
+        && spec.step_key.as_deref().is_some_and(switchyard_tasks::workflow::is_triage_step);
+    let reasoning =
+        if matches!(spec.role, Role::Implement | Role::Review) { latest_reasoning(c, t.id)? } else { None };
+    let review_findings = if spec.role == Role::Implement || review_triage {
+        store::findings_for_task(c, t.id)?
+            .into_iter()
+            .filter(|f| f.status == "open")
+            .map(|f| ContextFinding {
+                severity: f.severity,
+                title: f.title,
+                path: f.path,
+                line: f.line,
+                explanation: f.explanation,
+                suggestion: f.suggestion,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let notes = store::pending_notes(c, t.id)?;
+    let investigation = if matches!(spec.role, Role::Implement | Role::Review) {
+        investigation_of(c, t.id, &ws.path)?
+    } else {
+        None
+    };
+    let ws_path = ws.path.clone();
+    let ctx = TaskContext {
+        version: CONTEXT_VERSION,
+        task_id: t.id,
+        assignment_id: spec.assignment_id,
+        role: spec.role,
+        title: t.title.clone(),
+        description: t.description.clone(),
+        kind: t.kind,
+        priority: t.priority,
+        acceptance_criteria: t.acceptance_criteria.clone(),
+        project_name: project.name,
+        workspace_path: ws.path,
+        workspace_branch: ws.branch,
+        dependencies,
+        review_findings,
+        operator_notes: notes.iter().filter_map(|m| m.payload["text"].as_str().map(str::to_owned)).collect(),
+        restrictions: TaskContext::standard_restrictions(spec.role),
+        organization: super::organization::brief_for(c, t)?,
+        project_instructions: project_instructions(&ws_path),
+        review_triage,
+        reasoning,
+        subtask: subtask_of(c, t.id, spec.step_key.as_deref())?,
+        investigation,
+        test_results: if matches!(spec.role, Role::Review | Role::Investigate | Role::Implement)
+            && spec.origin == "workflow"
+        {
+            super::tests::latest_for_context(c, t.id)?
+        } else {
+            None
+        },
+    };
+    Ok((ctx, notes))
+}
+
+/// Most files listed from an investigation.
+const MAX_FILES_READ: usize = 40;
+
+/// The task's latest reported investigation (not a triage): its report from
+/// Core's record, and the files its session opened during that step, from
+/// the journal's tool calls (Claude's `file_path`/`path`, ACP `locations`).
+fn investigation_of(
+    c: &switchyard_storage::Connection,
+    task: Uuid,
+    workspace: &str,
+) -> Result<Option<switchyard_tasks::context::ContextInvestigation>, StorageError> {
+    let Some(a) = store::assignments_for_task(c, task)?.into_iter().rev().find(|a| {
+        a.role == Role::Investigate
+            && a.status == AssignmentStatus::Reported
+            && !a.step_key.as_deref().is_some_and(switchyard_tasks::workflow::is_triage_step)
+    }) else {
+        return Ok(None);
+    };
+    let report = store::messages_for_task(c, task)?
+        .into_iter()
+        .rev()
+        .find(|m| m.assignment_id == Some(a.id) && m.sender == "agent" && m.payload.get("report").is_some())
+        .map(|m| m.payload["report"].clone());
+    let Some(report) = report else { return Ok(None) };
+    let summary = report["summary"].as_str().map(|s| super::bounded(s, 2000)).unwrap_or_default();
+    let details = report["details"].as_str().map(|s| super::bounded(s, 6000));
+    let mut files: Vec<String> = Vec::new();
+    if let (Some(session), Some(from)) = (a.session_id, a.started_at_ms) {
+        let until = a.ended_at_ms.unwrap_or(i64::MAX);
+        let base = format!("{}/", workspace.trim_end_matches('/'));
+        for input in switchyard_storage::events::tool_inputs(c, session, from, until, 1000)? {
+            let input = &input;
+            let mut paths: Vec<&str> =
+                ["file_path", "path", "notebook_path"].iter().filter_map(|k| input[*k].as_str()).collect();
+            if let Some(locs) = input["locations"].as_array() {
+                paths.extend(locs.iter().filter_map(|l| l["path"].as_str()));
+            }
+            for p in paths {
+                let rel = p.strip_prefix(&base).unwrap_or(p);
+                // Only files inside the workspace, never `..` or absolute paths elsewhere.
+                if rel.starts_with('/') || rel.split('/').any(|c| c == "..") || rel.is_empty() {
+                    continue;
+                }
+                if files.len() < MAX_FILES_READ && !files.iter().any(|f| f == rel) {
+                    files.push(rel.to_owned());
+                }
+            }
+        }
+    }
+    Ok(Some(switchyard_tasks::context::ContextInvestigation { summary, details, files_read: files }))
+}
+
+/// Reasoning's latest triage report on the task, unless a review came after
+/// it (ADR 0038). Read from Core's own record of the report.
+fn latest_reasoning(
+    c: &switchyard_storage::Connection,
+    task: Uuid,
+) -> Result<Option<switchyard_tasks::context::ContextReasoning>, StorageError> {
+    for m in store::messages_for_task(c, task)?.into_iter().rev() {
+        let report = &m.payload["report"];
+        match report["type"].as_str() {
+            Some("review") => return Ok(None),
+            Some("triage") => {
+                let Ok(decision) = serde_json::from_value(report["decision"].clone()) else {
+                    return Ok(None);
+                };
+                return Ok(Some(switchyard_tasks::context::ContextReasoning {
+                    decision,
+                    summary: report["summary"].as_str().map(|s| super::bounded(s, 2000)).unwrap_or_default(),
+                    details: report["details"].as_str().map(|s| super::bounded(s, 4000)),
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// The planned subtask a workflow step works on (ADR 0040), from the
+/// workflow's own state.
+fn subtask_of(
+    c: &switchyard_storage::Connection,
+    task: Uuid,
+    step_key: Option<&str>,
+) -> Result<Option<switchyard_tasks::context::ContextSubtask>, StorageError> {
+    let Some((Some(n), _)) = step_key.map(switchyard_tasks::workflow::split_subtask) else { return Ok(None) };
+    let Some(w) = switchyard_storage::workflows::find_workflow(c, task)? else { return Ok(None) };
+    let state: switchyard_tasks::workflow::WorkflowState =
+        serde_json::from_value(w.state).map_err(|e| StorageError::Corrupt(format!("workflow state: {e}")))?;
+    let Some(s) = state.plan.get(n.saturating_sub(1) as usize) else { return Ok(None) };
+    Ok(Some(switchyard_tasks::context::ContextSubtask {
+        number: n,
+        of: u32::try_from(state.plan.len()).unwrap_or(u32::MAX),
+        title: s.title.clone(),
+        description: s.description.clone(),
+        acceptance_criteria: s.acceptance_criteria.clone(),
+        done: state.plan.iter().filter(|p| p.done).map(|p| p.title.clone()).collect(),
+    }))
 }

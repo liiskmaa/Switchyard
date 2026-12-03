@@ -120,9 +120,10 @@ Switchyard does not use a separate `CODEX_HOME`, because the user's sign-in live
 | `item/completed` `fileChange` | `agent.tool_completed` / `agent.tool_failed` |
 | other item types (`mcpToolCall`, `webSearch`, `collabAgentToolCall`, …) | `agent.tool_started` / finished, plus an `agent.warning` that Switchyard did not mediate it |
 | `thread/tokenUsage/updated` | kept; reported on `agent.turn_completed` as `usage` |
-| `turn/completed` | `agent.turn_completed` (`completed`, `interrupted` or `failed` with the error message) |
+| `turn/completed` | `agent.turn_completed` (`completed`, `interrupted` or `failed` with the error message). A failed turn's `failure` kind comes from `turn.error.codexErrorInfo` (`usageLimitExceeded` → `usage_limit` with the latest reset of the exhausted windows, `rateLimitExceeded`, `unauthorized` → `auth`, `serverOverloaded`/`internalServerError` → `overloaded`, `httpConnectionFailed {httpStatusCode}` by status, …; ADR 0049) |
 | `turn/interrupt` response | `agent.interrupted` |
-| `error` (`willRetry: false`), `warning`, `configWarning` | `agent.warning` |
+| `error` (`willRetry: false`), `warning`, `configWarning` | `agent.warning` (the final `error` is also kept for the turn's `failure`) |
+| `account/rateLimits/updated` (thread-less, sparse) | not journaled; the `primary`/`secondary` windows (`usedPercent`, `resetsAt` in Unix s) are merged and give a usage limit its reset time (ADR 0049) |
 | item requests: command / file-change approval | permission request → policy evaluation |
 | `serverRequest/resolved` for an unanswered request | permission cancelled (approval settled `cancelled`) |
 | `thread/status/changed`, `turn/diff/updated`, `turn/plan/updated`, `account/*`, `mcpServer/*`, `remoteControl/*`, reasoning items | ignored (not user-facing activity) |

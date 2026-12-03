@@ -9,6 +9,7 @@
 mod bridge;
 mod commands;
 mod launcher;
+mod open;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -40,6 +41,10 @@ pub fn run() -> ExitCode {
             commands::core_environment,
             commands::core_request,
             commands::core_reconnect,
+            commands::core_stop,
+            commands::core_start,
+            commands::core_restart,
+            open::workspace_open,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

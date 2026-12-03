@@ -49,6 +49,8 @@ const FAKE_TURN_COST_USD: f64 = 0.001;
 
 struct Fake {
     session_id: String,
+    /// What `--model` asked for (reported back like the real CLI reports its model).
+    model: String,
     cwd: String,
     input: Receiver<Value>,
     last_error: bool,
@@ -76,7 +78,13 @@ fn main() {
     if args.first().map(String::as_str) == Some("--help") {
         println!("Usage: claude [options]\n  --input-format --output-format --session-id --resume");
         println!("  --permission-prompt-tool --restricted --strict-mcp-config --include-partial-messages");
-        println!("  --tools --settings --verbose --model");
+        println!("  --tools --settings --verbose");
+        // Same shape as the real 2.1.325 help: the adapter reads the aliases from it.
+        println!("  --model <model>                       Model for the current session. Provide");
+        println!("                                        an alias for the latest model (e.g.");
+        println!("                                        'fable', 'opus', or 'sonnet') or a");
+        println!("                                        model's full name.");
+        println!("  -n, --name <name>                     Set a display name");
         return;
     }
     if args.len() >= 2 && args[0] == "auth" && args[1] == "status" {
@@ -121,8 +129,10 @@ fn main() {
             }
         }
     });
+    let model = flag("--model").unwrap_or_else(|| "fake-model".into());
     let mut fake = Fake {
         session_id,
+        model,
         cwd,
         input: rx,
         last_error: false,
@@ -183,7 +193,7 @@ impl Fake {
         out(&self.base(json!({
             "type": "system", "subtype": "init", "cwd": self.cwd,
             "tools": ["Bash", "Edit", "Glob", "Grep", "NotebookEdit", "Read", "Write"],
-            "mcp_servers": [], "model": "fake-model", "permissionMode": "default",
+            "mcp_servers": [], "model": self.model, "permissionMode": "default",
             "claude_code_version": "2.1.322", "apiKeySource": "none",
         })));
     }
@@ -198,6 +208,31 @@ impl Fake {
             "model": "fake-model", "content": [{"type": "text", "text": text}]}})));
     }
 
+    /// An API error as 2.1.332 reports it (ADR 0049): the unified limit's
+    /// `rate_limit_event`, the synthetic assistant message with the typed
+    /// `error`, then a failed `success`-subtype result with the HTTP status.
+    fn api_error(&mut self, e: &Value) {
+        let kind = e.get("error").and_then(Value::as_str).unwrap_or("unknown");
+        let text = e.get("text").and_then(Value::as_str).unwrap_or("API Error").to_owned();
+        if let Some(ms) = e.get("resets_in_ms").and_then(Value::as_i64) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let resets_at = (now + ms + 999) / 1000;
+            out(&self.base(json!({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "rejected", "resetsAt": resets_at, "rateLimitType": "five_hour"}})));
+        }
+        out(&self.base(json!({"type": "assistant", "parent_tool_use_id": null, "error": kind, "message": {
+            "id": format!("msg_fake_{}", uuid::Uuid::now_v7().simple()), "type": "message", "role": "assistant",
+            "model": "<synthetic>", "content": [{"type": "text", "text": text}]}})));
+        self.last_error = true;
+        out(&self.base(json!({"type": "result", "subtype": "success", "is_error": true, "duration_ms": 10,
+            "num_turns": 1, "total_cost_usd": self.total_cost_usd, "model_usage_since_last_result": {},
+            "stop_reason": "stop_sequence", "result": text, "permission_denials": [],
+            "api_error_status": e.get("status").cloned().unwrap_or(Value::Null)})));
+    }
+
     fn result(&mut self, success: bool, terminal: &str, text: &str) {
         self.last_error = !success;
         // Like 2.1.322: a finished turn reports its own usage since the last result and the
@@ -207,7 +242,8 @@ impl Fake {
             json!({})
         } else {
             self.total_cost_usd += FAKE_TURN_COST_USD;
-            json!({"fake-model": {"costUSD": FAKE_TURN_COST_USD}})
+            json!({"fake-model": {"costUSD": FAKE_TURN_COST_USD, "inputTokens": 10, "cacheReadInputTokens": 60,
+                "cacheCreationInputTokens": 10, "outputTokens": 20, "thinkingTokens": 5}})
         };
         let mut v = json!({"type": "result", "subtype": if success { "success" } else { "error_during_execution" },
             "is_error": !success, "duration_ms": 10, "num_turns": 1, "total_cost_usd": self.total_cost_usd,
@@ -322,6 +358,9 @@ impl Fake {
                     let decision = &m["response"]["response"];
                     if decision["behavior"] == "allow" {
                         let path = std::path::Path::new(&self.cwd).join(&file);
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
                         match std::fs::write(&path, "written by fake claude\n") {
                             Ok(()) => self.tool_result(
                                 &tool,
@@ -470,9 +509,27 @@ impl Fake {
     /// One turn of the task scenario: an optional tool, then the final message.
     fn task_turn(&mut self) -> bool {
         self.init();
-        let step =
-            self.task.next().unwrap_or(report::Step { tool: None, text: "Nothing more to do.".into() });
-        if let Some(tool) = &step.tool {
+        let step = self.task.next().unwrap_or(report::Step {
+            tools: Vec::new(),
+            text: "Nothing more to do.".into(),
+            fail: None,
+            api_error: None,
+            crash: false,
+        });
+        if let Some(reason) = &step.fail {
+            self.result(false, reason, "");
+            return true;
+        }
+        if let Some(e) = &step.api_error {
+            self.api_error(e);
+            return true;
+        }
+        if step.crash {
+            self.stream(json!({"type": "message_start", "message": {"id": "msg_fake", "content": []}}));
+            eprintln!("fake claude: simulated fatal error in a task turn");
+            std::process::exit(3);
+        }
+        for tool in &step.tools {
             let (name, arg) = tool.split_once(':').unwrap_or((tool.as_str(), ""));
             let outcome = match name {
                 "write" => self.gated_writes(&[arg]),

@@ -9,9 +9,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::event::{
-    AdapterOutput, AgentEvent, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_TEXT, PermissionRequest,
-    ToolOutcome, bound_json, truncate,
+    AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
+    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, ToolOutcome, bound_json, truncate,
 };
+use crate::failure;
 use crate::model::PermissionDecision;
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -31,6 +32,71 @@ pub struct Normalizer {
     pending_permissions: HashMap<String, Option<String>>,
     interrupt_ids: HashSet<String>,
     next_control_id: u64,
+    /// The agent produced something (a message, streamed text, a tool call)
+    /// since the current turn's `init`.
+    turn_output: bool,
+    /// The typed `error` of an assistant message in the current turn (an API
+    /// error the CLI wrapped as a message: `rate_limit`, `authentication_failed`, …).
+    turn_error: Option<String>,
+    /// The latest `rate_limit_event` (ADR 0049).
+    rate_limit: Option<RateLimit>,
+}
+
+/// Claude's `rate_limit_info`, as far as Switchyard reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RateLimit {
+    /// `allowed`, `allowed_warning` or `rejected`.
+    status: String,
+    resets_at_ms: Option<i64>,
+    /// `five_hour`, `seven_day`, `seven_day_opus`, `overage`, …
+    window: Option<String>,
+}
+
+/// Unix seconds (as Claude sends them) or ms, to ms.
+fn epoch_ms(v: &Value) -> Option<i64> {
+    let n = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))?;
+    Some(if n < 100_000_000_000 { n * 1000 } else { n })
+}
+
+/// Claude's public assistant-message `error` kinds.
+fn kind_of_error(e: &str) -> Option<FailureKind> {
+    Some(match e {
+        "authentication_failed"
+        | "oauth_org_not_allowed"
+        | "account_on_hold"
+        | "verification_required"
+        | "cloud_credential_error" => FailureKind::Auth,
+        "billing_error" => FailureKind::Billing,
+        "rate_limit" => FailureKind::RateLimit,
+        "overloaded" | "server_error" => FailureKind::Overloaded,
+        "model_not_found" => FailureKind::Model,
+        _ => return None,
+    })
+}
+
+/// Claude's finer `api_error` kinds on the result (verified in 2.1.332's schema).
+fn kind_of_api_error(e: &str) -> Option<FailureKind> {
+    Some(match e {
+        "usage_limit_reached" => FailureKind::UsageLimit,
+        "model_requires_usage_credits" | "long_context_credits_required" => FailureKind::Billing,
+        "connection_failed"
+        | "stream_idle_timeout"
+        | "no_response"
+        | "computer_slept"
+        | "network_edge_blocked"
+        | "tls_untrusted_ca"
+        | "tls_cert_signature_failure" => FailureKind::Network,
+        "stored_login_refused"
+        | "oauth_refresh_store_refused"
+        | "provider_credentials"
+        | "gateway_signin_required"
+        | "gateway_session_expired"
+        | "api_key_auth_disabled"
+        | "org_disabled_credential"
+        | "invalid_credential_header" => FailureKind::Auth,
+        "message_over_context_limit" => FailureKind::ContextWindow,
+        _ => return None,
+    })
 }
 
 impl Normalizer {
@@ -70,15 +136,20 @@ impl Normalizer {
             Some("stream_event") => self.stream_event(&message),
             Some("assistant") => self.assistant(&message),
             Some("user") => self.user(&message),
-            Some("result") => vec![self.result(&message)],
+            Some("result") => self.result(&message),
             Some("control_request") => self.control_request(&message),
             Some("control_response") => self.control_response(&message),
             Some("control_cancel_request") => self.control_cancel(&message),
+            Some("rate_limit_event") => self.rate_limit_event(&message),
             _ => Vec::new(),
         }
     }
 
     fn system(&mut self, m: &Value) -> Vec<AdapterOutput> {
+        if m.get("subtype").and_then(Value::as_str) == Some("init") {
+            self.turn_output = false;
+            self.turn_error = None;
+        }
         match m.get("subtype").and_then(Value::as_str) {
             // `init` is repeated at the start of every turn; report it once.
             Some("init") if !self.ready => {
@@ -110,6 +181,7 @@ impl Normalizer {
     }
 
     fn stream_event(&mut self, m: &Value) -> Vec<AdapterOutput> {
+        self.turn_output = true;
         // Sub-agent output (parent_tool_use_id set) is not streamed live.
         if m.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return Vec::new();
@@ -139,7 +211,67 @@ impl Normalizer {
         }
     }
 
+    /// `rate_limit_event`: remembered for the turn's failure; a window that
+    /// is nearly used up, or used up, is reported once as a warning.
+    fn rate_limit_event(&mut self, m: &Value) -> Vec<AdapterOutput> {
+        let Some(info) = m.get("rate_limit_info") else { return Vec::new() };
+        let Some(status) = str_field(info, "status") else { return Vec::new() };
+        let next = RateLimit {
+            status,
+            resets_at_ms: info.get("resetsAt").and_then(epoch_ms),
+            window: str_field(info, "rateLimitType"),
+        };
+        let changed =
+            self.rate_limit.as_ref().is_none_or(|r| r.status != next.status || r.window != next.window);
+        let window = next.window.clone().unwrap_or_else(|| "usage".into()).replace('_', "-");
+        let warning = match next.status.as_str() {
+            "allowed_warning" if changed => Some(format!("Claude: the {window} limit is nearly used up")),
+            "rejected" if changed => Some(format!("Claude: the {window} limit is reached")),
+            _ => None,
+        };
+        self.rate_limit = Some(next);
+        warning.map(|message| AdapterOutput::Event(AgentEvent::Warning { message })).into_iter().collect()
+    }
+
+    /// Why a turn that ended as failed failed.
+    fn failure(&self, m: &Value, text: Option<&str>) -> ProviderFailure {
+        let errors = m
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+            .filter(|e| !e.is_empty());
+        // Prose (the result text, `errors`) is classified; codes (`terminal_reason`,
+        // `subtype`) only name the failure when nothing else does.
+        let prose = text.filter(|t| !t.trim().is_empty()).map(str::to_owned).or(errors);
+        let status = m.get("api_error_status").and_then(Value::as_i64);
+        let mut f = failure::from_text(prose.as_deref().unwrap_or_default(), status);
+        if prose.is_none() {
+            f.message = str_field(m, "terminal_reason")
+                .or_else(|| str_field(m, "subtype"))
+                .unwrap_or_else(|| "the turn failed".into());
+        }
+        if let Some(k) = self.turn_error.as_deref().and_then(kind_of_error) {
+            f.kind = k;
+        }
+        if let Some(k) = m.get("api_error").and_then(Value::as_str).and_then(kind_of_api_error) {
+            f.kind = k;
+        }
+        // A rejected unified limit is the account's limit, with its reset time.
+        if let Some(r) = &self.rate_limit
+            && r.status == "rejected"
+            && matches!(f.kind, FailureKind::RateLimit | FailureKind::UsageLimit)
+        {
+            f.kind = FailureKind::UsageLimit;
+            f.resets_at_ms = r.resets_at_ms;
+        }
+        f
+    }
+
     fn assistant(&mut self, m: &Value) -> Vec<AdapterOutput> {
+        self.turn_output = true;
+        if let Some(e) = str_field(m, "error") {
+            self.turn_error = Some(e);
+        }
         let message = m.get("message").unwrap_or(&Value::Null);
         let message_id = str_field(message, "id");
         let blocks = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -151,7 +283,7 @@ impl Normalizer {
                     if text.trim().is_empty() {
                         continue;
                     }
-                    let (text, truncated) = truncate(text, MAX_DURABLE_TEXT);
+                    let (text, truncated) = truncate(text, MAX_DURABLE_MESSAGE);
                     out.push(AdapterOutput::Event(AgentEvent::Message {
                         message_id: message_id.clone(),
                         text,
@@ -208,24 +340,45 @@ impl Normalizer {
         out
     }
 
-    fn result(&mut self, m: &Value) -> AdapterOutput {
+    fn result(&mut self, m: &Value) -> Vec<AdapterOutput> {
         let subtype = str_field(m, "subtype");
         let is_error = m.get("is_error").and_then(Value::as_bool).unwrap_or(true);
         let terminal = str_field(m, "terminal_reason");
         let interrupted = terminal.as_deref().is_some_and(|r| r.starts_with("aborted"));
-        let result_text = str_field(m, "result").map(|t| truncate(&t, MAX_DURABLE_TEXT).0);
-        AdapterOutput::Event(AgentEvent::TurnFinished {
-            success: subtype.as_deref() == Some("success") && !is_error,
+        let result_text = str_field(m, "result").map(|t| truncate(&t, MAX_DURABLE_MESSAGE).0);
+        // Seen with Claude Code 2.1.330: after resuming a session whose last turn
+        // was interrupted, the CLI first emits a leftover `result` (success, no
+        // text, no cost of its own) and only then works on the new message. It
+        // is not the end of this turn: no output, no model use since `init`.
+        let empty = result_text.as_deref().is_none_or(|t| t.trim().is_empty());
+        if subtype.as_deref() == Some("success")
+            && !is_error
+            && empty
+            && turn_cost(m).is_none()
+            && !self.turn_output
+        {
+            return vec![AdapterOutput::Event(AgentEvent::Warning {
+                message: "ignored a result with no output and no cost of its own (a leftover after a resume)"
+                    .into(),
+            })];
+        }
+        self.turn_output = false;
+        let success = subtype.as_deref() == Some("success") && !is_error;
+        let failure = (!success && !interrupted).then(|| self.failure(m, result_text.as_deref()));
+        self.turn_error = None;
+        vec![AdapterOutput::Event(AgentEvent::TurnFinished {
+            success,
             interrupted,
             stop_reason: str_field(m, "stop_reason"),
             reason: terminal.or(subtype),
             duration_ms: m.get("duration_ms").and_then(Value::as_u64),
             cost_usd: m.get("total_cost_usd").and_then(Value::as_f64),
             turn_cost_usd: turn_cost(m),
-            usage: None,
+            usage: turn_usage(m),
             num_turns: m.get("num_turns").and_then(Value::as_u64),
             result_text,
-        })
+            failure,
+        })]
     }
 
     fn control_request(&mut self, m: &Value) -> Vec<AdapterOutput> {
@@ -347,9 +500,56 @@ fn turn_cost(m: &Value) -> Option<f64> {
     if costs.is_empty() { None } else { Some(costs.iter().sum()) }
 }
 
+/// Tokens of one turn, from the same per-model counts as [`turn_cost`]
+/// (verified 2.1.322: they equal the result's `usage` for a single-model turn).
+/// Input counts every prompt token, cache reads and writes included; the cached
+/// part is the cache reads. `None` when the CLI reports no usage for the turn.
+fn turn_usage(m: &Value) -> Option<crate::event::TokenUsage> {
+    let models = m.get("model_usage_since_last_result")?.as_object()?;
+    if models.is_empty() {
+        return None;
+    }
+    let n = |u: &Value, k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut t = crate::event::TokenUsage::default();
+    for u in models.values() {
+        t.input_tokens +=
+            n(u, "inputTokens") + n(u, "cacheReadInputTokens") + n(u, "cacheCreationInputTokens");
+        t.cached_input_tokens += n(u, "cacheReadInputTokens");
+        t.output_tokens += n(u, "outputTokens");
+        t.reasoning_output_tokens += n(u, "thinkingTokens");
+    }
+    t.total_tokens = t.input_tokens + t.output_tokens;
+    Some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_usage_counts_every_prompt_token_and_the_cached_part() {
+        let out = replay("write_allow").1;
+        let usages: Vec<_> = events(&out)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnFinished { usage, .. } => Some(*usage),
+                _ => None,
+            })
+            .collect();
+        let u = usages[0].unwrap();
+        assert_eq!(
+            (u.input_tokens, u.cached_input_tokens, u.output_tokens),
+            (6 + 48_299 + 6_342, 48_299, 561)
+        );
+        assert_eq!((u.reasoning_output_tokens, u.total_tokens), (220, 6 + 48_299 + 6_342 + 561));
+        // An aborted turn reports no usage: unknown, not zero.
+        let interrupted = replay("interrupt").1;
+        assert!(
+            events(&interrupted)
+                .into_iter()
+                .any(|e| matches!(e, AgentEvent::TurnFinished { usage: None, .. }))
+        );
+    }
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude-2.1.322");
 
@@ -453,6 +653,32 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_result_after_a_resume_does_not_end_the_turn() {
+        let mut n = Normalizer::new();
+        let init =
+            br#"{"type":"system","subtype":"init","session_id":"s1","tools":[],"model":"m","cwd":"/w"}"#;
+        n.ingest(init);
+        // Success, no text, no model use since the last result, nothing produced yet.
+        let leftover = br#"{"type":"result","subtype":"success","is_error":false,"result":"","duration_ms":176,"total_cost_usd":4.4,"model_usage_since_last_result":{}}"#;
+        let out = n.ingest(leftover);
+        assert!(matches!(&out[..], [AdapterOutput::Event(AgentEvent::Warning { .. })]), "{out:?}");
+        // The real turn follows and ends normally.
+        n.ingest(br#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"done"}]}}"#);
+        let real = br#"{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":4.5,"model_usage_since_last_result":{"m":{"costUSD":0.1}}}"#;
+        assert!(matches!(
+            &n.ingest(real)[..],
+            [AdapterOutput::Event(AgentEvent::TurnFinished { success: true, .. })]
+        ));
+        // An interrupted turn still ends, output or not.
+        n.ingest(init);
+        let aborted = br#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"}"#;
+        assert!(matches!(
+            &n.ingest(aborted)[..],
+            [AdapterOutput::Event(AgentEvent::TurnFinished { interrupted: true, .. })]
+        ));
+    }
+
+    #[test]
     fn interrupt_transcript_reports_interrupted_turn() {
         let (_, out) = replay("interrupt");
         let ev = events(&out);
@@ -533,5 +759,56 @@ mod tests {
         let id = int["request_id"].as_str().unwrap().to_owned();
         let ack = n.ingest(json!({"type":"control_response","response":{"subtype":"success","request_id": id,"response":{}}}).to_string().as_bytes());
         assert_eq!(ack, vec![AdapterOutput::Event(AgentEvent::InterruptAcknowledged)]);
+    }
+
+    fn failure_of(out: &[AdapterOutput]) -> Option<ProviderFailure> {
+        events(out).into_iter().find_map(|e| match e {
+            AgentEvent::TurnFinished { failure, .. } => failure.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_rejected_unified_limit_fails_the_turn_with_its_reset_time() {
+        let mut n = Normalizer::new();
+        n.ingest(
+            br#"{"type":"system","subtype":"init","session_id":"s1","tools":[],"model":"m","cwd":"/w"}"#,
+        );
+        let warn = n.ingest(br#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1764500000,"rateLimitType":"five_hour","utilization":0.91},"uuid":"u","session_id":"s1"}"#);
+        assert!(
+            matches!(&events(&warn)[..], [AgentEvent::Warning { message }] if message.contains("five-hour limit is nearly"))
+        );
+        // The same status again says nothing new.
+        assert!(n.ingest(br#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1764500000,"rateLimitType":"five_hour"},"uuid":"u","session_id":"s1"}"#).is_empty());
+        let reject = n.ingest(br#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1764500000,"rateLimitType":"five_hour"},"uuid":"u","session_id":"s1"}"#);
+        assert_eq!(events(&reject).len(), 1);
+        n.ingest(br#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"You've hit your limit \u00b7 resets 3pm"}]},"parent_tool_use_id":null,"error":"rate_limit","session_id":"s1","uuid":"a"}"#);
+        let out = n.ingest(br#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit \u00b7 resets 3pm","api_error_status":429,"duration_ms":5,"num_turns":1,"total_cost_usd":0}"#);
+        let f = failure_of(&out).unwrap();
+        assert_eq!(f.kind, FailureKind::UsageLimit);
+        assert_eq!(f.resets_at_ms, Some(1_764_500_000_000));
+        assert!(f.message.contains("hit your limit"));
+    }
+
+    #[test]
+    fn typed_errors_classify_a_failed_turn() {
+        let mut n = Normalizer::new();
+        n.ingest(
+            br#"{"type":"system","subtype":"init","session_id":"s1","tools":[],"model":"m","cwd":"/w"}"#,
+        );
+        n.ingest(br#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Invalid API key"}]},"parent_tool_use_id":null,"error":"authentication_failed","session_id":"s1","uuid":"a"}"#);
+        let out = n.ingest(br#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key","api_error_status":401}"#);
+        assert_eq!(failure_of(&out).unwrap().kind, FailureKind::Auth);
+        // The next turn starts clean: an untyped overload is read from its status.
+        n.ingest(
+            br#"{"type":"system","subtype":"init","session_id":"s1","tools":[],"model":"m","cwd":"/w"}"#,
+        );
+        n.ingest(br#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"working"}]},"parent_tool_use_id":null,"session_id":"s1","uuid":"b"}"#);
+        let out = n.ingest(br#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529"],"api_error_status":529}"#);
+        let f = failure_of(&out).unwrap();
+        assert_eq!((f.kind, f.message.as_str()), (FailureKind::Overloaded, "API Error: 529"));
+        // A successful turn carries no failure.
+        let ok = n.ingest(br#"{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":1.0,"model_usage_since_last_result":{"m":{"costUSD":0.1}}}"#);
+        assert_eq!(failure_of(&ok), None);
     }
 }

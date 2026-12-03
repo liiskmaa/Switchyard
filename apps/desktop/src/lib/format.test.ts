@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 
 import type { EventEnvelope } from "../types/protocol";
-import { describeEvent, formatClock, formatDuration, formatRelative, formatTimestamp, mergeEvents, turnCostText } from "./format";
+import {
+  describeEvent,
+  formatClock,
+  formatDuration,
+  formatRelative,
+  formatTimestamp,
+  formatWhen,
+  mergeEvents,
+  turnCostText,
+  turnFailureText,
+} from "./format";
 import { toCoreError } from "./core";
 
 const event = (seq: number, event_type = "project.registered", payload: Record<string, unknown> = {}): EventEnvelope => ({
@@ -144,5 +154,43 @@ describe("task events", () => {
     expect(
       describeEvent(event(5, "task.review_recorded", { result: "blocked", reported_result: "approved", workspace_changed: true, findings: 1 })),
     ).toBe("Review recorded as blocked: the workspace changed during the review (reviewer said approved)");
+  });
+});
+
+describe("workflow events", () => {
+  it("names the stage, provider and model", () => {
+    expect(
+      describeEvent(
+        event(1, "workflow.stage_changed", { stage: "correction", step_key: "implement#2", provider: "codex", model: "gpt-6-luna" }),
+      ),
+    ).toBe("Workflow: correction (implement#2) by Codex, gpt-6-luna");
+    expect(describeEvent(event(2, "workflow.stage_changed", { stage: "review", step_key: "review#1", provider: "claude_code", model: null }))).toBe(
+      "Workflow: review (review#1) by Claude Code, CLI default model",
+    );
+    expect(describeEvent(event(3, "workflow.waiting", { reason: "review#3 still requests changes" }))).toBe(
+      "Workflow needs you: review#3 still requests changes",
+    );
+  });
+});
+
+describe("turn failures (ADR 0049)", () => {
+  const now = new Date(2026, 10, 30, 12, 0).getTime();
+  const at = new Date(2026, 10, 30, 14, 5).getTime();
+
+  it("names the cause and when it resets", () => {
+    const p = { success: false, failure: { kind: "usage_limit", retry_at_ms: at, reset_known: true, message: "You've hit your limit" } };
+    expect(turnFailureText(p, now)).toBe(`usage limit reached (resets ${formatWhen(at, now)}): You've hit your limit`);
+    expect(turnFailureText({ failure: { kind: "auth", reset_known: false, message: "" } }, now)).toBe("not signed in");
+    expect(turnFailureText({ success: false, reason: "x" }, now)).toBeNull();
+  });
+
+  it("shows the weekday only for another day", () => {
+    expect(formatWhen(at, now)).not.toMatch(/Mon|Tue|Wed|Thu|Fri|Sat|Sun/);
+    expect(formatWhen(at + 24 * 3600_000, now)).toMatch(/Mon|Tue|Wed|Thu|Fri|Sat|Sun/);
+  });
+
+  it("describes a failed turn by its cause", () => {
+    const e = event(1, "agent.turn_completed", { success: false, interrupted: false, reason: "completed", failure: { kind: "overloaded", message: "API Error: 529" } });
+    expect(describeEvent(e)).toBe("Turn ended with an error (provider overloaded: API Error: 529)");
   });
 });

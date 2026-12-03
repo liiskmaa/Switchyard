@@ -238,7 +238,7 @@ async fn codex_is_detected_next_to_claude_with_honest_capabilities() {
     let f = fixture().await;
     let agents = f.client.call::<AgentsList>(AgentsListParams { refresh: true }).await.unwrap().agents;
     let providers: Vec<&str> = agents.iter().map(|a| a.provider.as_str()).collect();
-    assert_eq!(providers, ["claude_code", "codex"]);
+    assert_eq!(providers, ["claude_code", "codex", "gemini"]);
     let codex = &agents[1];
     assert!(codex.installed && codex.error.is_none(), "{codex:?}");
     assert_eq!(codex.version.as_deref(), Some("0.166.0"));
@@ -275,7 +275,8 @@ async fn session_runs_in_its_workspace_with_the_thread_id_codex_assigned() {
     let evs = events(&f, s.id).await;
     let ready = of_type(&evs, "agent.ready");
     assert_eq!(ready[0].payload["native_session_id"], thread);
-    assert_eq!(ready[0].payload["model"], "fake-codex-model");
+    // No model asked for: the fake reports its own default (as listed by its `model/list`).
+    assert_eq!(ready[0].payload["model"], "fake-codex-default");
     assert_eq!(of_type(&evs, "agent.started")[0].payload["provider"], "codex");
     for e in &evs {
         assert_eq!(e.context.workspace_id, Some(f.workspace_id), "{} lacks workspace identity", e.event_type);
@@ -289,7 +290,7 @@ async fn unknown_provider_is_rejected() {
     let err = f
         .client
         .call::<SessionsStart>(SessionsStartParams {
-            provider: Some("gemini".into()),
+            provider: Some("copilot".into()),
             ..codex_params(f.workspace_id)
         })
         .await

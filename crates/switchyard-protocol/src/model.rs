@@ -268,6 +268,21 @@ pub struct PolicyCategoryInfo {
 }
 
 /// Everything that applies to requests in a project or one workspace.
+/// A project's policy settings (ADR 0037).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySettings {
+    pub project_id: Uuid,
+    /// File changes and shell commands inside the workspace are allowed when
+    /// no configured rule decides; caps, rules and review sessions still apply.
+    pub auto_mode: bool,
+    /// 0 until the settings are first changed.
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePolicy {
     pub project_id: Uuid,
@@ -445,6 +460,22 @@ pub struct TaskAssignment {
     pub created_at_ms: i64,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
+    /// `operator` or `workflow` (M8.1).
+    #[serde(default = "operator_origin")]
+    pub origin: String,
+    /// The workflow step, e.g. `implement#2`.
+    #[serde(default)]
+    pub step_key: Option<String>,
+    /// The model asked for; `None` = the CLI's default.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The model the CLI reported it runs (from its session).
+    #[serde(default)]
+    pub actual_model: Option<String>,
+}
+
+fn operator_origin() -> String {
+    "operator".into()
 }
 
 /// A structured, durable message about a task (ADR 0025). Messages from an
@@ -683,4 +714,368 @@ pub struct IntegrationSettingsInfo {
     pub require_review: bool,
     pub revision: i64,
     pub commands: Vec<ValidationCommandConfig>,
+}
+
+// --- workflows (M8.1, ADR 0033) ---------------------------------------------------
+
+pub use switchyard_agents::{ModelCatalog, ModelOption};
+
+/// The provider and model one workflow role runs with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBinding {
+    /// `claude_code` or `codex`.
+    pub provider: String,
+    /// Passed to the CLI exactly; `None` = the CLI's own default.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// An agent of an organization (M8.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgAgentInfo {
+    pub id: Uuid,
+    pub key: String,
+    pub title: String,
+    /// `supervisor` or `specialist`.
+    pub kind: String,
+    /// `None`: the lead, who reports to the user.
+    pub reports_to: Option<String>,
+    pub responsibility: String,
+    pub scope: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub provider: String,
+    pub model: Option<String>,
+    /// Why Core chose this provider/model.
+    pub selection: String,
+    /// `idle`, `active` or `done`.
+    pub status: String,
+    pub created_by: String,
+    pub depth: u32,
+}
+
+/// An organization task: the objective, a coordination task or work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgTaskInfo {
+    pub key: String,
+    /// The backing M6 task.
+    pub task_id: Option<Uuid>,
+    pub title: String,
+    pub description: Option<String>,
+    /// `coordination`, `implementation`, `investigation`, `documentation`, `testing`, `review`.
+    pub work: String,
+    pub parent: Option<String>,
+    pub owner: String,
+    pub scope: Vec<String>,
+    pub acceptance: Vec<String>,
+    pub depends_on: Vec<String>,
+    /// `planning`, `delegated`, `waiting`, `ready`, `working`, `reported`, `accepted`, `cancelled`.
+    pub state: String,
+    pub corrections: u32,
+    pub summary: Option<String>,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgActivity {
+    /// `idle`, `supervising` or `working`.
+    pub kind: String,
+    pub agent: Option<String>,
+    pub task: Option<String>,
+    /// For supervision: what the supervisor was asked to look at.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrgUsage {
+    pub supervision_turns: u32,
+    pub max_supervision_turns: u32,
+    pub agents: u32,
+    pub max_agents: u32,
+    pub tasks: u32,
+    pub max_tasks: u32,
+    /// Spend where the provider reports it (Claude); Codex does not.
+    pub cost_usd: f64,
+    pub tokens: u64,
+}
+
+/// One entry of the shared engineering context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgContextEntry {
+    pub seq: i64,
+    pub kind: String,
+    /// `verified`, `claim`, `proposal`, `decided`, or `superseded` (replaced by a later entry).
+    pub status: String,
+    pub text: String,
+    pub task: Option<String>,
+    /// `core`, `user` or `agent:<key>`.
+    pub source: String,
+    pub supersedes: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrganizationInfo {
+    pub task_id: Uuid,
+    pub workspace_id: Uuid,
+    /// `running`, `waiting`, `paused`, `done`, `cancelled`.
+    pub status: String,
+    pub reason: Option<String>,
+    pub agents: Vec<OrgAgentInfo>,
+    pub tasks: Vec<OrgTaskInfo>,
+    pub activity: OrgActivity,
+    pub queued_checkpoints: u32,
+    pub limits: Value,
+    pub usage: OrgUsage,
+    /// A supervisor's question to the user, waiting for `organizations.answer`.
+    pub question: Option<String>,
+    pub question_from: Option<String>,
+    pub context: Vec<OrgContextEntry>,
+    pub final_summary: Option<String>,
+    /// The last independent goal check (ADR 0046): `{verdict, summary,
+    /// criteria: [{criterion, status, evidence}], off_goal, at_ms, by}`.
+    #[serde(default)]
+    pub goal: Option<Value>,
+    /// Supervision turns since work was last accepted (the loop guard).
+    #[serde(default)]
+    pub turns_since_progress: u32,
+    /// The goal keeper's live state (ADR 0046): who checks, whether it checks
+    /// now, when next. `None` from a Core that predates it.
+    #[serde(default)]
+    pub goal_keeper: Option<GoalKeeperInfo>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// The independent goal check of a team, as it stands now (ADR 0046).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalKeeperInfo {
+    /// The agent that judges (provider name, with a note when it is the
+    /// lead's own); `None`: no agent CLI is available, so nothing is checked.
+    pub referee: Option<String>,
+    /// A check runs now.
+    pub checking: bool,
+    /// The next check is due once Core's loop next looks (after accepted work,
+    /// or the interval passed); only while the team runs.
+    pub due: bool,
+    /// When the next check is due at the latest (interval, or the retry after
+    /// a failed check); `None` once the team has ended.
+    pub next_check_ms: Option<i64>,
+    /// Why the last check gave no verdict, and when; cleared by a verdict.
+    pub last_error: Option<String>,
+    pub last_error_ms: Option<i64>,
+}
+
+/// What Core knows about one provider/model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrgProfileInfo {
+    pub provider: String,
+    pub model: Option<String>,
+    pub display: String,
+    /// One line: verified runtime capabilities and the user's estimates.
+    pub summary: String,
+    pub runtime: Value,
+    pub skills: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrgSettingsInfo {
+    pub project_id: Uuid,
+    pub limits: Value,
+    /// The user's capability estimates (`[{provider, model?, skills: {coding: "strong"}, relative_cost?}]`).
+    pub estimates: Value,
+    /// Fixed choices per skill (`[{skill, provider, model?}]`).
+    pub overrides: Value,
+    pub revision: i64,
+    /// Every installed provider/model and what is known about it.
+    pub profiles: Vec<OrgProfileInfo>,
+    pub skills: Vec<String>,
+}
+
+/// Provider and model per workflow role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBindings {
+    pub investigate: RoleBinding,
+    pub implement: RoleBinding,
+    pub review: RoleBinding,
+    /// Corrections; `None` = the same as `implement`.
+    #[serde(default)]
+    pub correct: Option<RoleBinding>,
+}
+
+/// Task-level overrides of the project's bindings (only the roles given).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBindingsPatch {
+    #[serde(default)]
+    pub investigate: Option<RoleBinding>,
+    #[serde(default)]
+    pub implement: Option<RoleBinding>,
+    #[serde(default)]
+    pub review: Option<RoleBinding>,
+    #[serde(default)]
+    pub correct: Option<RoleBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSettingsInfo {
+    pub project_id: Uuid,
+    pub bindings: RoleBindings,
+    /// 0 while the project uses Switchyard's defaults.
+    pub revision: i64,
+    /// For example: implementation and review use the same provider.
+    pub warnings: Vec<String>,
+}
+
+/// A task's workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowInfo {
+    pub task_id: Uuid,
+    /// `engineering`.
+    pub definition: String,
+    pub version: u32,
+    /// `pending`, `running`, `waiting`, `paused`, `completed` (M8.1 runs),
+    /// `delivered`, `cancelled`, `failed`.
+    pub status: String,
+    /// `investigation`, `implementation`, `review`, `correction`, `delivery`.
+    pub stage: Option<String>,
+    pub step_key: Option<String>,
+    /// Why it waits, stopped or finished.
+    pub reason: Option<String>,
+    /// What resuming does, when it waits or is paused.
+    pub resume_action: Option<String>,
+    /// The bindings snapshotted when it started.
+    pub bindings: RoleBindings,
+    pub workspace_id: Option<Uuid>,
+    /// Correction rounds so far, and the automatic limit.
+    pub corrections: u32,
+    pub max_corrections: u32,
+    pub warnings: Vec<String>,
+    pub started_by: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    /// Delivery (M8.2): the integration the workflow delivers through.
+    #[serde(default)]
+    pub integration_id: Option<Uuid>,
+    /// Delivery phase: `preparing`, `needs_commit`, `validation_starting`,
+    /// `awaiting_validation_authorization`, `validating`, `validation_failed`,
+    /// `blocked`, `awaiting_approval`, `integrating`, `delivered`,
+    /// `delivery_failed`, `cancelled`.
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// Reasoning's plan when it split the task, in order (ADR 0040).
+    #[serde(default)]
+    pub plan: Vec<WorkflowPlanItem>,
+    /// The subtask being worked on, 1-based.
+    #[serde(default)]
+    pub subtask: Option<u32>,
+    /// The question the current step's agent asked, while the workflow waits
+    /// for the operator's answer (sent with `tasks.note`). Resuming without
+    /// an answer is refused.
+    #[serde(default)]
+    pub question: Option<String>,
+    /// Step-through mode is on (ADR 0043).
+    #[serde(default)]
+    pub step_through: bool,
+    /// The step that starts when the operator continues, while waiting to start one.
+    #[serde(default)]
+    pub next_step: Option<String>,
+    /// The task whose workspace (and work) this one continues (`tasks.start_again`).
+    #[serde(default)]
+    pub continues_task_id: Option<Uuid>,
+    /// The task that took over this workspace and its work after this one ended.
+    #[serde(default)]
+    pub continued_by_task_id: Option<Uuid>,
+    /// While it waits for its provider (a usage limit's reset, an overload;
+    /// ADR 0049): when Core runs the step again or the team continues by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<i64>,
+}
+
+/// Work the watchdog finds stuck (ADR 0045).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StuckItem {
+    pub task_id: Uuid,
+    pub project_id: Uuid,
+    pub task_title: String,
+    /// `workflow` or `team`.
+    pub kind: String,
+    /// `resume_bounces`, `limit_reached`, `idle_team`, `orphaned_step`, `silent_agent`, `approval_waiting`, `question_waiting`.
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+    pub since_ms: i64,
+    /// The open step's session, to open it.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    /// What Switchyard did by itself, if anything.
+    #[serde(default)]
+    pub remedy_applied: Option<String>,
+}
+
+/// A suspected Switchyard bug from a diagnosis (ADR 0050).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisBug {
+    pub title: String,
+    #[serde(default)]
+    pub observed: String,
+    #[serde(default)]
+    pub expected: String,
+    #[serde(default)]
+    pub reproduce: String,
+}
+
+/// The diagnostician's answer for the task's current wait (ADR 0050): a claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisInfo {
+    /// `provider`, `agent`, `task`, `environment`, `switchyard` or `unknown`.
+    pub cause: String,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// `resume`, `message_lead`, `ask_user`, `stop` or `none`.
+    pub remedy: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub bug: Option<DiagnosisBug>,
+    /// Which agent diagnosed (provider).
+    pub by: String,
+    /// What Switchyard did by itself, if anything.
+    #[serde(default)]
+    pub applied: Option<String>,
+    pub at_ms: i64,
+}
+
+/// One message of a task's supervisor conversation (ADR 0041).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorMessage {
+    pub id: Uuid,
+    /// `operator`, `supervisor` or `core`.
+    pub sender: String,
+    pub text: String,
+    /// Where the supervisor sent the work: `none`, `reasoning`, `coding`, `review` or `tests`.
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
+    /// What Core did with the route.
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// The follow-up task Core opened for work on a delivered task.
+    #[serde(default)]
+    pub follow_up_task_id: Option<Uuid>,
+    #[serde(default)]
+    pub by: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// One planned subtask of a workflow (ADR 0040).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPlanItem {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Its review approved.
+    pub done: bool,
 }

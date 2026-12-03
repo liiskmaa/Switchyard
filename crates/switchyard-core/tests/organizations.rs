@@ -1,0 +1,818 @@
+//! Milestone 8.3: agent organizations (ADRs 0035–0036) through the fake CLIs.
+//!
+//! The fakes follow scripts: supervisor turns answer with the directive the
+//! script gives, workers run the script's tools and report. These tests prove
+//! Switchyard's machinery — creation of agents and subtasks, supervision
+//! checkpoints with Core-verified evidence, interruption of out-of-scope work,
+//! corrections delivered at the next turn, a multi-level hierarchy, limits,
+//! the review gate and the hand-over to M7 delivery. They do not show actual
+//! model collaboration: the fakes' "decisions" are scripted.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use switchyard_client::CoreClient;
+use switchyard_protocol::methods::{
+    EventsList, EventsListParams, IntegrationIdParams, IntegrationsApprove, IntegrationsApproveParams,
+    IntegrationsCommitWorkspace, IntegrationsCommitWorkspaceParams, IntegrationsGet, OrganizationsAnswer,
+    OrganizationsAnswerParams, OrganizationsGet, OrganizationsSetSettings, OrganizationsSetSettingsParams,
+    OrganizationsSettings, PoliciesCreate, PoliciesCreateParams, ProjectIdParams, ProjectsAdd,
+    ProjectsAddParams, TaskDetail, TaskIdParams, TasksCreate, TasksCreateParams, TasksGet, WorkflowsStart,
+    WorkflowsStartParams,
+};
+use switchyard_protocol::model::{
+    OperationCategory, OrganizationInfo, PolicyConditions, PolicyDecision, RoleBinding, TaskKind, TaskStatus,
+};
+use uuid::Uuid;
+
+use common::{TestCore, git_repo};
+
+struct Fixture {
+    core: TestCore,
+    client: CoreClient,
+    project_id: Uuid,
+    repo: std::path::PathBuf,
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(|_| {}).await
+}
+
+async fn fixture_with(config: impl FnOnce(&mut switchyard_core::CoreConfig)) -> Fixture {
+    let core = TestCore::start_with(config).await;
+    let (client, _rx) = core.connect().await;
+    let repo = git_repo(core.dir.path(), "org-repo");
+    let project = client
+        .call::<ProjectsAdd>(ProjectsAddParams { path: repo.display().to_string() })
+        .await
+        .unwrap()
+        .project;
+    // In-scope writes need no approval; anything else still asks.
+    for (category, prefix) in [
+        (OperationCategory::FileWrite, "src"),
+        (OperationCategory::FileEdit, "src"),
+        (OperationCategory::FileDelete, "src"),
+        (OperationCategory::FileWrite, "docs"),
+    ] {
+        client
+            .call::<PoliciesCreate>(PoliciesCreateParams {
+                project_id: project.id,
+                workspace_id: None,
+                category,
+                decision: PolicyDecision::Allow,
+                conditions: PolicyConditions { path_prefix: Some(prefix.into()), command: None },
+                description: format!("agents may change {prefix}/"),
+                enabled: None,
+            })
+            .await
+            .unwrap();
+    }
+    Fixture { core, client, project_id: project.id, repo }
+}
+
+fn hex(v: &Value) -> String {
+    v.to_string().bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn script(spec: &Value) -> String {
+    format!("[fake:report:{}]", hex(spec))
+}
+
+/// A supervisor turn answering with this directive.
+fn directive(d: Value) -> Value {
+    json!({ "text": format!("Checked the work.\n\n```switchyard-org\n{d}\n```") })
+}
+
+fn implementation(summary: &str, files: &[&str]) -> Value {
+    json!({ "type": "implementation", "summary": summary, "changed_files": files,
+            "acceptance": [{ "criterion": "src/greet.txt greets", "met": true }] })
+}
+
+/// The demo scenario (also used in the desktop demonstration).
+pub fn scenario() -> String {
+    let coder = json!({ "implement": [
+        // Turn 1 starts an out-of-scope file: Switchyard interrupts it.
+        { "tools": ["write:src/greet.txt", "write:scratch.txt"], "report": implementation("Added the greeting", &["src/greet.txt"]) },
+        // Turn 2, after the lead's correction.
+        { "tool": "edit:src/greet.txt", "report": implementation("Greeting in Estonian, only in src/", &["src/greet.txt"]) },
+    ]});
+    let writer = json!({ "implement": [
+        { "tool": "write:docs/greet.md", "report": implementation("Documented the greeting", &["docs/greet.md"]) },
+    ]});
+    let reviewer = json!({ "review": [
+        { "report": { "type": "review", "summary": "The greeting and its documentation are correct.", "result": "approved",
+            "acceptance": [{ "criterion": "Greets in Estonian", "met": true }] } },
+    ]});
+    let docs_lead = json!({ "supervise": [
+        directive(json!({ "summary": "One writer is enough for the API documentation.",
+            "agents": [{ "key": "writer", "title": "API documentation writer", "kind": "specialist",
+                "responsibility": "Write the greeting's documentation", "scope": ["docs"], "capabilities": ["documentation"],
+                "provider": "claude_code" }],
+            "tasks": [{ "key": "api-docs", "title": "Document the greeting", "work": "documentation", "owner": "writer",
+                "description": format!("Write docs/greet.md. {}", script(&writer)),
+                "acceptance": ["docs/greet.md describes the greeting"] }] })),
+        directive(json!({ "summary": "The documentation is accurate.",
+            "assessments": [{ "task": "api-docs", "verdict": "accept", "evidence": "Read docs/greet.md." }] })),
+        directive(json!({ "summary": "Documentation complete. Outstanding: none.", "done": true })),
+    ]});
+    let lead = json!({ "supervise": [
+        // L1: plan.
+        directive(json!({ "summary": "A small change: one implementation specialist.",
+            "agents": [{ "key": "impl", "title": "Implementation specialist", "kind": "specialist",
+                "responsibility": "Implement the greeting", "scope": ["src"], "capabilities": ["coding"], "provider": "codex" }],
+            "tasks": [{ "key": "code", "title": "Implement the greeting", "work": "implementation", "owner": "impl",
+                "description": format!("Create src/greet.txt. {}", script(&coder)),
+                "acceptance": ["src/greet.txt greets in Estonian"] }],
+            "context": [{ "kind": "decision", "status": "decided", "text": "The greeting lives in src/greet.txt." }] })),
+        // L2: the interrupted out-of-scope turn.
+        directive(json!({ "summary": "scratch.txt is outside the agreed scope.",
+            "assessments": [{ "task": "code", "verdict": "correct",
+                "instructions": "Keep every change inside src/. Do not create scratch.txt; finish src/greet.txt.",
+                "evidence": "Switchyard observed the write to scratch.txt and interrupted the turn." }] })),
+        // L3: accept, then grow the organization.
+        directive(json!({ "summary": "The implementation meets its criteria. Documentation and an independent review next.",
+            "assessments": [{ "task": "code", "verdict": "accept", "evidence": "Read src/greet.txt; only src/ changed." }],
+            "agents": [
+                { "key": "docs-lead", "title": "Documentation supervisor", "kind": "supervisor",
+                  "responsibility": "Deliver the documentation", "scope": ["docs"], "capabilities": ["documentation"], "provider": "claude_code" },
+                { "key": "reviewer", "title": "Independent reviewer", "kind": "specialist",
+                  "responsibility": "Review the final result", "capabilities": ["review"], "provider": "claude_code" }],
+            "tasks": [
+                { "key": "docs", "title": "Document the greeting", "work": "coordination", "owner": "docs-lead",
+                  "description": format!("Organize the documentation. {}", script(&docs_lead)), "depends_on": ["code"],
+                  "acceptance": ["The greeting is documented in docs/"] },
+                { "key": "review", "title": "Review the final result", "work": "review", "owner": "reviewer",
+                  "description": format!("Review src/ and docs/. {}", script(&reviewer)), "depends_on": ["docs"],
+                  "acceptance": ["The objective's criteria are met"] }],
+            "context": [{ "kind": "risk", "text": "The greeting is not tested automatically." }] })),
+        // L4: the documentation supervisor reports its scope.
+        directive(json!({ "summary": "Documentation accepted.",
+            "assessments": [{ "task": "docs", "verdict": "accept", "evidence": "docs/greet.md exists and matches." }] })),
+        // L5: the review.
+        directive(json!({ "summary": "The independent review approved.",
+            "assessments": [{ "task": "review", "verdict": "accept" }] })),
+        // L6: everything is finished.
+        directive(json!({ "summary": "The greeting is implemented, documented and reviewed. Outstanding: no automated test.", "done": true })),
+    ]});
+    format!("Greet users in Estonian. {}", script(&lead))
+}
+
+async fn create_task(f: &Fixture, description: String) -> Uuid {
+    f.client
+        .call::<TasksCreate>(TasksCreateParams {
+            project_id: f.project_id,
+            title: "Greet users in Estonian".into(),
+            description: Some(description),
+            kind: Some(TaskKind::Implementation),
+            priority: None,
+            acceptance_criteria: vec!["Greets in Estonian".into(), "Documented".into()],
+            depends_on: vec![],
+            parent_task_id: None,
+            publish: true,
+        })
+        .await
+        .unwrap()
+        .task
+        .id
+}
+
+async fn start(f: &Fixture, task: Uuid) {
+    f.client
+        .call::<WorkflowsStart>(WorkflowsStartParams {
+            task_id: task,
+            overrides: Default::default(),
+            workspace_id: None,
+            definition: Some("organization".into()),
+            lead: Some(RoleBinding { provider: "codex".into(), model: None }),
+        })
+        .await
+        .unwrap();
+}
+
+async fn org(f: &Fixture, task: Uuid) -> OrganizationInfo {
+    f.client.call::<OrganizationsGet>(TaskIdParams { task_id: task }).await.unwrap().organization.unwrap()
+}
+
+async fn detail(f: &Fixture, id: Uuid) -> TaskDetail {
+    f.client.call::<TasksGet>(TaskIdParams { task_id: id }).await.unwrap()
+}
+
+async fn wait_org(
+    f: &Fixture,
+    task: Uuid,
+    what: &str,
+    pred: impl Fn(&OrganizationInfo, &TaskDetail) -> bool,
+) -> (OrganizationInfo, TaskDetail) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let (o, d) = (org(f, task).await, detail(f, task).await);
+        if pred(&o, &d) {
+            return (o, d);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}: status {} ({:?}); activity {:?}; tasks {:?}; context {:?}",
+            o.status,
+            o.reason,
+            o.activity,
+            o.tasks.iter().map(|t| (&t.key, &t.state)).collect::<Vec<_>>(),
+            o.context.iter().rev().take(6).map(|c| (&c.kind, &c.text)).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn events(f: &Fixture, prefix: &str) -> Vec<Value> {
+    f.client
+        .call::<EventsList>(EventsListParams { limit: Some(1000), ..Default::default() })
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.event_type.starts_with(prefix))
+        .map(|e| json!({ "type": e.event_type, "payload": e.payload }))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dynamic_organization_supervises_corrects_and_delivers() {
+    let f = fixture().await;
+    let task = create_task(&f, scenario()).await;
+    start(&f, task).await;
+
+    // The lead planned one specialist; Core chose the provider it asked for and says why.
+    let (o, _) = wait_org(&f, task, "the delivery stage", |_, d| {
+        d.workflow.as_ref().is_some_and(|w| {
+            w.stage.as_deref() == Some("delivery") && w.delivery.as_deref() == Some("needs_commit")
+        })
+    })
+    .await;
+    let keys: Vec<&str> = o.agents.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(keys, ["lead", "impl", "docs-lead", "reviewer", "writer"]);
+    let writer = o.agents.iter().find(|a| a.key == "writer").unwrap();
+    assert_eq!(
+        (writer.depth, writer.reports_to.as_deref()),
+        (3, Some("docs-lead")),
+        "three levels of reporting"
+    );
+    assert!(
+        o.agents.iter().find(|a| a.key == "impl").unwrap().selection.contains("requested by its supervisor")
+    );
+    assert!(
+        o.tasks.iter().all(|t| t.state == "accepted"),
+        "{:?}",
+        o.tasks.iter().map(|t| (&t.key, &t.state)).collect::<Vec<_>>()
+    );
+    assert_eq!(o.status, "done");
+    assert!(o.final_summary.as_deref().unwrap().contains("Outstanding"));
+
+    // The out-of-scope write was interrupted before it happened, and corrected.
+    let workspace = f
+        .core
+        .dir
+        .path()
+        .join("data")
+        .join("workspaces")
+        .join(f.project_id.to_string())
+        .join(o.workspace_id.to_string());
+    assert!(!workspace.join("scratch.txt").exists(), "the out-of-scope file was never written");
+    let greet = std::fs::read_to_string(workspace.join("src/greet.txt")).unwrap();
+    assert!(greet.contains("edited by fake codex"), "the correction turn ran: {greet}");
+    assert!(workspace.join("docs/greet.md").exists());
+    let observed = events(&f, "organization.observed").await;
+    assert!(
+        observed.iter().any(|e| e["payload"]["interrupted"] == true
+            && e["payload"]["text"].as_str().unwrap().contains("scratch.txt")),
+        "{observed:?}"
+    );
+    let assessed = events(&f, "organization.assessed").await;
+    assert!(assessed.iter().any(|e| e["payload"]["verdict"] == "correct" && e["payload"]["key"] == "code"));
+    let work = events(&f, "organization.work_started").await;
+    let corrected = work
+        .iter()
+        .find(|e| {
+            e["payload"]["key"] == "code" && !e["payload"]["instructions"].as_array().unwrap().is_empty()
+        })
+        .unwrap();
+    assert!(corrected["payload"]["instructions"][0].as_str().unwrap().contains("inside src/"));
+
+    // Shared context: verified observations from Core, decided decisions, labelled claims.
+    assert!(
+        o.context.iter().any(|c| c.kind == "observation" && c.status == "verified" && c.source == "core")
+    );
+    assert!(
+        o.context.iter().any(|c| c.kind == "decision" && c.status == "decided" && c.source == "agent:lead")
+    );
+    assert!(o.context.iter().any(|c| c.kind == "deliverable" && c.status == "claim"));
+    assert!(o.context.iter().any(|c| c.kind == "objective" && c.status == "verified"));
+
+    // Subtasks are M6 tasks: created by Core from the supervisor's directive, completed on acceptance.
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap().task_id.unwrap();
+    let code_detail = detail(&f, code).await;
+    assert_eq!(code_detail.task.status, TaskStatus::Completed);
+    assert_eq!(code_detail.task.parent_task_id, Some(task));
+    let step_keys: Vec<_> = code_detail.assignments.iter().map(|a| a.step_key.clone().unwrap()).collect();
+    assert_eq!(step_keys, ["org:code#1", "org:code#2"]);
+    // The specialist's context named its supervisor, its scope and the instruction.
+    let ctx = code_detail.assignments[1].context.clone().unwrap();
+    assert_eq!(ctx["organization"]["scope"], json!(["src"]));
+    assert!(ctx["organization"]["instructions"][0].as_str().unwrap().contains("inside src/"));
+    assert!(ctx["organization"]["supervisor"].as_str().unwrap().contains("Lead supervisor"));
+
+    // The objective in full is a file in the workspace that every role is
+    // pointed to, and that Git ignores: it is never part of the change.
+    assert_eq!(ctx["organization"]["objective_file"], ".switchyard/objective.md");
+    let objective = std::fs::read_to_string(workspace.join(".switchyard/objective.md")).unwrap();
+    assert!(objective.contains("# Greet users in Estonian") && objective.contains("- Greets in Estonian"));
+    assert!(objective.contains(&scenario()), "the user's description, word for word");
+    let prompts = events(&f, "agent.turn_started").await;
+    let unpointed: Vec<String> = prompts
+        .iter()
+        .filter_map(|e| e["payload"]["prompt"].as_str())
+        .filter(|p| p.contains("You are a supervisor") && !p.contains("`.switchyard/objective.md`"))
+        .map(|p| p.chars().take(600).collect())
+        .collect();
+    assert!(unpointed.is_empty(), "every supervision prompt points to the file: {unpointed:#?}");
+
+    // Delivery stays with the user: commit, then approve the exact commits.
+    let d = detail(&f, task).await;
+    assert_eq!(d.task.status, TaskStatus::AwaitingReview);
+    let integration = d.workflow.as_ref().unwrap().integration_id.unwrap();
+    f.client
+        .call::<IntegrationsCommitWorkspace>(IntegrationsCommitWorkspaceParams {
+            integration_id: integration,
+            message: "Greet in Estonian".into(),
+        })
+        .await
+        .unwrap();
+    wait_org(&f, task, "awaiting approval", |_, d| {
+        d.workflow.as_ref().is_some_and(|w| w.delivery.as_deref() == Some("awaiting_approval"))
+    })
+    .await;
+    let i = f
+        .client
+        .call::<IntegrationsGet>(IntegrationIdParams { integration_id: integration })
+        .await
+        .unwrap()
+        .integration;
+    f.client
+        .call::<IntegrationsApprove>(IntegrationsApproveParams {
+            integration_id: integration,
+            source_commit: i.source_commit.clone(),
+            target_commit: i.target_commit.clone(),
+        })
+        .await
+        .unwrap();
+    wait_org(&f, task, "delivered", |_, d| d.task.status == TaskStatus::Completed).await;
+    let (_, d) = wait_org(&f, task, "the delivered workflow", |_, d| {
+        d.workflow.as_ref().is_some_and(|w| w.status == "delivered")
+    })
+    .await;
+    assert_eq!(d.workflow.unwrap().definition, "organization");
+    assert!(f.repo.join("src/greet.txt").exists(), "M7 moved the target checkout");
+    assert!(!f.repo.join(".switchyard").exists(), "the objective file was not delivered");
+}
+
+#[tokio::test]
+async fn limits_reject_a_directive_and_the_supervisor_sees_why() {
+    let f = fixture().await;
+    f.client
+        .call::<OrganizationsSetSettings>(OrganizationsSetSettingsParams {
+            project_id: f.project_id,
+            limits: Some(json!({ "max_agents": 1 })),
+            estimates: None,
+            overrides: None,
+        })
+        .await
+        .unwrap();
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "Two specialists", "agents": [
+            { "key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "scope": ["src"] }],
+            "tasks": [{ "key": "t", "title": "T", "work": "implementation", "owner": "a" }] })),
+        directive(json!({ "summary": "Still too many", "agents": [
+            { "key": "b", "title": "B", "kind": "specialist", "responsibility": "r", "scope": ["src"] }] })),
+        directive(json!({ "summary": "Need more people", "escalate": { "to": "user", "question": "May I add a specialist?" } })),
+        directive(json!({ "summary": "Nothing is needed after all.", "done": true })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the escalation", |o, _| o.question.is_some()).await;
+    assert!(o.question.unwrap().contains("May I add a specialist?"));
+    assert_eq!(o.agents.len(), 1, "nothing beyond the limit was created");
+    let rejected = events(&f, "organization.directive_rejected").await;
+    assert_eq!(rejected.len(), 2);
+    assert!(rejected[0]["payload"]["error"].as_str().unwrap().contains("its limit"));
+    // The answer goes back to the lead; with review required, "done" without a review is refused,
+    // and after the repairs the organization waits for the user.
+    f.client
+        .call::<OrganizationsAnswer>(OrganizationsAnswerParams {
+            task_id: task,
+            text: "No, keep it small.".into(),
+        })
+        .await
+        .unwrap();
+    let (o, _) = wait_org(&f, task, "a wait after the refused done", |o, _| {
+        o.status == "waiting" && o.question.is_none()
+    })
+    .await;
+    assert!(o.reason.unwrap().contains("rejected"), "the refused done is explained");
+    let rejected = events(&f, "organization.directive_rejected").await;
+    assert!(rejected.iter().any(|e| e["payload"]["error"].as_str().unwrap().contains("independent review")));
+}
+
+#[tokio::test]
+async fn settings_report_verified_capabilities_and_no_invented_skills() {
+    let f = fixture().await;
+    let s =
+        f.client.call::<OrganizationsSettings>(ProjectIdParams { project_id: f.project_id }).await.unwrap();
+    assert!(!s.profiles.is_empty());
+    for p in &s.profiles {
+        assert!(p.summary.contains("permission_routing"), "{}", p.summary);
+        assert!(p.summary.contains("none configured"), "no skill estimates are invented: {}", p.summary);
+    }
+    assert!(
+        f.client
+            .call::<OrganizationsSetSettings>(OrganizationsSetSettingsParams {
+                project_id: f.project_id,
+                limits: Some(json!({ "max_concurrent_sessions": 2 })),
+                estimates: None,
+                overrides: None,
+            })
+            .await
+            .is_err(),
+        "the runtime cannot run two sessions in one workspace"
+    );
+    let s = f
+        .client
+        .call::<OrganizationsSetSettings>(OrganizationsSetSettingsParams {
+            project_id: f.project_id,
+            limits: None,
+            estimates: Some(json!([{ "provider": "codex", "skills": { "coding": "strong" } }])),
+            overrides: None,
+        })
+        .await
+        .unwrap();
+    assert!(s.profiles.iter().any(|p| p.provider == "codex" && p.summary.contains("coding strong")));
+}
+
+async fn no_review_required(f: &Fixture) {
+    f.client
+        .call::<switchyard_protocol::methods::IntegrationsSetSettings>(
+            switchyard_protocol::methods::IntegrationsSetSettingsParams {
+                project_id: f.project_id,
+                require_review: false,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Core stops while a specialist works: after the restart the organization
+/// waits (nothing restarts by itself), replays change nothing, and resuming
+/// runs the interrupted work again.
+#[tokio::test]
+async fn a_restart_interrupts_the_running_turn_and_waits() {
+    let mut f = fixture().await;
+    no_review_required(&f).await;
+    // lib/ has no allow rule: the write waits for an approval across the restart.
+    let worker = json!({ "implement": [
+        { "tool": "write:lib/a.txt", "report": implementation("first", &["lib/a.txt"]) },
+        { "report": implementation("after the restart", &[]) } ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One specialist", "agents": [
+            { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["lib"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                "description": format!("Do it. {}", script(&worker)) }] })),
+        directive(json!({ "summary": "ok", "assessments": [{ "task": "code", "verdict": "accept" }] })),
+        directive(json!({ "summary": "Finished. Outstanding: none.", "done": true })),
+    ]});
+    let task = create_task(&f, format!("Restartable. {}", script(&lead))).await;
+    start(&f, task).await;
+    wait_org(&f, task, "the work turn", |o, _| o.activity.kind == "working").await;
+    // Restart while the specialist waits for the approval of its write.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while events(&f, "agent.permission_requested").await.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "the write never asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    let (o, _) = wait_org(&f, task, "a wait after the restart", |o, _| o.status == "waiting").await;
+    assert!(o.reason.unwrap().contains("Core restarted"));
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap().task_id.unwrap();
+    assert_eq!(detail(&f, code).await.assignments.len(), 1, "nothing restarted automatically");
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(org(&f, task).await.status, "waiting");
+    assert_eq!(detail(&f, code).await.assignments.len(), 1, "a replay creates nothing");
+    f.client
+        .call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task })
+        .await
+        .unwrap();
+    wait_org(&f, task, "delivery", |o, _| o.status == "done").await;
+    assert_eq!(detail(&f, code).await.assignments.len(), 2);
+}
+
+#[tokio::test]
+async fn pause_and_cancel_go_through_the_workflow() {
+    let f = fixture().await;
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "Escalate", "escalate": { "to": "user", "question": "Which language?" } })) ]});
+    let task = create_task(&f, format!("Cancel me. {}", script(&lead))).await;
+    start(&f, task).await;
+    wait_org(&f, task, "the question", |o, _| o.question.is_some()).await;
+    let w = f
+        .client
+        .call::<switchyard_protocol::methods::WorkflowsCancel>(
+            switchyard_protocol::methods::WorkflowsCancelParams {
+                task_id: task,
+                reason: Some("not needed".into()),
+            },
+        )
+        .await
+        .unwrap()
+        .workflow;
+    assert_eq!((w.definition.as_str(), w.status.as_str()), ("organization", "cancelled"));
+    let o = org(&f, task).await;
+    assert_eq!(o.status, "cancelled");
+    assert_eq!(
+        detail(&f, task).await.task.status,
+        TaskStatus::Cancelled,
+        "stopping the team cancels the task"
+    );
+}
+
+/// Stopping a team cancels the objective and its open subtasks; starting it
+/// again with its work continues in the same workspace with a new team.
+#[tokio::test]
+async fn a_stopped_team_closes_its_tasks_and_starts_again_with_its_work() {
+    let f = fixture().await;
+    // lib/ has no allow rule: the worker waits on an approval while the team is stopped.
+    let worker = json!({ "implement": [{ "tool": "write:lib/a.txt", "report": implementation("first", &["lib/a.txt"]) }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One specialist", "agents": [
+            { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["lib"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                "description": format!("Do it. {}", script(&worker)) }] })) ]});
+    let task = create_task(&f, format!("Stop me. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the work turn", |o, _| o.activity.kind == "working").await;
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap().task_id.unwrap();
+    f.client
+        .call::<switchyard_protocol::methods::WorkflowsCancel>(
+            switchyard_protocol::methods::WorkflowsCancelParams {
+                task_id: task,
+                reason: Some("start over".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail(&f, task).await.task.status, TaskStatus::Cancelled);
+    assert_eq!(detail(&f, code).await.task.status, TaskStatus::Cancelled, "the open subtask is closed too");
+    let again = f
+        .client
+        .call::<switchyard_protocol::methods::TasksStartAgain>(
+            switchyard_protocol::methods::TasksStartAgainParams {
+                task_id: task,
+                keep_work: true,
+                definition: None,
+                lead: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.start_error, None);
+    let w = again.workflow.unwrap();
+    assert_eq!(w.definition, "organization", "a team starts a team again");
+    assert_eq!(w.workspace_id, Some(o.workspace_id));
+    assert_eq!(w.continues_task_id, Some(task));
+    wait_org(&f, again.task.id, "the new team", |o, _| o.status != "pending").await;
+}
+
+/// ADR 0046: after accepted work an independent referee (not the lead's
+/// provider) checks the objective; a "drifting" verdict stops a running team
+/// for the user with the referee's reasons, and the report is on the team.
+#[tokio::test]
+async fn a_goal_check_after_accepted_work_stops_a_drifting_team() {
+    let f = fixture_with(|c| c.watchdog_interval = Duration::from_millis(100)).await;
+    let worker = json!({ "implement": [{ "tool": "write:src/greet.txt", "report": implementation("Greeting", &["src/greet.txt"]) }] });
+    let verdict = json!({ "verdict": "drifting", "summary": "The greeting is done; the extra work is not part of it.",
+        "criteria": [{ "criterion": "src/greet.txt greets", "status": "met", "evidence": "src/greet.txt" }],
+        "off_goal": ["code"] });
+    let lead = json!({
+        "supervise": [
+            directive(json!({ "summary": "One specialist", "agents": [
+                { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" }],
+                "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                    "description": format!("Do it. {}", script(&worker)) }] })),
+            directive(json!({ "summary": "ok", "assessments": [{ "task": "code", "verdict": "accept" }] })),
+            // The next supervision turn waits on an approval: the team is running when the check lands.
+            { "tool": "cmd:echo hold", "text": "```switchyard-org\n{\"summary\": \"Finished. Outstanding: none.\", \"done\": true}\n```" },
+        ],
+        "goal": { "text": format!("The work is checked.\n\n```switchyard-goal\n{verdict}\n```") },
+    });
+    let task = create_task(&f, format!("Greet. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) =
+        wait_org(&f, task, "the drifting verdict", |o, _| o.goal.is_some() && o.status == "waiting").await;
+    // The goal keeper is reported with the team: who checks, not checking now, no failure.
+    let keeper = o.goal_keeper.clone().unwrap();
+    assert!(keeper.referee.is_some() && !keeper.checking && keeper.last_error.is_none(), "{keeper:?}");
+    let goal = o.goal.unwrap();
+    assert_eq!(goal["verdict"], "drifting");
+    assert_eq!(goal["criteria"][0]["status"], "met");
+    assert!(
+        !goal["by"].as_str().unwrap().starts_with("Codex"),
+        "the referee is not the lead's provider: {goal}"
+    );
+    let reason = o.reason.unwrap();
+    assert!(
+        reason.contains("drifting from the objective") && reason.contains("\u{201c}Code\u{201d}"),
+        "{reason}"
+    );
+    let checked = events(&f, "organization.goal_checked").await;
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert_eq!(checked[0]["payload"]["verdict"], "drifting");
+    assert!(o.context.iter().any(|c| c.text.starts_with("Goal check (drifting)")));
+}
+
+/// A specialist's turn fails without a report (a usage limit, say): the step
+/// ends as failed instead of waiting for a follow-up nobody sends; the team
+/// retries it once, then its supervisor decides (here: asks the user).
+#[tokio::test]
+async fn a_failed_turn_ends_the_step_and_reaches_the_supervisor() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let worker =
+        json!({ "implement": [{ "fail": "usage limit reached" }, { "fail": "usage limit reached" }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One specialist", "agents": [
+            { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["lib"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                "description": format!("Do it. {}", script(&worker)) }] })),
+        directive(json!({ "summary": "The implementer cannot work.",
+            "escalate": { "to": "user", "question": "The implementer's agent fails every turn: switch its provider?" } })),
+    ]});
+    let task = create_task(&f, format!("Failing worker. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the lead's question after the failures", |o, _| {
+        o.status == "waiting" && o.question.is_some()
+    })
+    .await;
+    assert!(o.question.unwrap().contains("fails every turn"));
+    let ended = events(&f, "task.assignment_ended").await;
+    let failed: Vec<_> = ended
+        .iter()
+        .filter(|e| e["payload"]["outcome"].as_str().is_some_and(|s| s.contains("the turn failed")))
+        .collect();
+    assert_eq!(failed.len(), 2, "one try and one retry, each ended as failed: {ended:?}");
+    assert!(failed.iter().all(|e| e["payload"]["status"] == "failed"));
+}
+
+/// ADR 0049: a specialist whose provider reports a usage limit with its reset
+/// time is not retried into the limit and its work does not bounce to a lead
+/// on the same provider: the team waits for the reset and then continues by
+/// itself, and the task is done.
+#[tokio::test]
+async fn a_usage_limit_holds_the_team_until_the_reset_then_it_continues() {
+    let f = fixture_with(|c| c.watchdog_interval = Duration::from_millis(100)).await;
+    no_review_required(&f).await;
+    let worker = json!({ "implement": [
+        { "api_error": { "error": "rate_limit", "status": 429, "text": "You've hit your limit", "resets_in_ms": 1500 } },
+        { "tool": "write:src/greet.txt", "report": implementation("Greeting", &["src/greet.txt"]) },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One specialist", "agents": [
+            { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                "description": format!("Do it. {}", script(&worker)) }] })),
+        directive(json!({ "summary": "ok", "assessments": [{ "task": "code", "verdict": "accept" }] })),
+    ]});
+    let task = create_task(&f, format!("Limited worker. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, d) = wait_org(&f, task, "the wait for the reset", |o, _| {
+        o.status == "waiting" && o.reason.as_deref().is_some_and(|r| r.contains("continues by itself"))
+    })
+    .await;
+    assert!(o.reason.clone().unwrap().contains("reached its usage limit"), "{:?}", o.reason);
+    assert!(d.workflow.as_ref().unwrap().retry_at_ms.is_some(), "the UI sees when it continues");
+    // The team continues by itself after the reset; the work is accepted.
+    wait_org(&f, task, "the accepted work", |o, _| {
+        o.tasks.iter().any(|t| t.key == "code" && t.state == "accepted")
+    })
+    .await;
+    let ended = events(&f, "task.assignment_ended").await;
+    let failed = ended
+        .iter()
+        .filter(|e| e["payload"]["outcome"].as_str().is_some_and(|s| s.contains("the turn failed")))
+        .count();
+    assert_eq!(failed, 1, "no retry into the limit: {ended:?}");
+}
+
+/// A lead whose directives keep being refused (one agent allowed, it plans
+/// two): the team stops for the user after the repairs.
+fn refused_lead(diagnosis: &Value, then: Vec<Value>) -> Value {
+    let too_many = || {
+        directive(json!({ "summary": "Two specialists", "agents": [
+            { "key": "a", "title": "A", "kind": "specialist", "responsibility": "r", "scope": ["src"] },
+            { "key": "b", "title": "B", "kind": "specialist", "responsibility": "r", "scope": ["src"] }] }))
+    };
+    let mut supervise = vec![too_many(), too_many(), too_many(), too_many()];
+    supervise.extend(then);
+    json!({
+        "supervise": supervise,
+        "diagnose": { "text": format!("I read the journal.\n\n```switchyard-diagnosis\n{diagnosis}\n```") },
+    })
+}
+
+async fn one_agent_allowed(f: &Fixture) {
+    f.client
+        .call::<OrganizationsSetSettings>(OrganizationsSetSettingsParams {
+            project_id: f.project_id,
+            limits: Some(json!({ "max_agents": 1 })),
+            estimates: None,
+            overrides: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn diagnosis(f: &Fixture, task: Uuid) -> switchyard_protocol::methods::DiagnosisResult {
+    f.client.call::<switchyard_protocol::methods::DiagnosisGet>(TaskIdParams { task_id: task }).await.unwrap()
+}
+
+/// ADR 0050: a team that stops for the user is diagnosed by an independent
+/// agent from Core's records; a `message_lead` remedy reaches the lead by
+/// itself (as a claim, not verified context) and the team continues.
+#[tokio::test]
+async fn a_stopped_team_is_diagnosed_and_the_lead_gets_the_advice() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 0;
+    })
+    .await;
+    one_agent_allowed(&f).await;
+    no_review_required(&f).await;
+    let d = json!({ "cause": "agent", "summary": "The lead plans two specialists where one is allowed.",
+        "evidence": ["organization.directive_rejected: its limit"], "remedy": "message_lead",
+        "message": "Plan with one specialist, or finish." });
+    let lead = refused_lead(&d, vec![directive(json!({ "summary": "Nothing is needed.", "done": true }))]);
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the advice reached the lead", |o, _| {
+        o.context.iter().any(|c| c.source == "diagnostician")
+    })
+    .await;
+    let advice = o.context.iter().find(|c| c.source == "diagnostician").unwrap();
+    assert_eq!(advice.status, "claim", "a diagnosis is never verified context");
+    assert!(advice.text.contains("Plan with one specialist"), "{}", advice.text);
+    let diagnosed = events(&f, "task.diagnosed").await;
+    assert_eq!(diagnosed.len(), 1, "one diagnosis per wait: {diagnosed:?}");
+    let p = &diagnosed[0]["payload"];
+    assert_eq!(p["diagnosis"]["remedy"], "message_lead");
+    assert_eq!(p["applied"], "Handed the diagnosis to the lead.");
+    assert!(!p["by"].as_str().unwrap().is_empty());
+    // The lead continued with the advice: a fifth supervision turn ran.
+    wait_org(&f, task, "the lead's next turn", |o, _| o.usage.supervision_turns >= 5).await;
+}
+
+/// A suspected Switchyard bug: nothing is done by itself; the diagnosis,
+/// with its bug report, is shown for the current wait and only once.
+#[tokio::test]
+async fn a_suspected_switchyard_bug_is_reported_to_the_user_not_worked_around() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 0;
+    })
+    .await;
+    one_agent_allowed(&f).await;
+    let d = json!({ "cause": "switchyard", "summary": "The limit refuses a reasonable plan.",
+        "evidence": ["directive_rejected x4"], "remedy": "ask_user",
+        "message": "Raise the agent limit in the project's team settings, then Resume.",
+        "bug": { "title": "One-agent limit refuses every plan", "observed": "o", "expected": "e", "reproduce": "r" } });
+    let task = create_task(&f, format!("Small change. {}", script(&refused_lead(&d, vec![])))).await;
+    start(&f, task).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let r = loop {
+        let r = diagnosis(&f, task).await;
+        if r.diagnosis.is_some() {
+            break r;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no diagnosis: {r:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let got = r.diagnosis.unwrap();
+    assert_eq!((got.cause.as_str(), got.remedy.as_str()), ("switchyard", "ask_user"));
+    assert_eq!(got.bug.unwrap().title, "One-agent limit refuses every plan");
+    assert_eq!(got.applied, None, "nothing automatic for the user's decision");
+    assert_eq!(org(&f, task).await.status, "waiting");
+    // Not diagnosed again while the same wait lasts.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(events(&f, "task.diagnosed").await.len(), 1);
+}

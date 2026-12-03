@@ -52,6 +52,11 @@ export async function coreRequest<M extends CoreMethod>(
 export const getConnection = (): Promise<ConnectionState> => invoke<ConnectionState>("core_connection");
 export const getEnvironment = (): Promise<CoreEnvironment> => invoke<CoreEnvironment>("core_environment");
 export const reconnectNow = (): Promise<void> => invoke<void>("core_reconnect");
+/** Stops Core gracefully; nothing restarts it until {@link startCore}. */
+export const stopCore = (): Promise<void> => invoke<void>("core_stop");
+export const startCore = (): Promise<void> => invoke<void>("core_start");
+/** Stops Core and starts the executable on disk again (picks up a new build). */
+export const restartCore = (): Promise<void> => invoke<void>("core_restart");
 
 export const onConnection = (handler: (state: ConnectionState) => void): Promise<UnlistenFn> =>
   listen<ConnectionState>("core://connection", (e) => handler(e.payload));
@@ -61,3 +66,14 @@ export const onCoreEvent = (handler: (event: EventEnvelope) => void): Promise<Un
 
 export const onLive = (handler: (output: LiveOutput) => void): Promise<UnlistenFn> =>
   listen<LiveOutput>("core://live", (e) => handler(e.payload));
+
+/** Apps a workspace's worktree can be opened in (fixed list in the desktop shell). */
+export type OpenApp = "terminal" | "iterm" | "vs_code" | "phpstorm" | "finder";
+/** Opens a workspace's worktree directory in another app; the path comes from Core, not the webview. */
+export async function openWorkspace(workspaceId: string, app: OpenApp): Promise<void> {
+  try {
+    await invoke<void>("workspace_open", { workspaceId, app });
+  } catch (error) {
+    throw toCoreError(error);
+  }
+}

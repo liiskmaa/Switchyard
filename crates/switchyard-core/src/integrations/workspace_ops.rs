@@ -133,7 +133,25 @@ impl IntegrationService {
         let svc = self.clone();
         let by = actor.clone();
         self.run_op(id, OpKind::UpdateFromTarget, actor, move |op| async move {
-            svc.update_from_target_work(op, id, by).await
+            svc.update_from_target_work(op, id, by, None).await
+        })
+        .await
+    }
+
+    /// The workflow's own update during delivery: only a merge the
+    /// preparation found clean, of exactly the target commit it checked
+    /// (`expected_target`). If the target moved since, nothing is merged and
+    /// the caller refreshes; conflicts are never produced this way.
+    pub async fn update_from_target_clean(
+        &self,
+        id: Uuid,
+        actor: String,
+        expected_target: String,
+    ) -> Result<Integration, ProtocolError> {
+        let svc = self.clone();
+        let by = actor.clone();
+        self.run_op(id, OpKind::UpdateFromTarget, actor, move |op| async move {
+            svc.update_from_target_work(op, id, by, Some(expected_target)).await
         })
         .await
     }
@@ -143,6 +161,7 @@ impl IntegrationService {
         op: Op,
         id: Uuid,
         actor: String,
+        clean_at: Option<String>,
     ) -> Result<Integration, ProtocolError> {
         let i = self.prepare(id).await?;
         if !matches!(
@@ -159,6 +178,13 @@ impl IntegrationService {
         if facts.uncommitted_changes {
             return Err(invalid_state("commit the workspace's changes before updating it from the target"));
         }
+        if let Some(expected) = &clean_at
+            && (!matches!(facts.merge, MergeFact::Clean) || &i.target_commit != expected)
+        {
+            return Err(invalid_state(
+                "the preparation no longer shows a clean update of that target commit",
+            ));
+        }
         let lock = self.inner.workspaces.repo_lock(i.project_id);
         let repo = lock.lock().await;
         // The target as it is now (re-read under the lock).
@@ -167,6 +193,11 @@ impl IntegrationService {
         let target = git.branch_tip(&root, &i.target_branch).await.map_err(git_err)?.ok_or_else(|| {
             invalid_state(format!("the target branch {} no longer exists", i.target_branch))
         })?;
+        if let Some(expected) = &clean_at
+            && &target != expected
+        {
+            return Err(invalid_state("the target branch moved since the clean merge was checked"));
+        }
         let w = self.begin_workspace_step(op, i.workspace_id).await?;
         // Re-checked now that no session can attach: nothing uncommitted, nothing in progress.
         let clean = async {

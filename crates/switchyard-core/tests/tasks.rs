@@ -118,6 +118,7 @@ async fn assign(f: &Fixture, task: Uuid, role: Role, provider: &str) -> Uuid {
             provider: provider.into(),
             workspace_id: f.workspace_id,
             start: true,
+            model: None,
         })
         .await
         .unwrap()
@@ -260,6 +261,30 @@ async fn dependencies_block_tasks_and_cycles_are_refused() {
 /// Claude investigates, Codex implements (the operator approves its patch),
 /// Claude reviews and asks for changes, Codex fixes them in the same thread,
 /// Claude approves, the operator completes, and the dependent task becomes ready.
+/// A whole project prompt fits in a task description and reaches the agent
+/// intact (the old 20 000-byte bound refused it).
+#[tokio::test]
+async fn a_whole_project_prompt_is_a_valid_description() {
+    let f = fixture().await;
+    let spec = json!({ "investigate": { "report": { "type": "findings", "summary": "Read it all." } } });
+    // ~400 KB with multi-byte text, plus the fakes' scenario marker.
+    let prompt = format!("{}\n{}", "Projekti nõuded: kõik ekraanid ja voogud. ".repeat(9_000), script(spec));
+    assert!(prompt.len() > 300_000);
+    let task =
+        f.client.call::<TasksCreate>(create_params(&f, "Build the project", &prompt)).await.unwrap().task;
+    assert_eq!(task.description.as_deref(), Some(prompt.as_str()));
+
+    assign(&f, task.id, Role::Investigate, "claude_code").await;
+    let d = wait_status(&f, task.id, TaskStatus::AwaitingReview).await;
+    let ctx = d.assignments[0].context.as_ref().unwrap();
+    assert_eq!(ctx["description"].as_str(), Some(prompt.as_str()));
+
+    // Over the bound is still refused, by name.
+    let huge = "x".repeat(1024 * 1024 + 1);
+    let err = f.client.call::<TasksCreate>(create_params(&f, "Too long", &huge)).await.unwrap_err();
+    assert!(format!("{err:?}").contains("description exceeds 1 MiB"), "{err:?}");
+}
+
 #[tokio::test]
 async fn investigate_implement_review_loop_across_providers() {
     let f = fixture().await;
@@ -295,7 +320,8 @@ async fn investigate_implement_review_loop_across_providers() {
     let a = d.assignments.iter().find(|a| a.id == inv).unwrap();
     assert_eq!(a.status, AssignmentStatus::Reported);
     let ctx = a.context.as_ref().unwrap();
-    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(1), Some("investigate")));
+    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(6), Some("investigate")));
+    assert!(ctx.get("project_instructions").is_none(), "the test repository has no CLAUDE.md or AGENTS.md");
     assert!(d.messages.iter().any(|m| m.kind == MessageKind::Findings && m.sender == "agent"));
     assert_eq!(d.findings.len(), 1);
 
@@ -565,6 +591,7 @@ async fn assignments_recover_after_a_core_restart() {
             provider: "claude_code".into(),
             workspace_id: other_ws,
             start: true,
+            model: None,
         })
         .await
         .unwrap()
@@ -611,6 +638,7 @@ async fn one_task_per_workspace_and_cancel_frees_it() {
             provider: "codex".into(),
             workspace_id: f.workspace_id,
             start: true,
+            model: None,
         })
         .await
         .unwrap_err();
@@ -623,9 +651,10 @@ async fn one_task_per_workspace_and_cancel_frees_it() {
         .call::<TasksAssign>(TasksAssignParams {
             task_id: second.id,
             role: Role::Implement,
-            provider: "gemini".into(),
+            provider: "copilot".into(),
             workspace_id: f.workspace_id,
             start: true,
+            model: None,
         })
         .await
         .unwrap_err();
@@ -720,6 +749,7 @@ async fn an_operator_resumed_session_is_never_stopped_by_a_new_assignment() {
             provider: "claude_code".into(),
             workspace_id: f.workspace_id,
             start: true,
+            model: None,
         })
         .await
         .unwrap_err();
@@ -749,6 +779,7 @@ async fn a_concurrent_second_start_never_fails_the_running_assignment() {
             provider: "claude_code".into(),
             workspace_id: f.workspace_id,
             start: false,
+            model: None,
         })
         .await
         .unwrap()

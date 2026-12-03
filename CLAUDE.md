@@ -26,6 +26,62 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   validation rules; `crates/switchyard-git/src/integrate.rs`, `crates/switchyard-core/src/integrations/`,
   `migrations/0006_integrations.sql`, `migrations/0007_integration_operations.sql`,
   `apps/desktop/src/features/integrations`). See `docs/architecture/integrations.md` and ADRs 0028–0032.
+- Milestone 8.1: workflow orchestration (`crates/switchyard-tasks/src/workflow.rs` is the pure
+  `engineering@1` decision function; `crates/switchyard-core/src/tasks/workflow.rs` the driver;
+  `crates/switchyard-agents/src/models.rs` + `codex/models.rs` the model choices of the installed CLIs;
+  `migrations/0008_workflows.sql`; `apps/desktop/src/features/workflows`). See
+  `docs/architecture/workflows.md` and ADR 0033.
+- Milestone 8.3: agent organizations (`crates/switchyard-tasks/src/organization/` is the pure
+  `organization@1` decision function, directive parser and prompt renderer;
+  `crates/switchyard-agents/src/profiles.rs` capability profiles and selection;
+  `crates/switchyard-core/src/tasks/organization.rs` the driver; `migrations/0010_organizations.sql`;
+  `apps/desktop/src/features/workflows/OrganizationPanel.tsx`). See `docs/architecture/organizations.md`
+  and ADRs 0035–0036.
+- engineering@2 (ADRs 0037–0040): per-project auto mode (`switchyard-policy`, `PolicyService::set_auto_mode`,
+  `migrations/0011_policy_auto_mode.sql`); review findings and failed tests go to reasoning (`triage` reports, no
+  correction role); Core's test gate before every review (`crates/switchyard-core/src/tasks/tests.rs`,
+  `migrations/0012_workflow_tests.sql`); reasoning's plan of 2–8 subtasks runs in turn (`s<n>/` step keys); the task
+  page's flow display (`apps/desktop/src/features/workflows/flow.ts`, `TaskFlow.tsx`); Core start/stop/restart from
+  Settings (`apps/desktop/src-tauri/src/commands.rs`: `core_stop`, `core_start`, `core_restart`).
+- ADR 0043: context v4 `investigation` (report + `files_read` from the journal) for coding and review;
+  step-through mode (`WorkflowState.step_through`, `workflows.set_step_through`, `workflows.preview_next`
+  built by `tasks/assign.rs::build_context`, the same code that starts a step).
+- Stuck-work watchdog (ADR 0045): pure `crates/switchyard-tasks/src/watchdog.rs` (`check`, `Limits`), Core loop
+  `crates/switchyard-core/src/tasks/watchdog.rs` (`watchdog.list`, `task.stuck_changed`), team input
+  `organization::Input::Nudge`, UI `features/workflows/StuckCard.tsx`. Its only automatic remedies: end an orphaned
+  workflow step, hand a bouncing team to its lead (never a spent limit: `limit_reached`), stop a team idle for
+  48 h (`idle_team`, `Limits::idle_team_ms`; the user's own Stop, workspace and branch kept); never delete
+  anything, stop a session otherwise or approve anything.
+- Gemini CLI over ACP (ADR 0044): `crates/switchyard-agents/src/acp/` (pure `protocol.rs`, `launch.rs` with the admin
+  policy, `classify.rs`, `models.rs`), provider `gemini`, `migrations/0014_gemini_provider.sql` (the runner's
+  `-- switchyard: foreign_keys=off` marker for table rebuilds), `src/bin/fake_gemini.rs`. See
+  `docs/architecture/acp-integration.md`.
+- Goal observer (ADR 0046): scope guard and loop guard in the pure `organization` (`continues`, `proposed`,
+  `max_task_turns`, `max_turns_without_progress`, `organizations.decide_scope`); the independent goal check
+  (pure `crates/switchyard-tasks/src/organization/goal.rs`, Core `crates/switchyard-core/src/tasks/goal.rs`, started
+  from the watchdog loop, fresh read-only session on another provider, `Input::GoalChecked`,
+  `organization.goal_checked`); UI `features/workflows/GoalPanel.tsx`. A verdict only nudges the lead or stops
+  the team for the user; it never completes, approves or cancels anything.
+- Start again (ADR 0047): `workflows.cancel` cancels the task and a team's open subtasks
+  (`tasks/again.rs::close_ended`); `tasks.start_again` makes a new task, by default in the old workspace; the link
+  between them is derived from workflows sharing a workspace (`continues_task_id`/`continued_by_task_id`). UI
+  `features/workflows/StartAgain.tsx`.
+- Provider limits and errors (ADR 0049): adapters classify failed turns from the CLIs' typed fields
+  (`switchyard-agents/src/failure.rs`, Claude `rate_limit_event`/`error`/`api_error_status`, Codex
+  `codexErrorInfo` + `account/rateLimits/updated`, Gemini 429) into `failure` on `agent.turn_completed`
+  (`switchyard_events::failure`); `tasks/setbacks.rs` reads it from the journal into a pure `Setback`
+  (`switchyard-tasks/src/setback.rs`); a workflow step (`Input::ProviderFailed`/`RetryDue`) or team
+  (`Outage::until_ms`, `resume_at_ms`, `Tick`) waits for the reset and continues by itself (at most
+  `MAX_AUTO_RETRIES`); auth/billing/model wait for the user. Fake Claude: `{"api_error": {...}}` steps.
+- Diagnostician (ADR 0050): pure `crates/switchyard-tasks/src/diagnosis.rs` (`due`, `signature`, `render_prompt`,
+  `parse`, `automatic`), Core `crates/switchyard-core/src/tasks/diagnose.rs` (started from the watchdog loop, fresh
+  read-only side session on another provider via `goal.rs::side_turn`), `task.diagnosed`, `diagnosis.get`,
+  `organization::Input::Advise` (a claim by `diagnostician`), UI `features/workflows/DiagnosisCard.tsx`. Its only
+  automatic remedies: Resume (at most 2 per task) and the diagnosis handed to a team's lead; once per distinct wait.
+  A suspected Switchyard bug gets a bug report; never work around or patch Switchyard at runtime from it.
+- Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
+  `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
+  `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.
 
 The verified Claude CLI behaviour is in `docs/architecture/agent-integration.md`, the verified Codex
 app-server behaviour (0.166.0) in `docs/architecture/codex-integration.md`, and the contract in
@@ -51,6 +107,14 @@ cargo test -p switchyard-git --test worktrees           # git worktree operation
 cargo test -p switchyard-core --test codex              # Codex sessions via the fake app-server
 cargo test -p switchyard-core --test tasks              # tasks via both fakes ([fake:report:HEX] scenarios)
 cargo test -p switchyard-core --test integrations       # integration: inspection, validation, approval, operations, recovery
+cargo test -p switchyard-core --test workflows          # engineering@1 workflow via both fakes (models, limits, restarts)
+cargo test -p switchyard-core --test delivery           # M8.2: workflow → M7 integration → delivered (commit, validation, approval)
+cargo test -p switchyard-core --test organizations      # M8.3: dynamic organization via both fakes (supervision, interruption, limits, restart)
+cargo test -p switchyard-core --test supervisor         # ADR 0041: task supervisor answers, routes, follow-ups via the fakes
+cargo test -p switchyard-core --test watchdog           # ADR 0045: stuck-work watchdog with short limits
+cargo test -p switchyard-core --test team_faults -- --test-threads=4   # team failure matrix: every step × every fault
+cargo test -p switchyard-core --test gemini             # ADR 0044: Gemini over ACP via the fake (asks, answers, cancel, resume)
+SWITCHYARD_REAL_GEMINI=1 cargo test -p switchyard-core --test real_gemini -- --ignored   # real Gemini CLI 0.70.0, API key
 cargo test -p switchyard-git --test integrate           # Git integration primitives on temp repos
 SWITCHYARD_REAL_CLAUDE=1 cargo test -p switchyard-core --test real_claude -- --ignored   # real CLI, paid
 SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_codex -- --ignored     # real CLI, paid
@@ -145,6 +209,12 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
     transaction) and are followed by `AgentService::reevaluate_pending`, which may only deny.
   - Human decisions never create rules. Policies are not a sandbox: never word UI or docs as if
     they were.
+  - Auto mode (ADR 0037, ADR 0042) is per project, read by Core inside the evaluating transaction
+    (never from a caller), and only replaces the `ask` default for file changes and shell (review
+    sessions' shell and background commands included); rules and the path/.git/unknown-field caps
+    still apply, and `release_action` (commit, push, publish, deploy) always asks unless an
+    exact-command rule decides. Review sessions' file changes stay denied. Changes go through `PolicyService::set_auto_mode`
+    (setting + history row on the global policy revision + `policy.settings_changed`).
   - When CLI behaviour changes, re-record fixtures in `crates/switchyard-agents/tests/fixtures/`
     (sanitized; see its README) and keep `src/bin/fake_claude.rs` / `src/bin/fake_codex.rs` in sync.
     Integration tests never run the real CLIs: `tests/common` points both at the fakes and its
@@ -185,6 +255,64 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
     transaction (`integration.settings_changed`, `integration.validation_command_changed`).
   - Record the merge commit before moving the target (`integrating`); recovery settles from the
     target branch tip.
+- **Workflows.**
+  - Workflow decisions stay pure (`switchyard_tasks::workflow::decide`). The driver commits the new
+    state, its `workflow.*` events, `last_event_seq` and the next step's assignment in one
+    transaction, and only then starts the session. Never start a workflow step any other way.
+  - A workflow or team step whose turn fails without a report (a usage limit, an API error) ends as
+    failed, like a session that ended early (`reactor.rs::on_turn`); only an operator's own
+    assignment waits for a follow-up message.
+  - Workflow assignments use `create_assignment`/`start_assignment` like the operator's, with a
+    unique `step_key`; never bypass them. A Core restart makes a running step `interrupted` (wait);
+    never restart agents automatically.
+  - Delivery (M8.2, ADR 0034) goes only through `IntegrationService` (create/refresh/validate);
+    the delivery state is derived from the integration record (`delivery_fact`), never stored twice.
+    The workflow never commits (except the clean update from a moved target inside the workspace,
+    `update_from_target_clean`, ADR 0034 addendum: exactly the checked target commit, once per target
+    commit, never on conflicts), never approves an integration, never runs `ask`/`deny` commands,
+    never pushes; it completes the task only after M7 reports `integrated`. A review carries over only
+    to the reviewed tree plus clean merges of the target's own commits (`is_tree_plus_clean_merges`).
+  - Claude runs with `--restricted`, which also skips every CLAUDE.md (verified 2.1.334): the project's
+    instruction files reach agents only through the context (`project_instructions`, v6) and the
+    supervisor prompt. Never drop `--restricted` to get them loaded.
+  - Models are passed to the CLI exactly; choices come only from the installed CLI
+    (`agents.models`). Never add a model list to Switchyard, never substitute a model.
+  - engineering@2 flags live in the stored state (`review_triage`, `test_gate`, set at start); never change the
+    routing of a workflow started under the old rules. Reasoning's `triage` report and the plan are claims that only
+    route work; they never approve, complete or create tasks outside the workflow's own plan (ADR 0040).
+  - The test gate runs only commands the implementer's report names, each through `evaluate_command` (the
+    validation policy path), never through a shell; `ask` needs the operator's resume; results and the decision are
+    one transaction. Never let a review session run tests (it must stay read-only).
+- **Gemini (ACP).** Every Gemini action must ask Switchyard: keep the admin policy's shell rule with its
+  `argsPattern` (Gemini's "known safe command" heuristic turns a pattern-less ask into allow), stop the session on a
+  policy load error, accept only the `default` session mode, offer no fs/terminal capability, answer only
+  `allow_once` or reject. The API key is passed to the process only; never log or store it. Re-verify against a
+  new CLI version before raising `acp::TESTED_VERSION`.
+- **Task supervisor.** A read-only session in its own workspace (never the task's). Its
+  `switchyard-supervisor` block only requests a route; Core sends an instruction to the working
+  agent of the same role (`tasks.note`), refuses other routes while an agent works, and otherwise
+  applies `Input::Directed` through the workflow driver. Delivered tasks get a follow-up task. Never
+  push, deploy, merge, approve or answer a permission request from it.
+- **Organizations.**
+  - Decisions stay pure (`switchyard_tasks::organization::decide`); `decide_in_tx` commits state,
+    `organization.*` events, subtasks (proposal path, decided by `organization:<key>`), closed subtasks
+    and context in one transaction before anything starts. Never act on a directive Core has not
+    validated against the organization and its limits.
+  - Supervisors run their own read-only sessions (not assignments); specialists use ordinary M6
+    assignments (`origin: workflow`, step key `org:<task>#n`). One session at a time per organization.
+  - Evidence for supervisors comes from Git and Core's records (`evidence`), never from reports alone.
+    Only Core and the user write `verified` context.
+  - Instructions reach the next turn's context; never claim a running turn was redirected. Core may
+    interrupt a turn that leaves its scope; it never answers a permission request on that path.
+  - No built-in skill estimates: selection uses verified capabilities and the user's estimates only.
+  - The objective completes only through M7 delivery; the lead's "done" passes the review gate first.
+  - A failed supervision turn (no directive) is `Input::SupervisionFailed`, never a rejected directive.
+  - A specialist turn that failed before reporting is `WorkerOutcome::TurnFailed`: never a loop-guard turn; a repeat
+    marks its provider out (`OrgState::unavailable`), which blocks new work and selection on it for an hour.
+  - Every user-facing "do X" in a wait reason must name an action the app has (Resume, message the lead
+    `organizations.instruct`, answer, stop the team).
+  - Every stall seen in real use gets a case in `tests/team_faults.rs` (step × fault, adaptive fake lead
+    `fake_support/auto_lead.rs`) before it is fixed.
 - Text edits made with ad-hoc scripts can silently no-op after `cargo fmt` reflows code. Verify
   behaviour-only edits (guards, checks) with a test.
 

@@ -33,8 +33,9 @@ capabilities}`. Background: [agent-integration.md](../architecture/agent-integra
 | `DecisionSource` | `operator`, `timeout`, `agent_cancelled`, `agent_exited`, `core_shutdown`, `core_restart` |
 | `PermissionDecision` | `Allow` (original input) \| `Deny { message }` |
 
-Claude Code: everything is supported except `steer_running_turn` (unsupported, verified) and
-`usage_tokens` (unknown: reported by the CLI, not surfaced). Codex: `denial_reason_to_agent`,
+Claude Code: everything is supported except `steer_running_turn` (unsupported, verified);
+`usage_tokens` comes per turn from `model_usage_since_last_result` (input counts cache reads and
+writes, `cached_input_tokens` the cache reads). Codex: `denial_reason_to_agent`,
 `caller_assigned_session_id`, `cost` and `file_read_tool` are unsupported, `steer_running_turn` is
 unknown (Codex has `turn/steer`; Switchyard does not use it), the rest are supported. See
 [codex-integration.md](../architecture/codex-integration.md).
@@ -44,7 +45,7 @@ unknown (Codex has `turn/steer`; Switchyard does not use it), the rest are suppo
 | Output | Meaning | Durable? |
 |--------|---------|----------|
 | `Event(Ready { native_session_id, model, cwd, tools })` | Handshake. Emitted once per process. | yes, as `agent.ready` |
-| `Event(Message { text, truncated })` | A complete assistant message (at most 8 KB). | yes, as `agent.message` |
+| `Event(Message { text, truncated })` | A complete assistant message (at most 64 KB, `MAX_DURABLE_MESSAGE`). | yes, as `agent.message` |
 | `Event(ToolStarted { tool_use_id, tool_name, input })` | The agent issued a tool call. This records intent, not effect. | yes |
 | `Event(ToolFinished { outcome: Succeeded \| Failed \| Rejected, output })` | The tool result. `Rejected` means the tool never ran (denied, cancelled or interrupted). | yes |
 | `Event(TurnFinished { success, interrupted, reason, duration_ms, cost_usd, turn_cost_usd, usage, … })` | End of a turn. `cost_usd` is the session's running total; `turn_cost_usd` is this turn's cost, `None` when unreported; `usage` is this turn's token counts, when reported. | yes |

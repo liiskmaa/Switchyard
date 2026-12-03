@@ -7,16 +7,23 @@
 //! * [`process`] — supervised child processes: controlled environment, no
 //!   shell, bounded line reading, graceful-then-forced termination.
 //! * [`session`] — the provider-neutral handle Core uses to drive any adapter.
+//! * [`models`] — the model choices each installed CLI offers, and their validation.
+//! * [`profiles`] — provider/model capability profiles and capability-aware selection.
 //! * [`claude`] — the Claude Code adapter. Claude's wire protocol types are
 //!   private to that module; nothing outside it sees raw Claude JSON.
 //! * [`codex`] — the OpenAI Codex adapter (app-server JSON-RPC), likewise
 //!   self-contained.
+//! * [`acp`] — the Agent Client Protocol adapter (Gemini CLI first).
 
+pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod event;
+pub mod failure;
 pub mod model;
+pub mod models;
 pub mod process;
+pub mod profiles;
 pub mod session;
 
 pub use event::{AdapterOutput, AgentEvent, LiveChunk, LiveKind, PermissionRequest, TokenUsage, ToolOutcome};
@@ -24,6 +31,7 @@ pub use model::{
     AgentProvider, ApprovalStatus, Capabilities, DecisionSource, PermissionDecision, SessionAccess,
     SessionState, StateError, Support,
 };
+pub use models::{ModelCatalog, ModelOption};
 pub use session::{AgentSession, ExitReport, SessionError, SessionUpdate};
 
 /// Classifies a permission request with the adapter that produced it.
@@ -31,6 +39,7 @@ pub fn classify(provider: AgentProvider, request: &PermissionRequest) -> switchy
     match provider {
         AgentProvider::ClaudeCode => claude::classify(request),
         AgentProvider::Codex => codex::classify(request),
+        AgentProvider::Gemini => acp::classify(request),
     }
 }
 
@@ -39,6 +48,7 @@ pub fn capabilities(provider: AgentProvider) -> Capabilities {
     match provider {
         AgentProvider::ClaudeCode => claude::capabilities(),
         AgentProvider::Codex => codex::capabilities(),
+        AgentProvider::Gemini => acp::capabilities(),
     }
 }
 
@@ -47,6 +57,7 @@ pub fn display_name(provider: AgentProvider) -> &'static str {
     match provider {
         AgentProvider::ClaudeCode => "Claude Code",
         AgentProvider::Codex => "Codex",
+        AgentProvider::Gemini => "Gemini",
     }
 }
 
@@ -55,5 +66,6 @@ pub fn tested_version(provider: AgentProvider) -> &'static str {
     match provider {
         AgentProvider::ClaudeCode => claude::TESTED_VERSION,
         AgentProvider::Codex => codex::TESTED_VERSION,
+        AgentProvider::Gemini => acp::TESTED_VERSION,
     }
 }

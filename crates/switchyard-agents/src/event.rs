@@ -2,10 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use switchyard_events::{FailureKind, ProviderFailure};
 
 /// Upper bound for text kept in a durable event (assistant message, tool
 /// output summary). Longer content is truncated and flagged.
 pub const MAX_DURABLE_TEXT: usize = 8 * 1024;
+/// Upper bound for an agent's own text (an assistant message, a turn's
+/// result) kept in a durable event. Supervisors' directives and workers'
+/// reports are parsed from it, so it must hold a whole plan for a large
+/// objective, well above `MAX_DIRECTIVE_BYTES` / `MAX_REPORT_BYTES`.
+pub const MAX_DURABLE_MESSAGE: usize = 64 * 1024;
 /// Upper bound for serialized tool input kept in a durable event.
 pub const MAX_DURABLE_INPUT: usize = 16 * 1024;
 
@@ -101,6 +107,9 @@ pub enum AgentEvent {
         usage: Option<TokenUsage>,
         num_turns: Option<u64>,
         result_text: Option<String>,
+        /// Why the turn failed, classified from the CLI's typed error fields
+        /// (ADR 0049). `None` when it did not fail or was interrupted.
+        failure: Option<ProviderFailure>,
     },
     /// The agent acknowledged an interrupt request.
     InterruptAcknowledged,

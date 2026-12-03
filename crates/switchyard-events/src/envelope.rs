@@ -90,6 +90,10 @@ pub enum DomainEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<serde_json::Value>,
         result: Option<String>,
+        /// Why a failed turn failed, as the provider reported it (ADR 0049).
+        /// Absent for turns that did not fail and from events journaled before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<crate::TurnFailure>,
     },
     #[serde(rename = "agent.permission_requested")]
     AgentPermissionRequested {
@@ -171,6 +175,10 @@ pub enum DomainEvent {
         description: String,
         conditions: serde_json::Value,
     },
+    /// A project's policy settings changed (ADR 0037); context carries the
+    /// project.
+    #[serde(rename = "policy.settings_changed")]
+    PolicySettingsChanged { auto_mode: bool, revision: u32, policy_revision: i64 },
 
     // --- workspaces (context carries project_id and workspace_id) ----------
     /// A workspace record was created; provisioning of its worktree begins.
@@ -231,7 +239,18 @@ pub enum DomainEvent {
     TaskDependencyRemoved { depends_on: Uuid },
     /// The operator assigned a role on the task to an agent provider.
     #[serde(rename = "task.assigned")]
-    TaskAssigned { assignment_id: Uuid, role: String, provider: String, workspace_id: Uuid },
+    TaskAssigned {
+        assignment_id: Uuid,
+        role: String,
+        provider: String,
+        workspace_id: Uuid,
+        /// The model asked for (`None` = the CLI's default). M8.1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// The workflow step, for assignments the workflow created. M8.1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_key: Option<String>,
+    },
     /// The assignment's session was started (or resumed) and given the context.
     #[serde(rename = "task.assignment_started")]
     TaskAssignmentStarted {
@@ -393,6 +412,159 @@ pub enum DomainEvent {
         after: Option<Value>,
         changed_by: String,
     },
+    /// A task's workflow started (M8.1, ADR 0033). `bindings`: the effective
+    /// provider and model per role, snapshotted now.
+    #[serde(rename = "workflow.started")]
+    WorkflowStarted {
+        definition: String,
+        version: u32,
+        workspace_id: Option<Uuid>,
+        bindings: Value,
+        started_by: String,
+    },
+    /// The workflow created the assignment of its next step.
+    #[serde(rename = "workflow.stage_changed")]
+    WorkflowStageChanged {
+        stage: String,
+        step_key: String,
+        assignment_id: Uuid,
+        role: String,
+        provider: String,
+        model: Option<String>,
+    },
+    /// The workflow stopped for a human; `reason` says why.
+    #[serde(rename = "workflow.waiting")]
+    WorkflowWaiting { step_key: Option<String>, reason: String },
+    #[serde(rename = "workflow.paused")]
+    WorkflowPaused { by: String },
+    #[serde(rename = "workflow.resumed")]
+    WorkflowResumed { by: String },
+    /// The review approved: ready for human-approved delivery.
+    #[serde(rename = "workflow.completed")]
+    WorkflowCompleted { reason: String },
+    /// Delivery progressed (M8.2): `phase` as in `WorkflowInfo.delivery`.
+    #[serde(rename = "workflow.delivery_changed")]
+    WorkflowDeliveryChanged { phase: String, reason: String, integration_id: Option<Uuid> },
+    /// The test gate progressed (ADR 0039): `phase` is `running`, `passed`,
+    /// `failed` or `needs_authorization`.
+    #[serde(rename = "workflow.tests_changed")]
+    WorkflowTestsChanged { phase: String, reason: String, step_key: Option<String> },
+    /// Reasoning split the task; the workflow runs these subtasks in order (ADR 0040).
+    #[serde(rename = "workflow.planned")]
+    WorkflowPlanned { subtasks: Vec<String> },
+    /// A subtask's review approved (ADR 0040).
+    #[serde(rename = "workflow.subtask_completed")]
+    WorkflowSubtaskCompleted { number: u32, title: String },
+    /// The approved integration landed on the target branch (M8.2).
+    #[serde(rename = "workflow.delivered")]
+    WorkflowDelivered { reason: String, integration_id: Option<Uuid> },
+    #[serde(rename = "workflow.failed")]
+    WorkflowFailed { reason: String },
+    /// The operator, through the task's supervisor, sent the work to `to`
+    /// (`reasoning`, `coding`, `review` or `tests`; ADR 0041).
+    #[serde(rename = "workflow.directed")]
+    WorkflowDirected { to: String, by: String },
+    /// The watchdog's finding for the task changed (ADR 0045): what is stuck
+    /// now (`code`, `title`), or nothing (`None`), and what Switchyard did.
+    #[serde(rename = "task.stuck_changed")]
+    TaskStuckChanged { code: Option<String>, title: Option<String>, remedy: Option<String> },
+    /// The diagnostician (ADR 0050) looked at why the work waits: the wait's
+    /// `signature`, its answer (a claim: cause, summary, evidence, remedy,
+    /// message, bug report), who answered, and what Switchyard did by itself.
+    #[serde(rename = "task.diagnosed")]
+    TaskDiagnosed { signature: String, diagnosis: Value, by: String, applied: Option<String> },
+    /// Step-through mode turned on or off (ADR 0043).
+    #[serde(rename = "workflow.step_through_changed")]
+    WorkflowStepThroughChanged { on: bool, by: String },
+    /// The operator asked the task's supervisor something (ADR 0041).
+    #[serde(rename = "supervisor.asked")]
+    SupervisorAsked { message_id: Uuid, by: String },
+    /// The supervisor answered (or Core recorded why it could not);
+    /// `route` and `outcome` say where the work went.
+    #[serde(rename = "supervisor.answered")]
+    SupervisorAnswered {
+        message_id: Uuid,
+        route: Option<String>,
+        outcome: Option<String>,
+        follow_up_task_id: Option<Uuid>,
+    },
+    #[serde(rename = "workflow.cancelled")]
+    WorkflowCancelled { reason: String },
+    /// The operator changed the project's role bindings.
+    #[serde(rename = "workflow.settings_changed")]
+    WorkflowSettingsChanged {
+        project_id: Uuid,
+        before: Option<Value>,
+        after: Value,
+        revision: i64,
+        changed_by: String,
+    },
+
+    // --- agent organizations (M8.3, ADRs 0035–0036; context carries the
+    // objective's task_id) ---------------------------------------------------
+    /// An organization was created for the objective, with its lead supervisor.
+    #[serde(rename = "organization.started")]
+    OrganizationStarted { lead: Value, limits: Value, workspace_id: Uuid, started_by: String },
+    /// A supervisor added an agent (or Core added the lead).
+    #[serde(rename = "organization.agent_added")]
+    OrganizationAgentAdded {
+        agent_id: Uuid,
+        key: String,
+        title: String,
+        kind: String,
+        reports_to: Option<String>,
+        provider: String,
+        model: Option<String>,
+        /// Why this provider/model (Core's capability-aware selection).
+        selection: String,
+        added_by: String,
+    },
+    /// A supervisor delegated work: an organization task backed by an M6 task.
+    #[serde(rename = "organization.task_delegated")]
+    OrganizationTaskDelegated {
+        key: String,
+        subtask_id: Uuid,
+        title: String,
+        work: String,
+        owner: String,
+        parent: Option<String>,
+        delegated_by: String,
+    },
+    /// A supervision turn began: `items` is what the supervisor was asked to look at.
+    #[serde(rename = "organization.supervision_started")]
+    OrganizationSupervisionStarted { supervisor: String, key: String, items: Vec<String> },
+    /// A work turn began. `instructions` were put into the turn's task context
+    /// (delivered when the turn starts; never injected into a running turn).
+    #[serde(rename = "organization.work_started")]
+    OrganizationWorkStarted { key: String, agent: String, instructions: Vec<String> },
+    /// A supervisor assessed reported work: accept, correct, reassign or cancel.
+    #[serde(rename = "organization.assessed")]
+    OrganizationAssessed { key: String, verdict: String, by: String, instructions: Option<String> },
+    /// Core observed something during a work turn (and interrupted it), or in
+    /// the verified changes after it.
+    #[serde(rename = "organization.observed")]
+    OrganizationObserved { key: String, text: String, interrupted: bool },
+    /// The independent goal check judged the team (ADR 0046): `done`,
+    /// `on_track`, `drifting` or `looping`.
+    #[serde(rename = "organization.goal_checked")]
+    OrganizationGoalChecked { verdict: String, summary: String },
+    /// The lead proposed work outside the agreed scope; it waits for the user (ADR 0046).
+    #[serde(rename = "organization.scope_proposed")]
+    OrganizationScopeProposed { key: String, title: String },
+    #[serde(rename = "organization.escalated")]
+    OrganizationEscalated { by: String, to: String, question: String },
+    /// A supervisor's directive did not fit the organization or its limits; nothing changed.
+    #[serde(rename = "organization.directive_rejected")]
+    OrganizationDirectiveRejected { by: String, error: String },
+    /// Entries `from_seq..=to_seq` were added to the shared context.
+    #[serde(rename = "organization.context_added")]
+    OrganizationContextAdded { from_seq: i64, to_seq: i64 },
+    /// `running`, `waiting`, `paused`, `done` or `cancelled`, and why.
+    #[serde(rename = "organization.status_changed")]
+    OrganizationStatusChanged { status: String, reason: Option<String> },
+    /// The project's organization settings (limits, estimates, overrides) changed.
+    #[serde(rename = "organization.settings_changed")]
+    OrganizationSettingsChanged { project_id: Uuid, before: Option<Value>, after: Value, revision: i64 },
 }
 
 /// One observed filesystem change, relative to the workspace root.
@@ -426,6 +598,7 @@ impl DomainEvent {
             Self::AgentPermissionResolved { .. } => "agent.permission_resolved",
             Self::AgentPermissionEvaluated { .. } => "agent.permission_evaluated",
             Self::PolicyRuleChanged { .. } => "policy.rule_changed",
+            Self::PolicySettingsChanged { .. } => "policy.settings_changed",
             Self::AgentInterrupted {} => "agent.interrupted",
             Self::AgentSessionResumed { .. } => "agent.session_resumed",
             Self::AgentWarning { .. } => "agent.warning",
@@ -462,6 +635,40 @@ impl DomainEvent {
             Self::IntegrationOperationFinished { .. } => "integration.operation_finished",
             Self::IntegrationSettingsChanged { .. } => "integration.settings_changed",
             Self::IntegrationValidationCommandChanged { .. } => "integration.validation_command_changed",
+            Self::WorkflowStarted { .. } => "workflow.started",
+            Self::WorkflowStageChanged { .. } => "workflow.stage_changed",
+            Self::WorkflowWaiting { .. } => "workflow.waiting",
+            Self::WorkflowPaused { .. } => "workflow.paused",
+            Self::WorkflowResumed { .. } => "workflow.resumed",
+            Self::WorkflowCompleted { .. } => "workflow.completed",
+            Self::WorkflowDeliveryChanged { .. } => "workflow.delivery_changed",
+            Self::WorkflowTestsChanged { .. } => "workflow.tests_changed",
+            Self::WorkflowPlanned { .. } => "workflow.planned",
+            Self::WorkflowSubtaskCompleted { .. } => "workflow.subtask_completed",
+            Self::WorkflowDelivered { .. } => "workflow.delivered",
+            Self::WorkflowFailed { .. } => "workflow.failed",
+            Self::WorkflowDirected { .. } => "workflow.directed",
+            Self::WorkflowStepThroughChanged { .. } => "workflow.step_through_changed",
+            Self::TaskStuckChanged { .. } => "task.stuck_changed",
+            Self::TaskDiagnosed { .. } => "task.diagnosed",
+            Self::SupervisorAsked { .. } => "supervisor.asked",
+            Self::SupervisorAnswered { .. } => "supervisor.answered",
+            Self::WorkflowCancelled { .. } => "workflow.cancelled",
+            Self::WorkflowSettingsChanged { .. } => "workflow.settings_changed",
+            Self::OrganizationStarted { .. } => "organization.started",
+            Self::OrganizationAgentAdded { .. } => "organization.agent_added",
+            Self::OrganizationTaskDelegated { .. } => "organization.task_delegated",
+            Self::OrganizationSupervisionStarted { .. } => "organization.supervision_started",
+            Self::OrganizationWorkStarted { .. } => "organization.work_started",
+            Self::OrganizationAssessed { .. } => "organization.assessed",
+            Self::OrganizationObserved { .. } => "organization.observed",
+            Self::OrganizationEscalated { .. } => "organization.escalated",
+            Self::OrganizationScopeProposed { .. } => "organization.scope_proposed",
+            Self::OrganizationGoalChecked { .. } => "organization.goal_checked",
+            Self::OrganizationDirectiveRejected { .. } => "organization.directive_rejected",
+            Self::OrganizationContextAdded { .. } => "organization.context_added",
+            Self::OrganizationStatusChanged { .. } => "organization.status_changed",
+            Self::OrganizationSettingsChanged { .. } => "organization.settings_changed",
         }
     }
 
@@ -654,6 +861,130 @@ mod tests {
                 before: Some(serde_json::json!({"name": "a"})),
                 after: None,
                 changed_by: "desktop".into(),
+            },
+            DomainEvent::WorkflowStarted {
+                definition: "engineering".into(),
+                version: 1,
+                workspace_id: Some(new_id()),
+                bindings: serde_json::json!({"review": {"provider": "claude_code", "model": "opus"}}),
+                started_by: "desktop".into(),
+            },
+            DomainEvent::WorkflowStageChanged {
+                stage: "correction".into(),
+                step_key: "implement#2".into(),
+                assignment_id: new_id(),
+                role: "implement".into(),
+                provider: "codex".into(),
+                model: None,
+            },
+            DomainEvent::WorkflowWaiting { step_key: Some("review#3".into()), reason: "x".into() },
+            DomainEvent::WorkflowPaused { by: "desktop".into() },
+            DomainEvent::WorkflowResumed { by: "desktop".into() },
+            DomainEvent::WorkflowCompleted { reason: "approved".into() },
+            DomainEvent::WorkflowFailed { reason: "x".into() },
+            DomainEvent::WorkflowDirected { to: "coding".into(), by: "desktop".into() },
+            DomainEvent::WorkflowStepThroughChanged { on: true, by: "desktop".into() },
+            DomainEvent::TaskStuckChanged {
+                code: Some("silent_agent".into()),
+                title: Some("x".into()),
+                remedy: None,
+            },
+            DomainEvent::TaskDiagnosed {
+                signature: "x".into(),
+                diagnosis: serde_json::json!({ "cause": "agent" }),
+                by: "Codex".into(),
+                applied: None,
+            },
+            DomainEvent::SupervisorAsked { message_id: new_id(), by: "desktop".into() },
+            DomainEvent::SupervisorAnswered {
+                message_id: new_id(),
+                route: Some("coding".into()),
+                outcome: Some("started implement#2".into()),
+                follow_up_task_id: None,
+            },
+            DomainEvent::WorkflowPlanned { subtasks: vec!["a".into(), "b".into()] },
+            DomainEvent::WorkflowSubtaskCompleted { number: 1, title: "a".into() },
+            DomainEvent::WorkflowTestsChanged {
+                phase: "failed".into(),
+                reason: "unit failed".into(),
+                step_key: Some("implement#1".into()),
+            },
+            DomainEvent::WorkflowDeliveryChanged {
+                phase: "validating".into(),
+                reason: "x".into(),
+                integration_id: Some(new_id()),
+            },
+            DomainEvent::WorkflowDelivered { reason: "x".into(), integration_id: None },
+            DomainEvent::WorkflowCancelled { reason: "x".into() },
+            DomainEvent::WorkflowSettingsChanged {
+                project_id: new_id(),
+                before: None,
+                after: serde_json::json!({}),
+                revision: 1,
+                changed_by: "desktop".into(),
+            },
+            DomainEvent::OrganizationStarted {
+                lead: serde_json::json!({"key": "lead"}),
+                limits: serde_json::json!({}),
+                workspace_id: new_id(),
+                started_by: "desktop".into(),
+            },
+            DomainEvent::OrganizationAgentAdded {
+                agent_id: new_id(),
+                key: "docs".into(),
+                title: "Docs".into(),
+                kind: "specialist".into(),
+                reports_to: Some("lead".into()),
+                provider: "codex".into(),
+                model: None,
+                selection: "x".into(),
+                added_by: "lead".into(),
+            },
+            DomainEvent::OrganizationTaskDelegated {
+                key: "t".into(),
+                subtask_id: new_id(),
+                title: "T".into(),
+                work: "documentation".into(),
+                owner: "docs".into(),
+                parent: Some("objective".into()),
+                delegated_by: "lead".into(),
+            },
+            DomainEvent::OrganizationSupervisionStarted {
+                supervisor: "lead".into(),
+                key: "objective".into(),
+                items: vec!["plan".into()],
+            },
+            DomainEvent::OrganizationWorkStarted {
+                key: "t".into(),
+                agent: "docs".into(),
+                instructions: vec![],
+            },
+            DomainEvent::OrganizationAssessed {
+                key: "t".into(),
+                verdict: "accept".into(),
+                by: "lead".into(),
+                instructions: None,
+            },
+            DomainEvent::OrganizationObserved { key: "t".into(), text: "x".into(), interrupted: true },
+            DomainEvent::OrganizationGoalChecked { verdict: "on_track".into(), summary: "s".into() },
+            DomainEvent::OrganizationScopeProposed { key: "k".into(), title: "t".into() },
+            DomainEvent::OrganizationEscalated { by: "lead".into(), to: "user".into(), question: "?".into() },
+            DomainEvent::OrganizationDirectiveRejected { by: "lead".into(), error: "x".into() },
+            DomainEvent::OrganizationContextAdded { from_seq: 1, to_seq: 3 },
+            DomainEvent::OrganizationStatusChanged { status: "waiting".into(), reason: Some("x".into()) },
+            DomainEvent::OrganizationSettingsChanged {
+                project_id: new_id(),
+                before: None,
+                after: serde_json::json!({}),
+                revision: 1,
+            },
+            DomainEvent::TaskAssigned {
+                assignment_id: new_id(),
+                role: "review".into(),
+                provider: "claude_code".into(),
+                workspace_id: new_id(),
+                model: Some("opus".into()),
+                step_key: Some("review#1".into()),
             },
         ];
         for event in samples {

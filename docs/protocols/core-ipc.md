@@ -13,7 +13,7 @@ tools). The source of truth is `crates/switchyard-protocol`, and the TypeScript 
 | Data dir    | `$SWITCHYARD_DATA_DIR`, otherwise `~/Library/Application Support/Switchyard` (macOS) or `$XDG_DATA_HOME/switchyard` / `~/.local/share/switchyard` |
 | Access      | The socket is mode `0600` inside a `0700` data dir. Core also rejects peers whose UID differs from the socket owner (`getpeereid`). |
 | Framing     | Newline-delimited JSON (JSON Lines): one UTF-8 JSON object per line, terminated by `\n`. `\r\n` is accepted and blank lines are ignored. |
-| Frame limit | 1 MiB (`DEFAULT_MAX_FRAME_BYTES`). An oversized frame gets a `frame_too_large` error and the connection is closed, because the stream cannot be resynchronised. |
+| Frame limit | 16 MiB (`DEFAULT_MAX_FRAME_BYTES`; task descriptions may be up to 1 MiB). An oversized frame gets a `frame_too_large` error and the connection is closed, because the stream cannot be resynchronised. |
 
 Socket paths are limited to 103 bytes (the `sun_path` limit on macOS). Core refuses to start with a
 longer path; set `SWITCHYARD_SOCKET` to a shorter one if needed.
@@ -83,6 +83,7 @@ Versions:
     `file_read_tool` are added;
   - `sessions.start` accepts `provider: "codex"`, and `agents.list` returns one entry per provider;
   - additive: `Approval.provider`, and `usage` on `agent.turn_completed`.
+  - additive (ADR 0049): `failure` on `agent.turn_completed`, and `WorkflowInfo.retry_at_ms`.
 
 The minimum is 4 on both sides:
 - **A client that offers 1, 2 or 3** is refused with `unsupported_protocol_version`. `data` contains
@@ -116,7 +117,7 @@ client detect a restart. `seq` stays continuous across restarts because it lives
 | `events.list` | `{after_seq?, project_id?, session_id?, task_id?, event_types?: string[], limit?: 1..=1000 (default 100)}` | `{events: EventEnvelope[]}` in ascending `seq` order. Without any filter it returns the **latest** `limit` events; with filters it returns the first `limit` events after `after_seq`. |
 | `events.subscribe` | `{after_seq?, project_id?, event_types?}` | `{subscription_id}` |
 | `events.unsubscribe` | `{subscription_id}` | `{}` |
-| `agents.list` | `{refresh?: bool}` | `{agents: [AgentAvailability]}` One entry per provider (`claude_code`, `codex`): installed, version, tested version, executable, error, auth `{logged_in, method, provider}` (never account identity), capabilities |
+| `agents.list` | `{refresh?: bool}` | `{agents: [AgentAvailability]}` One entry per provider (`claude_code`, `codex`, `gemini` since schema v14, ADR 0044): installed, version, tested version, executable, error, auth `{logged_in, method, provider}` (never account identity), capabilities |
 | `workspaces.list` | `{project_id, include_archived?: bool}` | `{workspaces: [Workspace]}`, oldest first. Archived, removed and legacy records only with `include_archived`. `project_not_found`. |
 | `workspaces.get` | `{workspace_id}` | `{workspace, sessions: [Session]}` (the sessions that ran in it, newest first, up to 50) |
 | `workspaces.create` | `{project_id, name?, base_ref?}` | `{workspace}` in `ready`/`dirty`. Creates `switchyard/<id>` from `base_ref` (default `HEAD`) in `<data>/workspaces/<project>/<id>`. Errors: `project_not_found`, `invalid_params` (name, unknown or option-like revision, no commits), `repository_unavailable`, `branch_collision`, `worktree_creation_failed`, `worktree_identity_mismatch`; on failure after the record was written, `data.workspace_id` names the `failed` record. |
@@ -127,7 +128,7 @@ client detect a restart. `seq` stays continuous across restarts because it lives
 | `workspaces.complete` | `{workspace_id}` | `{workspace}`. `ready`/`dirty` → `completed` (marker; can be reopened by starting a session). |
 | `workspaces.cleanup_check` | `{workspace_id}` | `{workspace, report: CleanupReport}`. Read-only safety evaluation. |
 | `workspaces.cleanup` | `{workspace_id, confirmation}` | `{workspace, report}` with status `removed`. The confirmation is bound to a full scan of every entry under the worktree, so any change after review refuses it; the scan is repeated immediately before `git worktree remove`. Refused with `dirty_workspace` (uncommitted or untracked changes) or `unsafe_cleanup` (any other blocker, a changed state, a change detected by the final scan, or a Git failure; the workspace is `archived` again and nothing is deleted). `data.report` holds the current report when available. The branch is always kept. |
-| `sessions.start` | `{workspace_id, project_id?, prompt?, model?, provider?: "claude_code" \| "codex"}` | `{session: Session}`. `provider` defaults to `claude_code`; another value is `invalid_params`. Launches the agent with the workspace path as its working directory, never the project root. Errors: `workspace_not_found`, `workspace_project_mismatch`, `legacy_workspace`, `workspace_occupied`, `invalid_workspace_state`, `worktree_missing`, `worktree_identity_mismatch`, `repository_unavailable`, `agent_unavailable`, `agent_failed` (with `data.session_id`). |
+| `sessions.start` | `{workspace_id, project_id?, prompt?, model?, provider?: "claude_code" \| "codex" \| "gemini"}` | `{session: Session}`. `provider` defaults to `claude_code`; another value is `invalid_params`. Launches the agent with the workspace path as its working directory, never the project root. Errors: `workspace_not_found`, `workspace_project_mismatch`, `legacy_workspace`, `workspace_occupied`, `invalid_workspace_state`, `worktree_missing`, `worktree_identity_mismatch`, `repository_unavailable`, `agent_unavailable`, `agent_failed` (with `data.session_id`). |
 | `sessions.list` | `{project_id?, workspace_id?, live_only?, limit?}` | `{sessions: [Session]}`, newest first |
 | `sessions.get` | `{session_id}` | `{session, live_text, live_seq}`. `live_text` is the message currently streaming (ephemeral); it is empty between `message_stop` and the next `message_start`, because the complete message is journaled before `message_stop` (for example while a permission request waits). |
 | `sessions.send` | `{session_id, text, queue_if_busy?: bool}` | `{delivery: "started_turn" \| "queued_for_next_turn"}`. Without `queue_if_busy`, sending during a turn fails with `invalid_state`. |
@@ -143,10 +144,12 @@ client detect a restart. `seq` stays continuous across restarts because it lives
 | `policies.set_enabled` | `{rule_id, expected_revision, enabled}` | `{rule, policy_revision}` |
 | `policies.archive` | `{rule_id, expected_revision}` | `{rule, policy_revision}`. The rule stops applying; its history remains. |
 | `policies.effective` | `{project_id, workspace_id?}` | `EffectivePolicy`: system restrictions, per-category defaults and capabilities, active project rules and (with a workspace) that workspace's rules |
+| `policies.settings` | `{project_id}` | `PolicySettings`: `{project_id, auto_mode, revision, updated_at_ms?, updated_by?}`; revision 0 and `auto_mode: false` until first changed. `project_not_found`. |
+| `policies.set_auto_mode` | `{project_id, enabled, expected_revision}` | `{settings, policy_revision}` (ADR 0037). `stale_revision` (`data.current_revision`), `invalid_params` when already in that state, `project_not_found`. Pending approvals are not answered by the change. |
 | `policies.evaluations` | `{project_id?, workspace_id?, session_id?, rule_id?, decision?, limit?}` | `{evaluations: [PolicyEvaluation]}`, newest first. `rule_id` matches evaluations the rule decided or matched. |
 | `tasks.list` | `{project_id?, include_closed?, limit?}` | `{tasks: [Task]}`, newest first; completed and cancelled tasks only with `include_closed` |
-| `tasks.get` | `{task_id}` | `TaskDetail`: `{task, dependencies: [TaskRef], dependents: [TaskRef], readiness: satisfied\|waiting\|broken, assignments, messages, findings, proposals}` |
-| `tasks.create` | `{project_id, title, description?, kind?, priority?, acceptance_criteria?, depends_on?: [task_id], parent_task_id?, publish?}` | `{task}`: a `draft`, or with `publish` `ready`/`blocked`. Dependencies must be in the project; `invalid_params` for a cycle. `project_not_found`. |
+| `tasks.get` | `{task_id}` | `TaskDetail`: `{task, dependencies: [TaskRef], dependents: [TaskRef], readiness: satisfied\|waiting\|broken, assignments, messages, findings, proposals, workflow?, test_runs, usage}`. `usage`: `{input_tokens, cached_input_tokens, output_tokens, total_tokens, cost_usd?, turns, turns_without_tokens, sessions}` summed from `agent.turn_completed` over every session that worked on the task (its and its subtasks' assignments, a team's supervisors while its workflow ran, the side workspace's supervisor, goal check and diagnosis sessions); only what the CLIs reported. `test_runs` (ADR 0039, oldest first): `{id, step_key, status: passed\|failed\|needs_authorization, summary, results: [{kind, name?, command, policy, status, exit_code?, duration_ms?, stdout_tail?, stderr_tail?, detail?}], ui_change, authorized_by?, started_at_ms, ended_at_ms}`. `workflow` also carries `plan: [{title, description?, done}]` and `subtask?` (ADR 0040), and `question?`: the question a step's agent asked while the workflow waits for the answer. Answer with `tasks.note`; delivered to the waiting session, it continues the workflow. `workflows.resume` refuses with `invalid_state` until then; its `stage` may be `triage` or `testing` (engineering@2). |
+| `tasks.create` | `{project_id, title, description?, kind?, priority?, acceptance_criteria?, depends_on?: [task_id], parent_task_id?, publish?}` | `{task}`: a `draft`, or with `publish` `ready`/`blocked`. `description` up to 1 MiB (a whole project prompt). Dependencies must be in the project; `invalid_params` for a cycle. `project_not_found`. |
 | `tasks.update` | `{task_id, expected_revision, title?, description?, kind?, priority?, acceptance_criteria?}` | `{task}`. `conflict` on a stale revision; `invalid_state` while an agent works on it or once it is closed. |
 | `tasks.publish` | `{task_id}` | `{task}`: `draft` → `ready` (or `blocked` while dependencies are open) |
 | `tasks.add_dependency` / `tasks.remove_dependency` | `{task_id, depends_on}` | `{task}`. Only before work starts; cycles are refused (`invalid_params`). |
@@ -154,8 +157,15 @@ client detect a restart. `seq` stays continuous across restarts because it lives
 | `tasks.start_assignment` | `{assignment_id}` | `{task, assignment}`: starts (or resumes the task's earlier session for the same role, provider and workspace) a session (`access: review` for reviews), records the context, then sends it. It waits for Core's own stop of a session that just reported in that workspace; any other live session there is never stopped and the start fails (`workspace_occupied`). On failure the assignment fails and the task returns. |
 | `tasks.cancel_assignment` | `{assignment_id, reason?}` | `{task, assignment}`; stops its session; pending approvals are cancelled with it |
 | `tasks.note` | `{task_id, text}` | `{message, delivered}`: sent to the working agent now, otherwise kept for the next assignment |
+| `workflows.set_step_through` | `{task_id, on}` | `{workflow}` (ADR 0043): wait before each automatic hand-off; `WorkflowInfo.step_through`, and `next_step` while waiting to start a step |
+| `workflows.preview_next` | `{task_id}` | `{step_key, role, provider, model?, prompt, context}`: the waiting step's prompt exactly as it would be sent now (pending notes included); `invalid_state` when not waiting to start a step |
+| `organizations.decide_scope` | `{task_id, key, approve}` | `{organization}` (ADR 0046): approve or decline work the lead proposed outside the agreed scope; `invalid_state` unless it is proposed |
+| `watchdog.list` | `{}` | `{items: [{task_id, project_id, task_title, kind: workflow\|team, code, title, detail, since_ms, session_id?, remedy_applied?}]}` (ADR 0045): what the watchdog finds stuck now, newest first |
+| `diagnosis.get` | `{task_id}` | `{diagnosis?: {cause, summary, evidence[], remedy, message?, bug?: {title, observed, expected, reproduce}, by, applied?, at_ms}, running, last_error?}` (ADR 0050): the diagnosis of the task's current wait (none when it does not wait or the wait changed), whether one runs, and why the last attempt for this wait gave none |
+| `supervisor.ask` | `{task_id, text}` | `SupervisorInfo` (ADR 0041): records the operator's message (max 8000 characters) and starts the answer in the background; `conflict` while the last one is unanswered. The answer arrives as `supervisor.answered`. |
+| `supervisor.get` | `{task_id}` | `SupervisorInfo`: `{task_id, thinking, messages: [{id, sender: operator\|supervisor\|core, text, route?: none\|reasoning\|coding\|review\|tests, instruction?, outcome?, follow_up_task_id?, by?, created_at_ms}], workspace_id?}` |
 | `tasks.complete` | `{task_id, note?}` | `{task}`: `awaiting_review` → `completed`, operator only; the last report becomes `result` |
-| `tasks.fail` / `tasks.cancel` | `{task_id, note?}` | `{task}`; an open assignment is cancelled and its session stopped |
+| `tasks.fail` / `tasks.cancel` | `{task_id, note?}` | `{task}`; an open assignment is cancelled and its session stopped; every open task below it (child tasks, a team's tasks) is cancelled too |
 | `tasks.retry` | `{task_id, note?}` | `{task}`: `failed` → `ready`/`blocked`, or `blocked` → `ready` once dependencies are completed |
 | `tasks.decide_proposal` | `{proposal_id, approve, note?}` | `{proposal, created_task}`: approving creates a draft subtask; once only (`conflict`) |
 | `integrations.list` | `{project_id?, task_id?, include_closed?, limit?}` | `{integrations: [Integration]}`, newest first |
@@ -174,6 +184,18 @@ client detect a restart. `seq` stays continuous across restarts because it lives
 | `integrations.settings` / `integrations.set_settings` | `{project_id}` / `{project_id, require_review}` | `{project_id, require_review, revision, commands: [ValidationCommand]}` |
 | `integrations.set_command` | `{project_id, command_id?, name, argv: [string], timeout_secs (1..=14400), enabled?, position?}` | settings; argv is run directly, never through a shell |
 | `integrations.delete_command` | `{command_id}` | settings |
+| `agents.models` | `{provider, refresh?}` | `{catalog: {provider, models: [{id, display_name, is_default}], accepts_full_names, source, error?}}`: what the installed CLI offers (Claude `--help` aliases, Codex `model/list`) |
+| `workflows.settings` / `workflows.set_settings` | `{project_id}` / `{project_id, bindings}` | `{project_id, bindings: {investigate, implement, review, correct?: {provider, model?}}, revision (0 = defaults), warnings}`; providers and models are validated |
+| `workflows.start` | `{task_id, overrides?: {role: {provider, model?}}, workspace_id?, definition?: engineering\|organization, lead?: {provider, model?}}` | `{workflow}`; on a `ready` task; `engineering` (default) snapshots the bindings, creates a workspace unless given, starts `investigate#1`; `organization` (M8.3) creates an agent organization whose lead supervisor (Core's choice unless `lead`) plans the work |
+| `workflows.get` | `{task_id}` | `{workflow?}` (also in `tasks.get` as `workflow`) |
+| `workflows.pause` / `workflows.resume` | `{task_id}` | `{workflow}`; resume does what `resume_action` says. While a step or team waits for its provider's limit to reset (ADR 0049), `WorkflowInfo.retry_at_ms` says when it continues by itself; resume tries at once |
+| `workflows.cancel` | `{task_id, reason?}` | `{workflow}`; cancels the workflow's open assignment and the task (a team: its open subtasks too; ADR 0047) |
+| `tasks.start_again` | `{task_id, keep_work? = true, definition?, lead?}` | `{task, workflow?, start_error?}`: a new task from a cancelled/failed one (or one whose workflow ended), started with the same kind of workflow; `keep_work` continues in the old workspace (ADR 0047). `WorkflowInfo` carries `continues_task_id` / `continued_by_task_id` |
+| `workflows.request_correction` | `{task_id, note?}` | `{workflow}`; while delivering (not validating/integrating): a correction round, then review and delivery again; `note` reaches the agent. For an organization: back to its lead supervisor with `note` |
+| `organizations.get` | `{task_id}` | `{organization?}`: status, reason, agents (title, kind, reports_to, scope, provider, model, selection rationale, status, depth), tasks (key, M6 `task_id`, work, parent, owner, scope, acceptance, depends_on, state, corrections, summary), activity, usage and limits, the supervisor's `question` to the user, the shared `context` (labelled entries), `final_summary`, the last goal check `goal?` (`{verdict, summary, criteria: [{criterion, status: met\|partial\|open, evidence}], off_goal, at_ms, by}`, ADR 0046), `turns_since_progress`, and the goal keeper's live state `goal_keeper?` (`{referee: string\|null, checking, due, next_check_ms, last_error, last_error_ms}`; `referee` null means no agent CLI is available, so nothing is checked) |
+| `organizations.answer` | `{task_id, text}` | `{organization?}`; answers the escalation the organization waits on; the supervisor gets it at its next turn |
+| `organizations.instruct` | `{task_id, text}` | `{organization?}`; the user's message to the lead supervisor, at its next turn; a team stopped for the user (not on a question) continues with it, with one more attempt for a task the loop guard held |
+| `organizations.settings` / `organizations.set_settings` | `{project_id}` / `{project_id, limits?, estimates?, overrides?}` | `{project_id, limits, estimates, overrides, revision, profiles: [{provider, model, display, summary, runtime, skills}], skills}`; limits are validated (`max_concurrent_sessions` must be 1); estimates and overrides name installed providers, known skills and offered models |
 | `live.subscribe` | `{session_id?}` | `{subscription_id}`. Delivers `live` frames. |
 | `live.unsubscribe` | `{subscription_id}` | `{}` |
 
@@ -227,7 +249,8 @@ Task             { id, project_id, parent_task_id?, title, description?, kind: i
                    operator|proposal, origin_proposal_id?, revision, created_at_ms, updated_at_ms,
                    completed_at_ms?, open_assignment?: TaskAssignment, dependency_ids,
                    pending_proposals, open_findings }
-TaskAssignment   { id, task_id, role: investigate|implement|review, provider, workspace_id,
+TaskAssignment   { id, task_id, role: investigate|implement|review, provider, workspace_id, origin: operator|workflow,
+                   step_key?, model? (asked for; none = CLI default), actual_model? (what the CLI reported),
                    session_id?, status: pending|active|reported|failed|cancelled, context?
                    (the TaskContext exactly as sent), context_version?, outcome?, created_at_ms,
                    started_at_ms?, ended_at_ms? }
@@ -307,10 +330,11 @@ the registration is kept and `projects.git_status` returns `repository_unavailab
 | `agent.message` | `{message_id, text, truncated}` (complete messages only) |
 | `agent.tool_started` | `{tool_use_id, tool_name, input, input_truncated}` |
 | `agent.tool_completed` / `agent.tool_failed` | `{tool_use_id, tool_name, output, output_truncated[, rejected]}`; `causation_id` is the matching `tool_started` |
-| `agent.turn_completed` | `{success, interrupted, reason, stop_reason, duration_ms, cost_usd, turn_cost_usd?, usage?, result}`. `cost_usd` is the session's running total as reported by the agent, not this turn's cost; `turn_cost_usd` is this turn's cost, omitted when unreported (aborted turns, and events journaled before it was added). `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `total_tokens`) is this turn's token counts, omitted when unreported (Claude, aborted turns). |
+| `agent.turn_completed` | `{success, interrupted, reason, stop_reason, duration_ms, cost_usd, turn_cost_usd?, usage?, result, failure?}`. `failure` (ADR 0049), on a failed turn: `{kind, retry_at_ms?, reset_known, message}`, `kind` one of `usage_limit`, `rate_limit`, `overloaded`, `network`, `auth`, `billing`, `model`, `context_window`, `other`; `retry_at_ms` is the provider's reset (`reset_known`) or Core's default wait, absent when only the user can fix it. `cost_usd` is the session's running total as reported by the agent, not this turn's cost; `turn_cost_usd` is this turn's cost, omitted when unreported (aborted turns, and events journaled before it was added). `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `total_tokens`) is this turn's token counts, omitted when unreported (Claude, aborted turns). |
 | `agent.permission_evaluated` | `{evaluation_id, trigger, tool_name, category, decision, reason, explanation, rule_id, rule_revision, policy_revision, approval_id, target}`: every evaluation. For `allow`/`deny` it is the final, automatic decision; for `ask` an `agent.permission_requested` follows. `target` is the path or command (at most 512 bytes). |
 | `agent.permission_requested` | `{approval_id, tool_name, tool_use_id, input, description, expires_at_ms, evaluation_id, explanation}` (only for `ask`) |
 | `agent.permission_resolved` | `{approval_id, tool_name, status, source, decided_by, note}`; `source` `policy` means a policy change denied the pending request (`note` explains) |
+| `policy.settings_changed` | `{auto_mode, revision, policy_revision}`; context carries `project_id` (ADR 0037) |
 | `policy.rule_changed` | `{rule_id, change, revision, policy_revision, scope, category, decision, enabled, archived, description, conditions}`; context carries `project_id` (and `workspace_id` for workspace rules) |
 | `agent.interrupted`, `agent.session_resumed`, `agent.warning`, `agent.exited`, `agent.failed` | See `crates/switchyard-events/src/envelope.rs` |
 | `workspace.created` | `{name, path, branch, base_ref, base_commit}` (status `provisioning`) |
@@ -342,6 +366,38 @@ the registration is kept and `projects.git_status` returns `repository_unavailab
 | `integration.operation_finished` | `{integration_id, operation_id, kind, status: completed\|failed\|interrupted, error?}` |
 | `integration.settings_changed` | `{project_id, require_review_before, require_review_after, revision, changed_by}` |
 | `integration.validation_command_changed` | `{project_id, command_id, action: created\|updated\|deleted, before?, after?, changed_by}`; `before`/`after`: `{name, command_line, timeout_secs, enabled, position}` |
+| `workflow.started` | `{definition, version, workspace_id, bindings, started_by}` |
+| `workflow.stage_changed` | `{stage, step_key, assignment_id, role, provider, model?}`: the workflow created its next step |
+| `workflow.waiting` | `{step_key?, reason}`: needs the operator |
+| `workflow.paused` / `workflow.resumed` | `{by}` |
+| `workflow.completed` | `{reason}`: M8.1 runs only (stopped at the delivery gate) |
+| `workflow.tests_changed` | `{phase: running\|passed\|failed\|needs_authorization, reason, step_key?}`: the test gate (ADR 0039) |
+| `workflow.planned` | `{subtasks: [title]}`: reasoning split the task; the subtasks run in order (ADR 0040) |
+| `workflow.subtask_completed` | `{number, title}`: a subtask's review approved (ADR 0040) |
+| `task.stuck_changed` | `{code?, title?, remedy?}`: the watchdog's finding for the task changed; no `code` means no longer stuck (ADR 0045) |
+| `task.diagnosed` | `{signature, diagnosis: {cause, summary, evidence, remedy, message?, bug?}, by, applied?}`: the diagnostician's answer for a wait (a claim) and what Switchyard did by itself (ADR 0050) |
+| `workflow.step_through_changed` | `{on, by}`: step-through mode turned on or off (ADR 0043) |
+| `workflow.directed` | `{to, by}`: the operator, through the task's supervisor, sent the work to `reasoning`, `coding`, `review` or `tests` (ADR 0041) |
+| `supervisor.asked` | `{message_id, by}`: the operator asked the task's supervisor (ADR 0041) |
+| `supervisor.answered` | `{message_id, route?, outcome?, follow_up_task_id?}`: the supervisor answered, or Core recorded why it could not |
+| `workflow.delivery_changed` | `{phase, reason, integration_id?}`: delivery progressed (M8.2) |
+| `workflow.delivered` | `{reason, integration_id?}`: the integration landed; the task is completed |
+| `workflow.failed` / `workflow.cancelled` | `{reason}` |
+| `workflow.settings_changed` | `{project_id, before?, after, revision, changed_by}` |
+| `organization.started` | `{lead, limits, workspace_id, started_by}` (M8.3; context carries the objective's `task_id`) |
+| `organization.agent_added` | `{agent_id, key, title, kind, reports_to?, provider, model?, selection, added_by}` |
+| `organization.task_delegated` | `{key, subtask_id, title, work, owner, parent?, delegated_by}` |
+| `organization.supervision_started` | `{supervisor, key, items}`: what the supervisor was asked to look at |
+| `organization.work_started` | `{key, agent, instructions}`: instructions put into this turn's context |
+| `organization.assessed` | `{key, verdict: accept\|correct\|reassign\|cancel, by, instructions?}` |
+| `organization.observed` | `{key, text, interrupted}`: Core noticed work outside its scope or repeated failures (and interrupted the turn) |
+| `organization.scope_proposed` | `{key, title}`: the lead proposed work outside the agreed scope; it waits for the user (ADR 0046) |
+| `organization.goal_checked` | `{verdict: done\|on_track\|drifting\|looping, summary}`: the independent goal check's verdict (ADR 0046) |
+| `organization.escalated` | `{by, to: supervisor\|user, question}` |
+| `organization.directive_rejected` | `{by, error}`: the directive changed nothing |
+| `organization.context_added` | `{from_seq, to_seq}`: shared-context entries added |
+| `organization.status_changed` | `{status, reason?}` |
+| `organization.settings_changed` | `{project_id, before?, after, revision}` |
 | `files.changed` | `{changes: [{path, kind: created\|modified\|deleted\|renamed, from?}], dropped}`: what the filesystem reported in one workspace (debounced, `.git` and ignored paths excluded). Paths are relative to the workspace root; the context carries project, workspace and session. |
 
 Agent events carry `project_id`, `workspace_id`, `session_id` and `agent_id` in the envelope; workspace events carry `project_id` and `workspace_id`; task events carry `project_id` and `task_id` (and `workspace_id` for assignment events); integration events carry `project_id`, `workspace_id` and (when linked) `task_id`, with `integration_id` in the payload. `events.list` also accepts `session_id` and `task_id`.

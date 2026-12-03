@@ -560,3 +560,50 @@ async fn a_timed_out_fast_forward_reports_what_it_finds() {
     std::fs::write(root.join("more.txt"), "m\n").unwrap();
     assert!(!Git::default().checkout_unchanged(&root, "main", &target, &paths).await.unwrap());
 }
+
+/// A review stays valid across updates from the target only when the source
+/// is exactly the reviewed content plus clean merges of the target's own
+/// commits: anything else added (an edit, in a merge or after it) breaks it.
+#[tokio::test]
+async fn reviewed_content_plus_clean_target_merges_and_nothing_else() {
+    let (_d, root, ws) = setup();
+    let git = Git::default();
+    std::fs::write(ws.join("feature.txt"), "work\n").unwrap();
+    let reviewed = commit(&ws, "work");
+    let reviewed_tree = run_git(&root, &["rev-parse", &format!("{reviewed}^{{tree}}")]);
+    std::fs::write(root.join("main.txt"), "main moved\n").unwrap();
+    let target = commit(&root, "main moves");
+    run_git(&ws, &["merge", "-q", "--no-edit", "main"]);
+    let merged = run_git(&ws, &["rev-parse", "HEAD"]);
+    let ok = |c: String| {
+        let (git, root, tree, target) = (git.clone(), root.clone(), reviewed_tree.clone(), target.clone());
+        async move { git.is_tree_plus_clean_merges(&root, &c, &tree, &target, 20).await.unwrap() }
+    };
+    assert!(ok(merged.clone()).await, "a clean merge of main keeps the review");
+    assert!(!ok(reviewed.clone()).await, "no merge at all: the caller compares trees itself");
+
+    // An edit after the merge.
+    std::fs::write(ws.join("feature.txt"), "changed after review\n").unwrap();
+    let edited = commit(&ws, "edit");
+    assert!(!ok(edited).await);
+
+    // A merge whose content was changed (an "evil merge").
+    run_git(&ws, &["reset", "-q", "--hard", &reviewed]);
+    run_git(&ws, &["merge", "-q", "--no-commit", "main"]);
+    std::fs::write(ws.join("feature.txt"), "sneaked into the merge\n").unwrap();
+    run_git(&ws, &["add", "-A"]);
+    run_git(&ws, &["commit", "-q", "--no-edit"]);
+    let evil = run_git(&ws, &["rev-parse", "HEAD"]);
+    assert!(!ok(evil).await);
+
+    // A merge of a branch that is not on the target.
+    run_git(&ws, &["reset", "-q", "--hard", &reviewed]);
+    run_git(&root, &["branch", "side", "main~1"]);
+    run_git(&root, &["checkout", "-q", "side"]);
+    std::fs::write(root.join("side.txt"), "side\n").unwrap();
+    commit(&root, "side");
+    run_git(&root, &["checkout", "-q", "main"]);
+    run_git(&ws, &["merge", "-q", "--no-edit", "side"]);
+    let side = run_git(&ws, &["rev-parse", "HEAD"]);
+    assert!(!ok(side).await);
+}

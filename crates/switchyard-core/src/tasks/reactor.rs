@@ -26,6 +26,9 @@ use super::{Checked, TaskService, check, new_message, record_message, set_status
 use crate::journal::{commit_checked, draft};
 use crate::state::wait_shutdown;
 
+/// How an assignment's outcome starts when its turn failed before it reported.
+pub(crate) const TURN_FAILED: &str = "the turn failed before the assignment reported";
+
 const WATCHED: [&str; 3] = ["agent.turn_completed", "agent.exited", "agent.failed"];
 /// Agent text kept in a malformed-report message for the operator.
 const EXCERPT: usize = 600;
@@ -220,6 +223,26 @@ impl TaskService {
     ) -> Result<Applied, ProtocolError> {
         let (text, truncated) = self.turn_text(a, session_id, event.seq, result).await?;
         let parsed = parse_report(&text, a.role);
+        // A workflow or team step whose turn failed without a report (a usage
+        // limit, an API error) ends like a session that ended early: nobody
+        // sends a workflow step a follow-up, so waiting would wait forever.
+        // The workflow or team decides what next (retry, or its supervisor).
+        // An operator's own assignment keeps waiting for their next message.
+        if a.origin == "workflow" && !success && !interrupted && parsed.is_err() {
+            let why = format!(
+                "{TURN_FAILED}: {}",
+                reason.as_deref().map(|r| r.trim_start_matches("failed: ")).unwrap_or("no reason given")
+            );
+            self.stopping().insert(session_id, a.workspace_id);
+            let ended = self.on_session_ended(a, event.seq, why).await;
+            return match ended {
+                Ok(_) => Ok(Applied::Ended(session_id)),
+                Err(e) => {
+                    self.stopping().remove(&session_id);
+                    Err(e)
+                }
+            };
+        }
         // A review is checked against the workspace as it was when it began.
         let workspace_changed = match (&parsed, a.role, &a.review_fingerprint) {
             // Every final report of a review (a verdict or a blocker) is checked.
@@ -327,12 +350,16 @@ impl TaskService {
             if workspace_changed {
                 store::insert_finding(tx, &workspace_changed_finding(&t, m.id, a.id, now))?;
             }
+            // A workflow step's early end is the workflow's to handle (retry,
+            // or wait after a Core shutdown); only an operator's assignment
+            // fails its task.
+            let fail_task = a.origin != "workflow";
             check!(super::assign::abandon_assignment(
                 tx,
                 a.id,
                 AssignmentStatus::Failed,
                 &why,
-                true,
+                fail_task,
                 now,
                 &mut drafts
             )?);
@@ -350,6 +377,8 @@ fn message_kind(kind: ReportKind) -> MessageKind {
         ReportKind::Review => MessageKind::ReviewResult,
         ReportKind::Blocker => MessageKind::Blocker,
         ReportKind::Question => MessageKind::InfoRequest,
+        // Reasoning's decision on review findings: an investigation result.
+        ReportKind::Triage => MessageKind::Findings,
     }
 }
 
@@ -422,7 +451,10 @@ fn apply_report(
     for f in &findings {
         store::insert_finding(tx, f)?;
     }
-    for (i, s) in report.proposed_subtasks.iter().enumerate() {
+    // An automatic workflow's first investigation plans its own subtasks
+    // (ADR 0040): they become the workflow's plan, not proposals to decide.
+    let workflow_plan = a.origin == "workflow" && a.step_key.as_deref() == Some("investigate#1");
+    for (i, s) in report.proposed_subtasks.iter().enumerate().filter(|_| !workflow_plan) {
         store::insert_proposal(
             tx,
             &ProposalRecord {
@@ -469,6 +501,10 @@ fn apply_report(
         }
         (ReportKind::Blocker, _) => {
             ("blocker".to_owned(), TaskStatus::Blocked, format!("agent: {}", report.summary))
+        }
+        (ReportKind::Triage, _) => {
+            let decision = report.decision.map(|d| d.as_str()).unwrap_or("fix");
+            (format!("triage: {decision}"), TaskStatus::AwaitingReview, format!("reasoning: {decision}"))
         }
         (kind, _) => {
             let k = serde_json::to_value(kind)

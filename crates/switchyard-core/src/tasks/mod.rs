@@ -11,9 +11,19 @@
 //! Every change goes through [`crate::journal::commit_checked`]: the task
 //! rows and their `task.*` events are written in one transaction.
 
+mod again;
 mod assign;
 mod convert;
+mod diagnose;
+mod goal;
+mod organization;
 mod reactor;
+mod setbacks;
+mod supervisor;
+mod tests;
+mod usage;
+mod watchdog;
+mod workflow;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -38,13 +48,61 @@ use crate::handlers::errors;
 use crate::journal::{commit_checked, draft};
 use crate::workspaces::WorkspaceService;
 
+pub(crate) use organization::spawn_org_driver;
 pub(crate) use reactor::spawn_reactor;
+pub(crate) use watchdog::spawn_watchdog;
+pub(crate) use workflow::spawn_workflow_driver;
+
+/// A review's outcome, the content tree it saw, and its workspace.
+pub(crate) type ReviewFacts = (Option<String>, Option<String>, Uuid);
+
+/// The latest reported review in the task or any task below it (an
+/// organization's review work): its outcome, the content it saw and its
+/// workspace (M7 binds delivery to exactly that content, ADR 0029).
+pub(crate) fn latest_review_in_tree(c: &Connection, root: Uuid) -> Result<Option<ReviewFacts>, StorageError> {
+    let mut ids = vec![root];
+    let mut i = 0;
+    while i < ids.len() && ids.len() < 500 {
+        let mut stmt = c.prepare("SELECT id FROM tasks WHERE parent_task_id = ?1")?;
+        let kids: Vec<String> =
+            stmt.query_map([ids[i].to_string()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for k in kids {
+            if let Ok(u) = Uuid::parse_str(&k) {
+                ids.push(u);
+            }
+        }
+        i += 1;
+    }
+    let mut best: Option<store::AssignmentRecord> = None;
+    for id in ids {
+        for a in store::assignments_for_task(c, id)? {
+            if a.role == switchyard_tasks::Role::Review
+                && a.status == switchyard_tasks::AssignmentStatus::Reported
+                && best.as_ref().is_none_or(|b| a.ended_at_ms.unwrap_or(0) >= b.ended_at_ms.unwrap_or(0))
+            {
+                best = Some(a);
+            }
+        }
+    }
+    match best {
+        Some(a) => Ok(Some((
+            a.outcome.clone(),
+            switchyard_storage::integrations::review_tree(c, a.id)?,
+            a.workspace_id,
+        ))),
+        None => Ok(None),
+    }
+}
 
 /// Status reasons Core sets for dependency blocking start with this, so a
 /// blocker reported by an agent is never lifted automatically.
 const DEPENDENCY_REASON: &str = "dependencies:";
 const MAX_TITLE: usize = 200;
-const MAX_DESCRIPTION: usize = 20_000;
+/// A description may hold a whole project prompt. 1 MiB is more text than any
+/// model's context window takes, so it is a sanity bound, not an editorial one;
+/// the agent prompt (`agents::MAX_PROMPT_BYTES`) and the IPC frame limit are
+/// sized above it.
+pub(crate) const MAX_DESCRIPTION: usize = 1024 * 1024;
 const MAX_CRITERIA: usize = 50;
 const MAX_CRITERION: usize = 1000;
 const MAX_NOTE: usize = 20_000;
@@ -263,7 +321,7 @@ fn validate_description(d: Option<String>) -> Result<Option<String>, ProtocolErr
     match d {
         Some(d) if d.trim().is_empty() => Ok(None),
         Some(d) if d.len() > MAX_DESCRIPTION => {
-            Err(invalid_params(format!("description exceeds {MAX_DESCRIPTION} bytes")))
+            Err(invalid_params(format!("description exceeds {} MiB", MAX_DESCRIPTION / (1024 * 1024))))
         }
         other => Ok(other),
     }
@@ -327,11 +385,45 @@ pub(crate) struct TaskService {
     stopping: Arc<Mutex<HashMap<Uuid, Uuid>>>,
     /// Assignments being started now; a second concurrent start is refused.
     starting: Arc<Mutex<std::collections::HashSet<Uuid>>>,
+    /// M7's integration service: the workflow delivers through it (M8.2).
+    integrations: crate::integrations::IntegrationService,
+    /// Serializes the workflow decisions of each task (M8.1).
+    workflow_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    /// What the stuck-work watchdog last found (ADR 0045).
+    findings: watchdog::SharedFindings,
+    watchdog_limits: switchyard_tasks::watchdog::Limits,
+    /// (integration, target commit) pairs delivery already tried to update
+    /// the workspace from by itself: one try each, so a failure never loops.
+    auto_updates: Arc<Mutex<std::collections::HashSet<(Uuid, String)>>>,
 }
 
 impl TaskService {
-    pub fn new(storage: Storage, bus: EventBus, agents: AgentService, workspaces: WorkspaceService) -> Self {
-        Self { storage, bus, agents, workspaces, stopping: Arc::default(), starting: Arc::default() }
+    pub fn new(
+        storage: Storage,
+        bus: EventBus,
+        agents: AgentService,
+        workspaces: WorkspaceService,
+        integrations: crate::integrations::IntegrationService,
+    ) -> Self {
+        Self {
+            storage,
+            bus,
+            agents,
+            workspaces,
+            integrations,
+            stopping: Arc::default(),
+            starting: Arc::default(),
+            workflow_locks: Arc::default(),
+            findings: Arc::default(),
+            watchdog_limits: switchyard_tasks::watchdog::Limits::default(),
+            auto_updates: Arc::default(),
+        }
+    }
+
+    /// When the watchdog counts work as stuck (tests shorten them).
+    pub fn with_watchdog_limits(mut self, limits: switchyard_tasks::watchdog::Limits) -> Self {
+        self.watchdog_limits = limits;
+        self
     }
 
     fn stopping(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Uuid>> {
@@ -348,6 +440,31 @@ impl TaskService {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Waits (at most 30 s) until no live session uses the workspace: a session
+    /// Core just asked to stop takes a moment to go. After that the start
+    /// fails as before (`workspace_occupied`), never stopping anything itself.
+    pub(super) async fn wait_for_free_workspace(&self, workspace_id: Uuid) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let live = self
+                .storage
+                .call(move |c| {
+                    let filter = switchyard_storage::sessions::SessionFilter {
+                        workspace_id: Some(workspace_id),
+                        live_only: true,
+                        ..Default::default()
+                    };
+                    Ok(!switchyard_storage::sessions::list(c, filter, 1)?.is_empty())
+                })
+                .await
+                .unwrap_or(false);
+            if !live || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
@@ -418,11 +535,27 @@ impl TaskService {
                     readiness,
                     assignments: store::assignments_for_task(c, id)?
                         .into_iter()
-                        .map(convert::assignment)
+                        .map(|a| convert::assignment(c, a))
+                        .collect::<Result<_, _>>()?,
+                    workflow: workflow::info(c, id)?,
+                    test_runs: switchyard_storage::workflows::test_runs_for_task(c, id)?
+                        .into_iter()
+                        .map(|r| switchyard_protocol::methods::TestRunInfo {
+                            id: r.id,
+                            step_key: r.step_key,
+                            status: r.status,
+                            summary: r.summary,
+                            results: r.results,
+                            ui_change: r.ui_change,
+                            authorized_by: r.authorized_by,
+                            started_at_ms: r.started_at_ms,
+                            ended_at_ms: r.ended_at_ms,
+                        })
                         .collect(),
                     messages: store::messages_for_task(c, id)?.into_iter().map(convert::message).collect(),
                     findings: store::findings_for_task(c, id)?.into_iter().map(convert::finding).collect(),
                     proposals: store::proposals_for_task(c, id)?.into_iter().map(convert::proposal).collect(),
+                    usage: usage::task_usage(c, id)?,
                     task: convert::task(c, t)?,
                 })
             })
@@ -650,7 +783,10 @@ impl TaskService {
     pub async fn cancel(&self, id: Uuid, note: Option<String>, actor: String) -> Result<Task, ProtocolError> {
         let note = validate_note(note)?;
         let reason = note.unwrap_or_else(|| format!("cancelled by {actor}"));
-        self.close(id, TaskStatus::Cancelled, reason, actor).await
+        let task = self.close(id, TaskStatus::Cancelled, reason.clone(), actor.clone()).await?;
+        // Its subtasks (a team's work included) belong to it: they are cancelled too.
+        self.close_subtasks(id, &reason, &actor).await;
+        Ok(task)
     }
 
     /// Fails or cancels a task, cancelling its open assignment (and stopping

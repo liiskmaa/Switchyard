@@ -16,6 +16,7 @@
 //! | `text` (default) | streams "Hello from fake codex." and completes |
 //! | `write:FILE` | patch adding FILE; written on accept |
 //! | `edit:FILE` | patch updating FILE (appends a line on accept) |
+//! | `delete:FILE` | (task steps) patch deleting FILE |
 //! | `mixed` | one patch that adds a.txt and updates b.txt |
 //! | `cmd:COMMAND` | command approval for `/bin/zsh -lc 'COMMAND'` |
 //! | `slow` | streams 60 deltas 50 ms apart; interruptible |
@@ -229,7 +230,13 @@ impl Fake {
                 let path = PathBuf::from(&self.cwd).join(p);
                 match *kind {
                     "add" => {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
                         let _ = std::fs::write(&path, "written by fake codex\n");
+                    }
+                    "delete" => {
+                        let _ = std::fs::remove_file(&path);
                     }
                     "update" => {
                         let mut f = std::fs::OpenOptions::new().append(true).create(true).open(&path).ok();
@@ -296,9 +303,14 @@ impl Fake {
             self.task.start(&text, arg);
         }
         if self.task.active() {
-            let step =
-                self.task.next().unwrap_or(report::Step { tool: None, text: "Nothing more to do.".into() });
-            if let Some(tool) = &step.tool {
+            let step = self.task.next().unwrap_or(report::Step {
+                tools: Vec::new(),
+                text: "Nothing more to do.".into(),
+                fail: None,
+                api_error: None,
+                crash: false,
+            });
+            for tool in &step.tools {
                 let (name, arg) = tool.split_once(':').unwrap_or((tool.as_str(), ""));
                 let r = match name {
                     "write" => self
@@ -307,9 +319,15 @@ impl Fake {
                     "edit" => self
                         .patch(&turn, vec![(arg.to_owned(), "update")])
                         .and_then(|m| serde_json::from_str(&m).ok()),
+                    "delete" => self
+                        .patch(&turn, vec![(arg.to_owned(), "delete")])
+                        .and_then(|m| serde_json::from_str(&m).ok()),
                     _ => self.command(&turn, arg, None),
                 };
                 interrupted = r;
+                if interrupted.is_some() {
+                    break;
+                }
             }
             if interrupted.is_none() {
                 self.message(&turn, &step.text);
@@ -480,6 +498,11 @@ impl Fake {
                     return self.error(&id, -32602, "fake codex: unexpected approval policy or sandbox");
                 }
                 let cwd = params["cwd"].as_str().unwrap_or_default().to_owned();
+                // Reported back like the real app-server reports the thread's model.
+                let model = params["model"].as_str().unwrap_or("fake-codex-default").to_owned();
+                if !FAKE_MODELS.iter().any(|(id, _)| *id == model) {
+                    return self.error(&id, -32602, &format!("fake codex: unknown model {model}"));
+                }
                 let thread = if method == "thread/resume" {
                     let wanted = params["threadId"].as_str().unwrap_or_default().to_owned();
                     let Ok(saved) = std::fs::read_to_string(thread_file(&wanted)) else {
@@ -499,7 +522,7 @@ impl Fake {
                 self.save();
                 self.respond(
                     &id,
-                    json!({ "thread": { "id": thread, "cwd": cwd }, "model": "fake-codex-model", "cwd": cwd, "approvalPolicy": "untrusted" }),
+                    json!({ "thread": { "id": thread, "cwd": cwd }, "model": model, "cwd": cwd, "approvalPolicy": "untrusted" }),
                 );
                 self.notify("thread/started", json!({ "thread": { "id": thread } }));
             }
@@ -510,10 +533,24 @@ impl Fake {
                 self.turn(&id, &params);
             }
             "turn/interrupt" => self.error(&id, -32600, "no active turn"),
+            // Same shape as the real 0.166.0 `model/list`.
+            "model/list" => {
+                let data: Vec<Value> = FAKE_MODELS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, name))| json!({ "id": id, "displayName": name, "isDefault": i == 0, "hidden": false }))
+                    .chain([json!({ "id": "fake-hidden", "displayName": "hidden", "isDefault": false, "hidden": true })])
+                    .collect();
+                self.respond(&id, json!({ "data": data, "nextCursor": null }));
+            }
             _ => self.error(&id, -32601, &format!("method not found: {method}")),
         }
     }
 }
+
+/// The models the fake offers through `model/list` (the first is its default).
+const FAKE_MODELS: &[(&str, &str)] =
+    &[("fake-codex-default", "Fake Codex Default"), ("fake-codex-large", "Fake Codex Large")];
 
 fn thread_is_main(t: &str, main: &str) -> bool {
     t == main

@@ -1,6 +1,13 @@
 import type { EventEnvelope } from "../types/protocol";
 import { providerName } from "./agents";
 
+/** A token count in short form: 950, 12.4k, 3.1M. */
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1)}M`;
+}
+
 export function formatRelative(thenMs: number, nowMs: number): string {
   const seconds = Math.round((nowMs - thenMs) / 1000);
   if (seconds < 5) return "just now";
@@ -47,6 +54,43 @@ export function formatClock(ms: number): string {
 }
 
 const usd = (v: number): string => `~$${v.toFixed(4)}`;
+
+const HOUR_MINUTE = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const DAY_HOUR_MINUTE = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
+
+/** A coming time: the time of day today, with the weekday on another day. */
+export function formatWhen(ms: number, nowMs: number = Date.now()): string {
+  const sameDay = new Date(ms).toDateString() === new Date(nowMs).toDateString();
+  return (sameDay ? HOUR_MINUTE : DAY_HOUR_MINUTE).format(ms);
+}
+
+const FAILURE_LABELS: Record<string, string> = {
+  usage_limit: "usage limit reached",
+  rate_limit: "rate limited",
+  overloaded: "provider overloaded",
+  network: "provider unreachable",
+  auth: "not signed in",
+  billing: "billing or credits",
+  model: "model unavailable",
+  context_window: "context window full",
+  other: "API error",
+};
+
+/**
+ * Why a turn failed (ADR 0049), from an `agent.turn_completed` payload's `failure`, with
+ * when it can work again; `null` for turns without one (and events journaled before it).
+ */
+export function turnFailureText(payload: Record<string, unknown>, nowMs: number = Date.now()): string | null {
+  const f = payload["failure"];
+  if (!f || typeof f !== "object") return null;
+  const r = f as Record<string, unknown>;
+  const kind = typeof r["kind"] === "string" ? r["kind"] : "other";
+  const label = FAILURE_LABELS[kind] ?? kind;
+  const at = typeof r["retry_at_ms"] === "number" ? r["retry_at_ms"] : null;
+  const when = at === null ? "" : ` (${r["reset_known"] === true ? "resets" : "retry"} ${formatWhen(at, nowMs)})`;
+  const message = typeof r["message"] === "string" && r["message"].trim() !== "" ? `: ${r["message"].trim()}` : "";
+  return `${label}${when}${message}`;
+}
 
 /**
  * Cost text for an `agent.turn_completed` payload. `turn_cost_usd` is this turn's cost;
@@ -119,7 +163,7 @@ export function describeEvent(event: EventEnvelope): string {
         ? "Turn interrupted"
         : p["success"] === true
           ? "Turn completed"
-          : `Turn ended with an error (${str(p, "reason") ?? "unknown"})`;
+          : `Turn ended with an error (${turnFailureText(p) ?? str(p, "reason") ?? "unknown"})`;
     case "agent.permission_requested":
       return `Permission requested: ${str(p, "tool_name") ?? "tool"} ${toolSummary(str(p, "tool_name"), p["input"])}`;
     case "agent.permission_resolved":
@@ -134,6 +178,10 @@ export function describeEvent(event: EventEnvelope): string {
     }
     case "policy.rule_changed":
       return `Policy rule ${str(p, "change") ?? "changed"}: “${str(p, "description") ?? ""}” (${str(p, "decision") ?? "?"} ${str(p, "category") ?? "?"}, revision ${String(p["revision"] ?? "?")})`;
+    case "policy.settings_changed":
+      return p["auto_mode"] === true
+        ? "Auto mode turned on: file changes and commands inside workspaces run without asking"
+        : "Auto mode turned off: file changes and commands ask again";
     case "agent.interrupted":
       return "Interrupt acknowledged";
     case "agent.session_resumed":
@@ -175,8 +223,11 @@ export function describeEvent(event: EventEnvelope): string {
       return "Dependency added";
     case "task.dependency_removed":
       return "Dependency removed";
-    case "task.assigned":
-      return `${str(p, "role") ?? "Work"} assigned to ${providerName(str(p, "provider") ?? "claude_code")}`;
+    case "task.assigned": {
+      const model = str(p, "model");
+      const step = str(p, "step_key");
+      return `${str(p, "role") ?? "Work"} assigned to ${providerName(str(p, "provider") ?? "claude_code")}${model ? ` (${model})` : ""}${step ? ` as workflow step ${step}` : ""}`;
+    }
     case "task.assignment_started":
       return `${p["resumed"] === true ? "Resumed" : "Started"} a ${str(p, "access") === "review" ? "read-only review" : "working"} session with task context v${String(p["context_version"] ?? "?")}`;
     case "task.assignment_ended":
@@ -240,6 +291,100 @@ export function describeEvent(event: EventEnvelope): string {
       const name = (after?.["name"] ?? before?.["name"] ?? "?") as string;
       return `${str(p, "changed_by") ?? "Operator"} ${str(p, "action") ?? "changed"} validation command ${name}`;
     }
+    case "workflow.started":
+      return str(p, "definition") === "organization"
+        ? `Agent organization started by ${str(p, "started_by") ?? "?"}`
+        : `Engineering workflow started by ${str(p, "started_by") ?? "?"}`;
+    case "workflow.stage_changed": {
+      const model = str(p, "model");
+      return `Workflow: ${str(p, "stage") ?? "?"} (${str(p, "step_key") ?? "?"}) by ${providerName(str(p, "provider") ?? "claude_code")}, ${model ?? "CLI default model"}`;
+    }
+    case "workflow.waiting":
+      return `Workflow needs you: ${str(p, "reason") ?? "?"}`;
+    case "workflow.paused":
+      return `Workflow paused by ${str(p, "by") ?? "?"}`;
+    case "workflow.resumed":
+      return `Workflow resumed by ${str(p, "by") ?? "?"}`;
+    case "workflow.completed":
+      return `Workflow ready for delivery: ${str(p, "reason") ?? ""}`;
+    case "workflow.delivery_changed":
+      return `Delivery: ${str(p, "reason") ?? str(p, "phase") ?? "?"}`;
+    case "workflow.tests_changed": {
+      const phase = str(p, "phase");
+      const head =
+        phase === "passed" ? "Tests passed" : phase === "failed" ? "Tests failed" : phase === "needs_authorization" ? "Tests need your authorization" : "Running the tests";
+      return `${head}: ${str(p, "reason") ?? ""}`;
+    }
+    case "workflow.planned": {
+      const subtasks = Array.isArray(p["subtasks"]) ? (p["subtasks"] as unknown[]).map(String) : [];
+      return `Split into ${subtasks.length} subtasks: ${subtasks.join(", ")}`;
+    }
+    case "workflow.subtask_completed":
+      return `Subtask ${String(p["number"] ?? "?")} done: ${str(p, "title") ?? ""}`;
+    case "workflow.delivered":
+      return str(p, "reason") ?? "Delivered";
+    case "workflow.failed":
+      return `Workflow failed: ${str(p, "reason") ?? "?"}`;
+    case "organization.goal_checked": {
+      const v = str(p, "verdict") ?? "?";
+      const label: Record<string, string> = {
+        done: "the objective is met",
+        on_track: "on track",
+        drifting: "drifting from the objective",
+        looping: "going in circles",
+      };
+      return `Goal check: ${label[v] ?? v}. ${str(p, "summary") ?? ""}`.trim();
+    }
+    case "organization.scope_proposed":
+      return `The lead proposes new work outside the agreed plan: ${str(p, "title") ?? ""} (waits for your approval)`;
+    case "task.diagnosed": {
+      const d = (p as { diagnosis?: { cause?: string; summary?: string } }).diagnosis;
+      const applied = str(p, "applied");
+      return `Diagnosis (${d?.cause ?? "unknown"}): ${d?.summary ?? ""}${applied ? ` ${applied}` : ""}`;
+    }
+    case "task.stuck_changed": {
+      const title = str(p, "title");
+      const remedy = str(p, "remedy");
+      return title ? `Watchdog: ${title}${remedy ? `. ${remedy}` : ""}` : "Watchdog: no longer stuck";
+    }
+    case "workflow.step_through_changed":
+      return p["on"] ? "Step-through on: the workflow waits before each hand-off" : "Step-through off";
+    case "workflow.directed":
+      return `${str(p, "by") ?? "Operator"} sent the work to ${str(p, "to") ?? "?"} through the supervisor`;
+    case "supervisor.asked":
+      return `${str(p, "by") ?? "Operator"} asked the task's supervisor`;
+    case "supervisor.answered": {
+      const outcome = str(p, "outcome");
+      return outcome ? `The supervisor answered: ${outcome}` : "The supervisor answered";
+    }
+    case "workflow.cancelled":
+      return `Workflow cancelled: ${str(p, "reason") ?? "?"}`;
+    case "workflow.settings_changed":
+      return `${str(p, "changed_by") ?? "Operator"} changed the project's workflow roles and models`;
+    case "organization.started":
+      return "An agent organization was created for the task";
+    case "organization.agent_added":
+      return `${str(p, "added_by") ?? "?"} added ${str(p, "title") ?? "an agent"} (${providerName(str(p, "provider") ?? "claude_code")})`;
+    case "organization.task_delegated":
+      return `${str(p, "delegated_by") ?? "?"} delegated “${str(p, "title") ?? "?"}” to ${str(p, "owner") ?? "?"}`;
+    case "organization.supervision_started":
+      return `${str(p, "supervisor") ?? "A supervisor"} is reviewing ${str(p, "key") ?? "its scope"}`;
+    case "organization.work_started":
+      return `${str(p, "agent") ?? "A specialist"} started on ${str(p, "key") ?? "?"}`;
+    case "organization.assessed":
+      return `${str(p, "by") ?? "?"}: ${str(p, "verdict") ?? "?"} ${str(p, "key") ?? ""}`.trim();
+    case "organization.observed":
+      return `Switchyard noticed: ${str(p, "text") ?? "?"}`;
+    case "organization.escalated":
+      return `${str(p, "by") ?? "?"} asks ${str(p, "to") === "user" ? "you" : "its supervisor"}: ${str(p, "question") ?? "?"}`;
+    case "organization.directive_rejected":
+      return `${str(p, "by") ?? "?"}'s plan was not accepted: ${str(p, "error") ?? "?"}`;
+    case "organization.context_added":
+      return "Shared context updated";
+    case "organization.status_changed":
+      return `Organization ${str(p, "status") ?? "?"}${str(p, "reason") ? `: ${str(p, "reason")}` : ""}`;
+    case "organization.settings_changed":
+      return "The project's organization settings changed";
     default:
       return event.event_type;
   }

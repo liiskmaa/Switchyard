@@ -52,4 +52,6 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 4;
 
 /// Default upper bound for a single frame, in bytes.
-pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Sized for task descriptions of up to 1 MiB (a whole project prompt) in
+/// requests and in `tasks.list`/`tasks.get` results.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

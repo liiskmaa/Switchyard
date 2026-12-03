@@ -2,7 +2,7 @@ import { type FormEvent, useCallback, useState } from "react";
 
 import { Badge, Button, EmptyState, ErrorNotice, KeyValue, Panel } from "../../components/ui";
 import { providerName, supported } from "../../lib/agents";
-import { toCoreError, type CoreRequestError } from "../../lib/core";
+import { openWorkspace, toCoreError, type CoreRequestError, type OpenApp } from "../../lib/core";
 import { formatRelative, formatTimestamp, shortOid } from "../../lib/format";
 import { navigate } from "../../stores/navigation";
 import { useCoreQuery } from "../../stores/useCoreQuery";
@@ -343,6 +343,7 @@ function WorkspaceDetail({
           ["Workspace ID", <code>{w.id}</code>],
         ]}
       />
+      {canInspectGit ? <OpenWorkspace workspace={w} /> : null}
       {canInspectGit ? (
         <div className="ws-git">
           <div className="git-summary">
@@ -495,6 +496,75 @@ function WorkspaceDetail({
           }}
         />
       ) : null}
+    </div>
+  );
+}
+
+const OPEN_APPS: { app: OpenApp; label: string }[] = [
+  { app: "terminal", label: "Terminal" },
+  { app: "iterm", label: "iTerm" },
+  { app: "vs_code", label: "VS Code" },
+  { app: "phpstorm", label: "PhpStorm" },
+  { app: "finder", label: "Finder" },
+];
+const OPEN_APP_KEY = "switchyard.workspaceOpenApp";
+
+function storedOpenApp(): OpenApp {
+  try {
+    const v = localStorage.getItem(OPEN_APP_KEY);
+    return OPEN_APPS.find((a) => a.app === v)?.app ?? "terminal";
+  } catch {
+    return "terminal";
+  }
+}
+
+/**
+ * Opens the worktree in a terminal, editor or Finder: it is a full checkout of
+ * the workspace's branch, so the agent's changes and `git status` are there,
+ * not in the project checkout.
+ */
+function OpenWorkspace({ workspace: w }: { workspace: Workspace }) {
+  const [app, setApp] = useState<OpenApp>(storedOpenApp);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<CoreRequestError | null>(null);
+
+  async function open() {
+    setBusy(true);
+    setError(null);
+    try {
+      localStorage.setItem(OPEN_APP_KEY, app);
+    } catch {
+      // Remembering the choice is only a convenience.
+    }
+    try {
+      await openWorkspace(w.id, app);
+    } catch (e) {
+      setError(toCoreError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="ws-open">
+      <div className="form-actions start">
+        <select className="input" aria-label="Open in" value={app} onChange={(e) => setApp(e.target.value as OpenApp)}>
+          {OPEN_APPS.map((a) => (
+            <option key={a.app} value={a.app}>
+              {a.label}
+            </option>
+          ))}
+        </select>
+        <Button onClick={() => void open()} disabled={busy}>
+          {busy ? "Opening…" : `Open in ${OPEN_APPS.find((a) => a.app === app)?.label ?? app}`}
+        </Button>
+      </div>
+      <p className="muted small">
+        This directory is the workspace&apos;s own checkout of <code>{w.branch}</code>: the agent&apos;s changes, and{" "}
+        <code>git status</code> / <code>git diff</code> for them, are here, not in the project folder. Avoid editing or
+        committing here while an agent or integration is running in this workspace.
+      </p>
+      {error ? <ErrorNotice title="Could not open the workspace" message={error.message} code={error.code} /> : null}
     </div>
   );
 }

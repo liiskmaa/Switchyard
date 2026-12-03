@@ -14,7 +14,7 @@
   <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-lightgrey">
   <img alt="Rust 1.99" src="https://img.shields.io/badge/rust-1.99-b7410e">
   <img alt="Tauri 2" src="https://img.shields.io/badge/tauri-2-24c8db">
-  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="License: FSL-1.1-MIT" src="https://img.shields.io/badge/license-FSL--1.1--MIT-blue">
 </p>
 
 ---
@@ -47,6 +47,9 @@ every action that matters. The desktop app is a client: closing it never stops y
   - **Per project or workspace,** you can allow a path ("edits under `docs/`") or one exact command
     (`cargo test`), make reads ask, or block things. When rules disagree, the most restrictive one
     wins.
+  - **Auto mode** (per project, off by default): file changes and any shell command inside the
+    workspace run without asking; outside paths, `.git`, background commands, review sessions and
+    your Ask/Block rules still apply ([ADR 0037](docs/decisions/0037-policy-auto-mode.md)).
   - Requests expire as **denials**, never approvals. Approving one request never creates a rule.
   - Every decision is recorded with the rule revision and the reason.
 - **Workspace isolation:**
@@ -122,7 +125,7 @@ Project (your repo) ──► Workspaces (Core-owned worktrees, one branch each)
 - macOS 11 or later. The Core crates also build on Linux; the desktop app targets macOS.
 - [Rust](https://rustup.rs) 1.99.1. It's pinned in `rust-toolchain.toml` and rustup installs it
   automatically.
-- Node `^20.19` or `≥ 22.12`, and npm `≥ 11` (`npm i -g npm@11`).
+- Node `^22.12` or `≥ 24` (the repo has an `.nvmrc`: `nvm use`), and npm `≥ 11` (`npm i -g npm@11`).
 - Git and the Xcode Command Line Tools.
 - For agent sessions, either or both of:
   - the [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI, logged in
@@ -140,6 +143,8 @@ cd Switchyard
 npm install
 npm run dev          # builds Core, then launches the desktop app (Core starts automatically)
 ```
+
+New to Switchyard? Read the [user guide](docs/user-guide.md).
 
 Then:
 
@@ -219,6 +224,7 @@ docs/                        Architecture, ADRs, protocol specs
 
 ## Documentation
 
+- **[User guide (start here)](docs/user-guide.md)**: how to use Switchyard, every setting, every use case
 - [Architecture overview](docs/architecture/overview.md)
 - [Workspaces: lifecycle, isolation, cleanup](docs/architecture/workspaces.md)
 - [Approval policies](docs/architecture/policies.md)
@@ -261,4 +267,7 @@ separate source trees. None of them is an OS-level sandbox; that is not implemen
 
 ## License
 
-[MIT](LICENSE)
+[Functional Source License 1.1, MIT Future License](LICENSE.md) (FSL-1.1-MIT): free to use, change
+and share for any purpose except a competing product or service (offering Switchyard, or what it
+does, to others as a commercial product). Each version becomes MIT two years after its release.
+Versions published before 24 November 2026 remain under the MIT license they were published with.

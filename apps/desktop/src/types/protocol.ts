@@ -13,7 +13,9 @@ export interface CoreInfo {
 export type ConnectionState =
   | { state: "connecting"; attempt: number }
   | { state: "connected"; core: CoreInfo; protocol_version: number }
-  | { state: "disconnected"; error: string; retry_in_ms: number; launched_core: boolean }
+  | { state: "disconnected"; error: string; retry_in_ms: number; launched_core: boolean; incompatible?: boolean }
+  /** Stopped from the app: nothing starts it until "Start Core". */
+  | { state: "stopped" }
   /** The page is not running inside the Switchyard desktop runtime. */
   | { state: "unavailable"; error: string };
 
@@ -82,6 +84,8 @@ export interface CoreEnvironment {
   socket_path: string;
   database_path: string;
   core_binary: string | null;
+  /** When the Core executable on disk was built (Unix ms). */
+  core_binary_modified_ms: number | null;
   core_log: string;
   auto_launch: boolean;
   desktop_version: string;
@@ -106,7 +110,7 @@ export interface Capabilities {
   file_read_tool: Support;
 }
 
-export type AgentProvider = "claude_code" | "codex";
+export type AgentProvider = "claude_code" | "codex" | "gemini";
 
 export interface AgentAvailability {
   provider: string;
@@ -205,7 +209,7 @@ export type OperationCategory =
   | "unknown";
 
 export type PolicyDecision = "allow" | "ask" | "deny";
-export type PolicyReason = "system_restriction" | "rule" | "default" | "capped";
+export type PolicyReason = "system_restriction" | "rule" | "default" | "capped" | "auto_mode";
 export type RuleScope = "project" | "workspace";
 
 export interface PolicyConditions {
@@ -280,6 +284,16 @@ export interface PolicyCategoryInfo {
   allow_supported: boolean;
   path_condition: boolean;
   command_condition: boolean;
+}
+
+/** A project's policy settings (ADR 0037). */
+export interface PolicySettings {
+  project_id: Uuid;
+  auto_mode: boolean;
+  /** 0 until first changed. */
+  revision: number;
+  updated_at_ms?: number;
+  updated_by?: string;
 }
 
 export interface EffectivePolicy {
@@ -521,6 +535,11 @@ export interface CoreMethods extends TaskMethods, IntegrationMethods {
   };
   "policies.archive": { params: { rule_id: Uuid; expected_revision: number }; result: PolicyRuleResult };
   "policies.effective": { params: { project_id: Uuid; workspace_id?: Uuid }; result: EffectivePolicy };
+  "policies.settings": { params: { project_id: Uuid }; result: PolicySettings };
+  "policies.set_auto_mode": {
+    params: { project_id: Uuid; enabled: boolean; expected_revision: number };
+    result: { settings: PolicySettings; policy_revision: number };
+  };
   "policies.evaluations": {
     params: {
       project_id?: Uuid;
@@ -583,6 +602,280 @@ export interface TaskAssignment {
   created_at_ms: number;
   started_at_ms: number | null;
   ended_at_ms: number | null;
+  /** `operator` or `workflow` (M8.1). */
+  origin: "operator" | "workflow";
+  /** The workflow step, e.g. `implement#2`. */
+  step_key: string | null;
+  /** The model asked for; null = the CLI's default. */
+  model: string | null;
+  /** The model the CLI reported it runs. */
+  actual_model: string | null;
+}
+
+// --- workflows (M8.1, ADR 0033) ---
+
+export interface RoleBinding {
+  provider: AgentProvider;
+  /** Passed to the CLI exactly; null = the CLI's own default. */
+  model: string | null;
+}
+
+export interface RoleBindings {
+  investigate: RoleBinding;
+  implement: RoleBinding;
+  review: RoleBinding;
+  /** null = same as implement. */
+  correct: RoleBinding | null;
+}
+
+export type RoleBindingsPatch = Partial<Record<keyof RoleBindings, RoleBinding>>;
+
+export interface WorkflowSettingsInfo {
+  project_id: Uuid;
+  bindings: RoleBindings;
+  /** 0 while the project uses Switchyard's defaults. */
+  revision: number;
+  warnings: string[];
+}
+
+export type WorkflowStatus = "pending" | "running" | "waiting" | "paused" | "completed" | "delivered" | "cancelled" | "failed";
+
+/** Where delivery stands (M8.2), derived from the task's integration. */
+export type DeliveryPhase =
+  | "preparing"
+  | "needs_commit"
+  | "validation_starting"
+  | "awaiting_validation_authorization"
+  | "validating"
+  | "validation_failed"
+  | "blocked"
+  | "awaiting_approval"
+  | "integrating"
+  | "delivered"
+  | "delivery_failed"
+  | "cancelled";
+
+export interface WorkflowInfo {
+  task_id: Uuid;
+  definition: string;
+  version: number;
+  status: WorkflowStatus;
+  /** `organization`: an agent organization works on the objective (M8.3). */
+  /** `triage`: reasoning decides whether review findings are fixed or disputed (ADR 0038). */
+  stage:
+    | "investigation"
+    | "implementation"
+    | "review"
+    | "correction"
+    | "triage"
+    | "testing"
+    | "delivery"
+    | "organization"
+    | null;
+  step_key: string | null;
+  reason: string | null;
+  resume_action: string | null;
+  bindings: RoleBindings;
+  workspace_id: Uuid | null;
+  corrections: number;
+  max_corrections: number;
+  warnings: string[];
+  started_by: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  ended_at_ms: number | null;
+  integration_id: Uuid | null;
+  delivery: DeliveryPhase | null;
+  /** Reasoning's plan when it split the task, in order (ADR 0040). */
+  plan?: { title: string; description?: string; done: boolean }[];
+  /** The subtask being worked on, 1-based. */
+  subtask?: number | null;
+  /** The step's agent asked this and waits for the answer (sent with `tasks.note`); Resume is refused until then. */
+  question?: string | null;
+  /** Step-through mode (ADR 0043): the workflow waits before each hand-off. */
+  step_through?: boolean;
+  /** The step that starts when you continue, while the workflow waits to start one. */
+  next_step?: string | null;
+  /** The task whose workspace and work this one continues (`tasks.start_again`). */
+  continues_task_id?: Uuid | null;
+  /** The task that took over this one's workspace and work. */
+  continued_by_task_id?: Uuid | null;
+  /** While it waits for its provider (a usage limit's reset; ADR 0049): when the step runs again or the team continues by itself. */
+  retry_at_ms?: number | null;
+}
+
+// --- agent organizations (M8.3) ---------------------------------------------------
+
+export type OrgStatus = "running" | "waiting" | "paused" | "done" | "cancelled";
+export type OrgTaskState =
+  | "planning"
+  | "delegated"
+  | "waiting"
+  | "ready"
+  | "working"
+  | "reported"
+  /** New work outside the agreed scope, waiting for the user (ADR 0046). */
+  | "proposed"
+  | "accepted"
+  | "cancelled";
+
+export interface OrgAgentInfo {
+  id: Uuid;
+  key: string;
+  title: string;
+  kind: "supervisor" | "specialist";
+  /** `null`: the lead, who reports to you. */
+  reports_to: string | null;
+  responsibility: string;
+  scope: string[];
+  capabilities: string[];
+  provider: AgentProvider;
+  model: string | null;
+  /** Why Switchyard chose this provider and model. */
+  selection: string;
+  status: "idle" | "active" | "done";
+  created_by: string;
+  depth: number;
+}
+
+export interface OrgTaskInfo {
+  key: string;
+  task_id: Uuid | null;
+  title: string;
+  description: string | null;
+  work: "coordination" | "implementation" | "investigation" | "documentation" | "testing" | "review";
+  parent: string | null;
+  owner: string;
+  scope: string[];
+  acceptance: string[];
+  depends_on: string[];
+  state: OrgTaskState;
+  corrections: number;
+  summary: string | null;
+  created_by: string;
+}
+
+export interface OrgContextEntry {
+  seq: number;
+  kind: string;
+  status: "verified" | "claim" | "proposal" | "decided" | "superseded";
+  text: string;
+  task: string | null;
+  source: string;
+  supersedes: number | null;
+  created_at_ms: number;
+}
+
+export interface OrganizationInfo {
+  task_id: Uuid;
+  workspace_id: Uuid;
+  status: OrgStatus;
+  reason: string | null;
+  agents: OrgAgentInfo[];
+  tasks: OrgTaskInfo[];
+  activity: { kind: "idle" | "supervising" | "working"; agent: string | null; task: string | null; items: string[] };
+  queued_checkpoints: number;
+  limits: Record<string, unknown>;
+  usage: {
+    supervision_turns: number;
+    max_supervision_turns: number;
+    agents: number;
+    max_agents: number;
+    tasks: number;
+    max_tasks: number;
+    cost_usd: number;
+    tokens: number;
+  };
+  question: string | null;
+  question_from: string | null;
+  context: OrgContextEntry[];
+  final_summary: string | null;
+  /** The last independent goal check (ADR 0046). */
+  goal?: OrgGoalReport | null;
+  /** Supervision turns since work was last accepted. */
+  turns_since_progress?: number;
+  /** The goal keeper's live state (ADR 0046); absent from an older Core. */
+  goal_keeper?: GoalKeeperInfo | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+/** The independent goal check of a team, as it stands now. */
+export interface GoalKeeperInfo {
+  /** Who judges; null: no agent CLI is available, so nothing is checked. */
+  referee: string | null;
+  checking: boolean;
+  due: boolean;
+  next_check_ms: number | null;
+  last_error: string | null;
+  last_error_ms: number | null;
+}
+
+export type OrgGoalVerdict = "done" | "on_track" | "drifting" | "looping";
+
+export interface OrgGoalReport {
+  verdict: OrgGoalVerdict;
+  summary: string;
+  criteria: { criterion: string; status: "met" | "partial" | "open"; evidence: string }[];
+  off_goal: string[];
+  at_ms: number;
+  by: string;
+}
+
+export interface OrgLimits {
+  max_depth: number;
+  max_agents: number;
+  max_tasks: number;
+  max_concurrent_sessions: number;
+  max_corrections: number;
+  max_retries: number;
+  max_supervision_turns: number;
+  max_minutes: number;
+  max_cost_usd: number | null;
+  max_tokens: number | null;
+}
+
+export type SkillLevel = "unknown" | "unsupported" | "basic" | "good" | "strong";
+
+export interface OrgEstimate {
+  provider: string;
+  model?: string | null;
+  skills: Record<string, SkillLevel>;
+  relative_cost?: number | null;
+  relative_speed?: number | null;
+}
+
+export interface OrgProfileInfo {
+  provider: AgentProvider;
+  model: string | null;
+  display: string;
+  summary: string;
+  runtime: Record<string, { level: SkillLevel; basis: "verified" | "reported" | "configured" | "none" }>;
+  skills: Record<string, { level: SkillLevel; basis: "verified" | "reported" | "configured" | "none" }>;
+}
+
+export interface OrgSettingsInfo {
+  project_id: Uuid;
+  limits: OrgLimits;
+  estimates: OrgEstimate[];
+  overrides: { skill: string; provider: string; model?: string | null }[];
+  revision: number;
+  profiles: OrgProfileInfo[];
+  skills: string[];
+}
+
+export interface ModelOption {
+  id: string;
+  display_name: string;
+  is_default: boolean;
+}
+
+export interface ModelCatalog {
+  provider: AgentProvider;
+  models: ModelOption[];
+  accepts_full_names: boolean;
+  source: string;
+  error: string | null;
 }
 
 export interface Task {
@@ -679,6 +972,57 @@ export interface TaskDetail {
   messages: TaskMessage[];
   findings: TaskFinding[];
   proposals: TaskProposal[];
+  workflow: WorkflowInfo | null;
+  /** The workflow's test gate runs, oldest first (ADR 0039). */
+  test_runs?: TestRunInfo[];
+  /** What the task's agents used, as their CLIs reported it. */
+  usage?: TaskUsage;
+}
+
+/** Tokens and cost of every agent turn on the task (subtasks, supervisors and checks included). */
+export interface TaskUsage {
+  /** Prompt tokens, cache reads and writes included. */
+  input_tokens: number;
+  /** The part of `input_tokens` read from the provider's cache. */
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd?: number | null;
+  turns: number;
+  /** Turns whose CLI reported no token counts. */
+  turns_without_tokens: number;
+  sessions: number;
+}
+
+export type TestKind = "unit" | "integration" | "regression" | "browser";
+
+/** One command of a test gate run. */
+export interface TestResult {
+  kind: TestKind;
+  name?: string | null;
+  command: string;
+  /** The policy's decision: allow, ask or deny. */
+  policy: string;
+  /** passed, failed, timed_out, error, refused, skipped, cancelled. */
+  status: string;
+  exit_code?: number | null;
+  duration_ms?: number;
+  stdout_tail?: string;
+  stderr_tail?: string;
+  detail?: string | null;
+}
+
+/** One run of the workflow's test gate (ADR 0039). */
+export interface TestRunInfo {
+  id: Uuid;
+  step_key: string;
+  status: "passed" | "failed" | "needs_authorization";
+  summary: string;
+  results: TestResult[];
+  ui_change: boolean;
+  authorized_by?: string;
+  started_at_ms: number;
+  ended_at_ms: number;
 }
 
 type TaskResult = { task: Task };
@@ -718,15 +1062,23 @@ export interface TaskMethods {
   "tasks.add_dependency": { params: { task_id: Uuid; depends_on: Uuid }; result: TaskResult };
   "tasks.remove_dependency": { params: { task_id: Uuid; depends_on: Uuid }; result: TaskResult };
   "tasks.assign": {
-    params: { task_id: Uuid; role: TaskRole; provider: AgentProvider; workspace_id: Uuid; start?: boolean };
+    params: { task_id: Uuid; role: TaskRole; provider: AgentProvider; workspace_id: Uuid; start?: boolean; model?: string };
     result: TaskAssignmentResult;
   };
   "tasks.start_assignment": { params: { assignment_id: Uuid }; result: TaskAssignmentResult };
   "tasks.cancel_assignment": { params: { assignment_id: Uuid; reason?: string }; result: TaskAssignmentResult };
   "tasks.note": { params: { task_id: Uuid; text: string }; result: { message: TaskMessage; delivered: boolean } };
+  "supervisor.ask": { params: { task_id: Uuid; text: string }; result: SupervisorInfo };
+  "supervisor.get": { params: { task_id: Uuid }; result: SupervisorInfo };
+  "watchdog.list": { params: Record<string, never>; result: { items: StuckItem[] } };
+  "diagnosis.get": { params: { task_id: Uuid }; result: DiagnosisResult };
   "tasks.complete": { params: TaskDecision; result: TaskResult };
   "tasks.fail": { params: TaskDecision; result: TaskResult };
   "tasks.cancel": { params: TaskDecision; result: TaskResult };
+  "tasks.start_again": {
+    params: { task_id: Uuid; keep_work?: boolean; definition?: string; lead?: { provider: AgentProvider; model: string | null } };
+    result: { task: Task; workflow: WorkflowInfo | null; start_error: string | null };
+  };
   "tasks.retry": { params: TaskDecision; result: TaskResult };
   "tasks.decide_proposal": {
     params: { proposal_id: Uuid; approve: boolean; note?: string };
@@ -971,4 +1323,114 @@ export interface IntegrationMethods {
     result: IntegrationSettingsInfo;
   };
   "integrations.delete_command": { params: { command_id: Uuid }; result: IntegrationSettingsInfo };
+  "agents.models": { params: { provider: AgentProvider; refresh?: boolean }; result: { catalog: ModelCatalog } };
+  "workflows.settings": { params: { project_id: Uuid }; result: WorkflowSettingsInfo };
+  "workflows.set_settings": { params: { project_id: Uuid; bindings: RoleBindings }; result: WorkflowSettingsInfo };
+  "workflows.start": {
+    params: {
+      task_id: Uuid;
+      overrides?: RoleBindingsPatch;
+      workspace_id?: Uuid;
+      definition?: "engineering" | "organization";
+      lead?: RoleBinding;
+    };
+    result: { workflow: WorkflowInfo };
+  };
+  "workflows.get": { params: { task_id: Uuid }; result: { workflow: WorkflowInfo | null } };
+  "workflows.pause": { params: { task_id: Uuid }; result: { workflow: WorkflowInfo } };
+  "workflows.resume": { params: { task_id: Uuid }; result: { workflow: WorkflowInfo } };
+  "workflows.set_step_through": { params: { task_id: Uuid; on: boolean }; result: { workflow: WorkflowInfo } };
+  "workflows.preview_next": {
+    params: { task_id: Uuid };
+    result: {
+      step_key: string;
+      role: string;
+      provider: string;
+      model?: string | null;
+      /** The prompt exactly as the step would receive it now. */
+      prompt: string;
+      context: Record<string, unknown>;
+    };
+  };
+  "workflows.cancel": { params: { task_id: Uuid; reason?: string }; result: { workflow: WorkflowInfo } };
+  "workflows.request_correction": { params: { task_id: Uuid; note?: string }; result: { workflow: WorkflowInfo } };
+  "organizations.get": { params: { task_id: Uuid }; result: { organization: OrganizationInfo | null } };
+  "organizations.decide_scope": {
+    params: { task_id: Uuid; key: string; approve: boolean };
+    result: { organization: OrganizationInfo | null };
+  };
+  "organizations.answer": { params: { task_id: Uuid; text: string }; result: { organization: OrganizationInfo | null } };
+  "organizations.instruct": { params: { task_id: Uuid; text: string }; result: { organization: OrganizationInfo | null } };
+  "organizations.settings": { params: { project_id: Uuid }; result: OrgSettingsInfo };
+  "organizations.set_settings": {
+    params: { project_id: Uuid; limits?: Partial<OrgLimits>; estimates?: OrgEstimate[]; overrides?: OrgSettingsInfo["overrides"] };
+    result: OrgSettingsInfo;
+  };
+}
+
+/** One message of a task's supervisor conversation (ADR 0041). */
+export interface SupervisorMessage {
+  id: Uuid;
+  sender: "operator" | "supervisor" | "core";
+  text: string;
+  /** Where the supervisor sent the work. */
+  route?: "none" | "reasoning" | "coding" | "review" | "tests" | null;
+  instruction?: string | null;
+  /** What Core did with the route. */
+  outcome?: string | null;
+  follow_up_task_id?: Uuid | null;
+  by?: string | null;
+  created_at_ms: number;
+}
+
+export interface SupervisorInfo {
+  task_id: Uuid;
+  /** The supervisor is answering the last message. */
+  thinking: boolean;
+  messages: SupervisorMessage[];
+  workspace_id?: Uuid | null;
+}
+
+/** A suspected Switchyard bug from a diagnosis (ADR 0050). */
+export interface DiagnosisBug {
+  title: string;
+  observed: string;
+  expected: string;
+  reproduce: string;
+}
+
+/** The diagnostician's answer for the task's current wait (ADR 0050): a claim. */
+export interface DiagnosisInfo {
+  cause: "provider" | "agent" | "task" | "environment" | "switchyard" | "unknown";
+  summary: string;
+  evidence: string[];
+  remedy: "resume" | "message_lead" | "ask_user" | "stop" | "none";
+  message?: string | null;
+  bug?: DiagnosisBug | null;
+  /** Which agent diagnosed. */
+  by: string;
+  /** What Switchyard did by itself. */
+  applied?: string | null;
+  at_ms: number;
+}
+
+export interface DiagnosisResult {
+  diagnosis?: DiagnosisInfo | null;
+  running: boolean;
+  last_error?: string | null;
+}
+
+/** Work the watchdog finds stuck (ADR 0045). */
+export interface StuckItem {
+  task_id: Uuid;
+  project_id: Uuid;
+  task_title: string;
+  kind: "workflow" | "team";
+  code: "resume_bounces" | "limit_reached" | "idle_team" | "orphaned_step" | "silent_agent" | "approval_waiting" | "question_waiting";
+  title: string;
+  detail: string;
+  since_ms: number;
+  session_id?: Uuid | null;
+  /** What Switchyard did by itself. */
+  remedy_applied?: string | null;
 }

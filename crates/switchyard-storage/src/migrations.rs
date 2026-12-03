@@ -17,7 +17,17 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (5, include_str!("../../../migrations/0005_tasks.sql")),
     (6, include_str!("../../../migrations/0006_integrations.sql")),
     (7, include_str!("../../../migrations/0007_integration_operations.sql")),
+    (8, include_str!("../../../migrations/0008_workflows.sql")),
+    (9, include_str!("../../../migrations/0009_workflow_delivery.sql")),
+    (10, include_str!("../../../migrations/0010_organizations.sql")),
+    (11, include_str!("../../../migrations/0011_policy_auto_mode.sql")),
+    (12, include_str!("../../../migrations/0012_workflow_tests.sql")),
+    (13, include_str!("../../../migrations/0013_task_supervisor.sql")),
+    (14, include_str!("../../../migrations/0014_gemini_provider.sql")),
 ];
+
+/// First line of a migration that rebuilds tables other tables reference.
+const FOREIGN_KEYS_OFF: &str = "-- switchyard: foreign_keys=off";
 
 pub const LATEST_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -31,11 +41,34 @@ pub(crate) fn apply(conn: &mut Connection) -> Result<(), StorageError> {
         return Err(StorageError::UnsupportedSchema { found: current, supported: LATEST_SCHEMA_VERSION });
     }
     for &(version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql).map_err(|source| StorageError::Migration { version, source })?;
-        tx.pragma_update(None, "user_version", version)
-            .map_err(|source| StorageError::Migration { version, source })?;
-        tx.commit().map_err(|source| StorageError::Migration { version, source })?;
+        // A table rebuild (copy, drop, rename) must not fire foreign key actions:
+        // dropping a referenced table would cascade into its children. SQLite only
+        // switches this outside a transaction; it is switched back on below.
+        let fk_off = sql.starts_with(FOREIGN_KEYS_OFF);
+        if fk_off {
+            conn.pragma_update(None, "foreign_keys", false)?;
+        }
+        let result = (|| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql).map_err(|source| StorageError::Migration { version, source })?;
+            if fk_off {
+                let broken: i64 = tx
+                    .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+                    .map_err(|source| StorageError::Migration { version, source })?;
+                if broken > 0 {
+                    return Err(StorageError::Corrupt(format!(
+                        "migration {version} would leave {broken} broken references; nothing was changed"
+                    )));
+                }
+            }
+            tx.pragma_update(None, "user_version", version)
+                .map_err(|source| StorageError::Migration { version, source })?;
+            tx.commit().map_err(|source| StorageError::Migration { version, source })
+        })();
+        if fk_off {
+            conn.pragma_update(None, "foreign_keys", true)?;
+        }
+        result?;
         tracing::info!(version, "applied database migration");
     }
     Ok(())
@@ -81,23 +114,61 @@ mod tests {
                 "integration_settings",
                 "integrations",
                 "messages",
+                "org_context",
+                "org_settings",
+                "organizations",
                 "policy_evaluations",
+                "policy_project_settings",
                 "policy_rule_revisions",
                 "policy_rules",
+                "policy_settings_revisions",
                 "projects",
                 "sessions",
+                "supervisor_messages",
                 "task_assignments",
                 "task_dependencies",
                 "task_proposals",
+                "task_supervisors",
+                "task_workflows",
                 "tasks",
                 "validation_commands",
                 "validation_runs",
                 "validation_steps",
+                "workflow_settings",
+                "workflow_test_runs",
                 "workspaces"
             ]
         );
         let version = storage.with_conn(|c| current_version(c)).unwrap();
         assert_eq!(version, LATEST_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn rebuilding_migrations_keep_rows_and_switch_foreign_keys_back_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            apply_up_to(&mut c, 13);
+            c.execute_batch(V3_FIXTURE).unwrap();
+        }
+        let storage = Storage::open(&path).unwrap();
+        storage
+            .with_conn(|c| {
+                let fk: bool = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+                assert!(fk, "foreign keys are on again");
+                let n: i64 = c.query_row("SELECT count(*) FROM sessions WHERE id = 's1'", [], |r| r.get(0))?;
+                assert_eq!(n, 1, "rows survive the rebuild");
+                let ap: i64 = c.query_row("SELECT count(*) FROM approvals WHERE session_id = 's1'", [], |r| r.get(0))?;
+                assert_eq!(ap, 2, "dropping the old sessions table cascaded into nothing");
+                c.execute(
+                    "INSERT INTO sessions (id, project_id, workspace_id, agent_id, provider, cwd, state, started_at, last_activity_at)
+                     VALUES ('g', 'p1', 'w1', 'a1', 'gemini', '/w', 'stopped', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -163,6 +234,44 @@ mod tests {
                     [],
                 );
                 assert!(err.is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Migration 0011 rebuilds `policy_evaluations` to accept `auto_mode`:
+    /// recorded evaluations survive unchanged and stay append-only.
+    #[test]
+    fn upgrade_to_v11_keeps_policy_evaluations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            apply_up_to(&mut c, 10);
+            c.execute_batch(
+                "INSERT INTO policy_evaluations (id, evaluated_at, trigger, project_id, session_id, adapter,
+                     tool_name, native_request_id, category, input, decision, reason, explanation, matched_rules,
+                     restrictions, policy_revision, system_version)
+                     VALUES ('e1', 1, 'request', 'p1', 's1', 'claude_code', 'Bash', 'r1', 'shell', '{}', 'ask',
+                     'default', 'asks', '[]', '[]', 0, 2);",
+            )
+            .unwrap();
+        }
+        let storage = Storage::open(&path).unwrap();
+        storage
+            .with_conn(|c| {
+                let (id, reason): (String, String) =
+                    c.query_row("SELECT id, reason FROM policy_evaluations", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                assert_eq!((id.as_str(), reason.as_str()), ("e1", "default"));
+                assert!(c.execute("DELETE FROM policy_evaluations", []).is_err(), "still append-only");
+                c.execute(
+                    "INSERT INTO policy_evaluations (id, evaluated_at, trigger, project_id, session_id, adapter,
+                         tool_name, native_request_id, category, input, decision, reason, explanation,
+                         matched_rules, restrictions, policy_revision, system_version)
+                         VALUES ('e2', 2, 'request', 'p1', 's1', 'claude_code', 'Bash', 'r2', 'shell', '{}',
+                         'allow', 'auto_mode', 'auto', '[]', '[]', 1, 3)",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -236,6 +345,49 @@ mod tests {
             .unwrap();
     }
 
+    /// Migration 0010 rebuilds `task_workflows` (to accept `organization`):
+    /// every existing workflow row survives unchanged.
+    #[test]
+    fn upgrade_to_v10_keeps_workflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            apply_up_to(&mut c, 9);
+            c.execute_batch(
+                "INSERT INTO projects VALUES ('p1', 'demo', '/repo', 1, 1);
+                 INSERT INTO tasks (id, project_id, title, kind, priority, status, origin, created_at, updated_at)
+                     VALUES ('t1', 'p1', 'T', 'general', 'normal', 'completed', 'operator', 1, 1);
+                 INSERT INTO task_workflows (task_id, project_id, definition, version, config, status, state,
+                     last_event_seq, revision, started_by, created_at, updated_at)
+                     VALUES ('t1', 'p1', 'engineering', 1, '{}', 'delivered', '{\"a\":1}', 42, 7, 'me', 1, 2);",
+            )
+            .unwrap();
+        }
+        let storage = Storage::open(&path).unwrap();
+        storage
+            .with_conn(|c| {
+                let row: (String, String, i64, i64, String) = c.query_row(
+                    "SELECT definition, status, last_event_seq, revision, state FROM task_workflows WHERE task_id = 't1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                assert_eq!(row, ("engineering".into(), "delivered".into(), 42, 7, "{\"a\":1}".into()));
+                c.execute(
+                    "INSERT INTO tasks (id, project_id, title, kind, priority, status, origin, created_at, updated_at)
+                     VALUES ('t2', 'p1', 'T', 'general', 'normal', 'ready', 'operator', 1, 1)",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO task_workflows (task_id, project_id, definition, version, config, status, state,
+                     started_by, created_at, updated_at) VALUES ('t2', 'p1', 'organization', 1, '{}', 'running', '{}', 'me', 1, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// The reserved `permissions` table was never written by Core; if
     /// something put rows there, the migration refuses (atomically) instead
     /// of dropping them.
@@ -262,6 +414,41 @@ mod tests {
     /// Upgrading an M6 database (schema 5) keeps tasks and assignments, adds
     /// no integration state and leaves earlier reviews without a recorded
     /// tree (so they cannot satisfy an integration's review requirement).
+    #[test]
+    fn upgrade_from_v8_keeps_workflows_and_allows_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            apply_up_to(&mut c, 8);
+            c.execute_batch(V3_FIXTURE).unwrap();
+            c.execute_batch(
+                "INSERT INTO tasks (id, project_id, title, kind, priority, status, origin, created_at, updated_at)
+                     VALUES ('t1', 'p1', 'Fix it', 'implementation', 'normal', 'awaiting_review', 'operator', 1, 1);
+                 INSERT INTO task_workflows (task_id, project_id, definition, version, config, workspace_id, status,
+                     stage, step_key, reason, state, last_event_seq, revision, started_by, created_at, updated_at,
+                     ended_at)
+                     VALUES ('t1', 'p1', 'engineering', 1, '{}', 'w1', 'completed', 'delivery', 'review#2', 'r',
+                     '{\"status\":\"completed\"}', 42, 7, 'desktop', 1, 2, 3);",
+            )
+            .unwrap();
+        }
+        let storage = Storage::open(&path).unwrap();
+        storage
+            .with_conn(|c| {
+                let row: (String, String, i64, i64, Option<String>) = c.query_row(
+                    "SELECT status, step_key, last_event_seq, revision, integration_id FROM task_workflows",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                assert_eq!(row, ("completed".into(), "review#2".into(), 42, 7, None), "the M8.1 row is kept");
+                c.execute_batch("UPDATE task_workflows SET status = 'delivered'")?;
+                assert!(c.execute_batch("UPDATE task_workflows SET status = 'bogus'").is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn upgrade_from_v5_keeps_tasks_and_records_no_review_tree() {
         let dir = tempfile::tempdir().unwrap();

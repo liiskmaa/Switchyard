@@ -5,10 +5,12 @@ mod agents;
 pub(crate) mod errors;
 mod events;
 mod integrations;
+mod organizations;
 mod policies;
 mod projects;
 mod system;
 mod tasks;
+mod workflows;
 mod workspaces;
 
 use std::future::Future;
@@ -156,6 +158,12 @@ pub(crate) async fn dispatch(conn: &Connection, method: &str, params: Value) -> 
         methods::PoliciesEffective::NAME => {
             typed::<methods::PoliciesEffective, _, _>(params, |p| policies::effective(state, p)).await
         }
+        methods::PoliciesSettings::NAME => {
+            typed::<methods::PoliciesSettings, _, _>(params, |p| policies::settings(state, p)).await
+        }
+        methods::PoliciesSetAutoMode::NAME => {
+            typed::<methods::PoliciesSetAutoMode, _, _>(params, |p| policies::set_auto_mode(conn, p)).await
+        }
         methods::PoliciesEvaluations::NAME => {
             typed::<methods::PoliciesEvaluations, _, _>(params, |p| policies::evaluations(state, p)).await
         }
@@ -201,6 +209,82 @@ pub(crate) async fn dispatch(conn: &Connection, method: &str, params: Value) -> 
         }
         methods::TasksDecideProposal::NAME => {
             typed::<methods::TasksDecideProposal, _, _>(params, |p| tasks::decide_proposal(conn, p)).await
+        }
+        methods::AgentsModels::NAME => {
+            typed::<methods::AgentsModels, _, _>(params, |p| workflows::models(state, p)).await
+        }
+        methods::WorkflowsSettings::NAME => {
+            typed::<methods::WorkflowsSettings, _, _>(params, |p| workflows::settings(state, p)).await
+        }
+        methods::WorkflowsSetSettings::NAME => {
+            typed::<methods::WorkflowsSetSettings, _, _>(params, |p| workflows::set_settings(conn, p)).await
+        }
+        methods::TasksStartAgain::NAME => {
+            typed::<methods::TasksStartAgain, _, _>(params, |p| workflows::start_again(conn, p)).await
+        }
+        methods::WorkflowsStart::NAME => {
+            typed::<methods::WorkflowsStart, _, _>(params, |p| workflows::start(conn, p)).await
+        }
+        methods::WorkflowsGet::NAME => {
+            typed::<methods::WorkflowsGet, _, _>(params, |p| workflows::get(state, p)).await
+        }
+        methods::WorkflowsPause::NAME => {
+            typed::<methods::WorkflowsPause, _, _>(params, |p| workflows::pause(conn, p)).await
+        }
+        methods::SupervisorAsk::NAME => {
+            typed::<methods::SupervisorAsk, _, _>(params, |p| tasks::ask_supervisor(conn, p)).await
+        }
+        methods::WatchdogList::NAME => {
+            typed::<methods::WatchdogList, _, _>(params, |p| tasks::watchdog(conn, p)).await
+        }
+        methods::DiagnosisGet::NAME => {
+            typed::<methods::DiagnosisGet, _, _>(params, |p| tasks::diagnosis(conn, p)).await
+        }
+        methods::SupervisorGet::NAME => {
+            typed::<methods::SupervisorGet, _, _>(params, |p| tasks::supervisor(conn, p)).await
+        }
+        methods::WorkflowsSetStepThrough::NAME => {
+            typed::<methods::WorkflowsSetStepThrough, _, _>(params, |p| workflows::set_step_through(conn, p))
+                .await
+        }
+        methods::WorkflowsPreviewNext::NAME => {
+            typed::<methods::WorkflowsPreviewNext, _, _>(params, |p| workflows::preview_next(conn, p)).await
+        }
+        methods::WorkflowsResume::NAME => {
+            typed::<methods::WorkflowsResume, _, _>(params, |p| workflows::resume(conn, p)).await
+        }
+        methods::WorkflowsRequestCorrection::NAME => {
+            typed::<methods::WorkflowsRequestCorrection, _, _>(params, |p| {
+                workflows::request_correction(conn, p)
+            })
+            .await
+        }
+        methods::WorkflowsCancel::NAME => {
+            typed::<methods::WorkflowsCancel, _, _>(params, |p| workflows::cancel(conn, p)).await
+        }
+        methods::OrganizationsGet::NAME => {
+            typed::<methods::OrganizationsGet, _, _>(params, |p| organizations::get(state, p)).await
+        }
+        methods::OrganizationsDecideScope::NAME => {
+            typed::<methods::OrganizationsDecideScope, _, _>(params, |p| {
+                organizations::decide_scope(state, p)
+            })
+            .await
+        }
+        methods::OrganizationsInstruct::NAME => {
+            typed::<methods::OrganizationsInstruct, _, _>(params, |p| organizations::instruct(state, p)).await
+        }
+        methods::OrganizationsAnswer::NAME => {
+            typed::<methods::OrganizationsAnswer, _, _>(params, |p| organizations::answer(state, p)).await
+        }
+        methods::OrganizationsSettings::NAME => {
+            typed::<methods::OrganizationsSettings, _, _>(params, |p| organizations::settings(state, p)).await
+        }
+        methods::OrganizationsSetSettings::NAME => {
+            typed::<methods::OrganizationsSetSettings, _, _>(params, |p| {
+                organizations::set_settings(state, p)
+            })
+            .await
         }
         methods::IntegrationsList::NAME => {
             typed::<methods::IntegrationsList, _, _>(params, |p| integrations::list(state, p)).await

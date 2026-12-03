@@ -11,6 +11,7 @@ import { isWorkspaceEvent, listWorkspaces } from "../workspaces/api";
 import { isTaskEvent, listTasks } from "./api";
 import { ROLE_LABEL, STATUS_LABEL, statusTone } from "./labels";
 import { TaskDetailView } from "./TaskDetailView";
+import { taskTree } from "./tree";
 import { TaskForm } from "./TaskForm";
 
 /**
@@ -42,6 +43,11 @@ export function TasksView() {
     refreshOn: isWorkspaceEvent,
   });
   const list = tasks.data ?? [];
+  // Subtasks are working items of their main task: once finished or cancelled they leave the list
+  // (they stay on the main task's page). The selected one stays visible.
+  const shown = list.filter(
+    (t) => t.parent_task_id === null || !["completed", "cancelled"].includes(t.status) || t.id === taskId,
+  );
 
   if (projects.data && projects.data.length === 0) {
     return (
@@ -57,7 +63,7 @@ export function TasksView() {
   // The selected task stays open after it is completed or cancelled, even though the list hides it.
   const selected = taskId;
   return (
-    <div className="page">
+    <div className="page page-wide">
       <PageHeader
         title="Tasks"
         subtitle="Durable work that agents investigate, implement and review. Agents report back; you decide what happens next."
@@ -88,7 +94,7 @@ export function TasksView() {
         </select>
         <label className="check">
           <input type="checkbox" checked={includeClosed} onChange={(e) => setIncludeClosed(e.target.checked)} /> Show completed and
-          cancelled
+          cancelled tasks (finished subtasks stay on their main task)
         </label>
       </div>
       {tasks.error ? <ErrorNotice title="Cannot load tasks" message={tasks.error.message} code={tasks.error.code} /> : null}
@@ -106,21 +112,29 @@ export function TasksView() {
       ) : null}
       <div className="split">
         <div className="list" role="listbox" aria-label="Tasks">
-          {list.length === 0 && tasks.data ? (
+          {shown.length === 0 && tasks.data ? (
             <EmptyState icon="approvals" title="No tasks">
               Create a task, then assign an agent to investigate or implement it.
             </EmptyState>
           ) : null}
-          {list.map((t) => (
+          {taskTree(shown).map(({ task: t, depth, last, orphan, children }) => (
             <button
               key={t.id}
               type="button"
               role="option"
               aria-selected={t.id === selected}
-              className={`list-item${t.id === selected ? " active" : ""}`}
+              aria-level={depth + 1}
+              className={`list-item${t.id === selected ? " active" : ""}${depth > 0 ? " subtask" : ""}`}
+              style={depth > 0 ? { paddingLeft: `${12 + depth * 18}px` } : undefined}
               onClick={() => navigate("tasks", { taskId: t.id })}
             >
+              {orphan ? <span className="list-item-parent">↳ part of a task not shown</span> : null}
               <span className="list-item-title">
+                {depth > 0 ? (
+                  <span className="tree-branch" aria-hidden="true">
+                    {last ? "└" : "├"}
+                  </span>
+                ) : null}
                 {t.title}
                 <Badge tone={statusTone(t.status)}>{STATUS_LABEL[t.status]}</Badge>
                 {t.pending_proposals > 0 ? <Badge tone="warn">{t.pending_proposals} proposed</Badge> : null}
@@ -129,6 +143,7 @@ export function TasksView() {
                 {t.open_assignment
                   ? `${ROLE_LABEL[t.open_assignment.role]} · ${providerName(t.open_assignment.provider)} · `
                   : ""}
+                {children > 0 ? `${children} subtask${children > 1 ? "s" : ""} · ` : ""}
                 {t.priority} · {formatRelative(t.updated_at_ms, now)}
               </span>
             </button>
