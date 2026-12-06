@@ -63,3 +63,15 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+
+# Every IPC result is redacted (ADR 0051). Unoptimized, the regex engine takes
+# seconds over a large task description, so debug Cores time out requests that a
+# release Core answers in a fraction of a second.
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
