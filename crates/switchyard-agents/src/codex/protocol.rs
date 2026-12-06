@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::event::{
     AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
     MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, TokenUsage, ToolOutcome, bound_json, truncate,
+    truncate_middle,
 };
 use crate::failure;
 use crate::model::PermissionDecision;
@@ -767,6 +768,8 @@ impl Protocol {
                     tool_name: "shell".into(),
                     input,
                     input_truncated,
+                    command: Some(truncate(&command, MAX_DURABLE_INPUT).0),
+                    cwd: str_of(item, "cwd").map(str::to_owned),
                 });
             }
             "fileChange" => {
@@ -778,6 +781,8 @@ impl Protocol {
                     tool_name: "apply_patch".into(),
                     input,
                     input_truncated,
+                    command: None,
+                    cwd: None,
                 });
             }
             k if SILENT_ITEMS.contains(&k) => {}
@@ -788,6 +793,8 @@ impl Protocol {
                     tool_name: other.to_owned(),
                     input,
                     input_truncated,
+                    command: None,
+                    cwd: None,
                 });
                 step.warn(format!(
                     "Codex started a {other} item, which does not pass through Switchyard approval"
@@ -820,17 +827,18 @@ impl Protocol {
                 }
             }
             "commandExecution" => {
-                let mut output = str_of(item, "aggregatedOutput").unwrap_or_default().to_owned();
-                if let Some(code) = item.get("exitCode").and_then(Value::as_i64) {
-                    output = format!("exit code {code}\n{output}");
-                }
-                let (output, output_truncated) = truncate(&output, MAX_DURABLE_TEXT);
+                // Codex merges stdout and stderr into `aggregatedOutput`.
+                let output = str_of(item, "aggregatedOutput").unwrap_or_default();
+                let (output, output_truncated) = truncate_middle(output, MAX_DURABLE_TEXT);
                 step.event(AgentEvent::ToolFinished {
                     tool_use_id: id.to_owned(),
                     tool_name: Some("shell".into()),
                     outcome,
                     output,
                     output_truncated,
+                    exit_code: item.get("exitCode").and_then(Value::as_i64),
+                    run_ms: item.get("durationMs").and_then(Value::as_u64),
+                    stderr: None,
                 });
             }
             "fileChange" => {
@@ -845,6 +853,9 @@ impl Protocol {
                     outcome,
                     output: truncate(&paths.join("\n"), MAX_DURABLE_TEXT).0,
                     output_truncated: false,
+                    exit_code: None,
+                    run_ms: None,
+                    stderr: None,
                 });
             }
             k if SILENT_ITEMS.contains(&k) => {}
@@ -855,6 +866,9 @@ impl Protocol {
                     outcome,
                     output: String::new(),
                     output_truncated: false,
+                    exit_code: None,
+                    run_ms: None,
+                    stderr: None,
                 });
             }
         }

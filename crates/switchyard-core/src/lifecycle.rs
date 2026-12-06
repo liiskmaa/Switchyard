@@ -62,6 +62,9 @@ impl RunningCore {
 
 /// Starts Core. Returns once the socket is accepting connections.
 pub async fn start(config: CoreConfig) -> Result<RunningCore, CoreError> {
+    // Core's own secret-named environment (tokens, API keys) is redacted from
+    // everything it stores or sends (ADR 0051).
+    switchyard_events::redact::register_secret_env(std::env::vars());
     let paths = config.paths.clone();
     let paths = &paths;
     create_private_dir(&paths.data_dir)?;

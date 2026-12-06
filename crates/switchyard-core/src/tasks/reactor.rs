@@ -519,6 +519,15 @@ fn apply_report(
     Ok(Ok(Applied::Ended(session_id)))
 }
 
+const LOST_REPORT: &str =
+    "no report found; the final message was longer than Switchyard records, so a report at its end was lost";
+
+/// Whether a `malformed_report` message's summary says the turn had no report
+/// block at all (rather than one Switchyard could not use).
+pub(crate) fn is_missing_report(summary: &str) -> bool {
+    summary == ReportError::Missing.to_string() || summary == LOST_REPORT
+}
+
 /// A turn ended without a usable report: recorded for the operator; the
 /// assignment stays active (the operator can send a note or cancel it).
 #[allow(clippy::too_many_arguments)]
@@ -543,14 +552,14 @@ fn record_unusable_turn(
             MessageKind::StatusUpdate,
             format!(
                 "the turn ended ({}) without a report",
-                if interrupted { "interrupted".to_owned() } else { reason.clone().unwrap_or_else(|| "failed".into()) }
+                if interrupted {
+                    "interrupted".to_owned()
+                } else {
+                    reason.clone().unwrap_or_else(|| "failed".into())
+                }
             ),
         ),
-        ReportError::Missing if truncated => (
-            MessageKind::MalformedReport,
-            "no report found; the final message was longer than Switchyard records, so a report at its end was lost"
-                .to_owned(),
-        ),
+        ReportError::Missing if truncated => (MessageKind::MalformedReport, LOST_REPORT.to_owned()),
         other => (MessageKind::MalformedReport, other.to_string()),
     };
     let start = text.len().saturating_sub(EXCERPT);

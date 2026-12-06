@@ -95,6 +95,11 @@ pub fn prepend_path(env: &mut Vec<(OsString, OsString)>, dir: &Path) {
 
 /// Spawns `spec` with piped stdio in a new process group.
 pub fn spawn(spec: &ProcessSpec) -> Result<Child, ProcessError> {
+    // Whatever secret this agent is given (an API key) must never come back
+    // through its output into the journal or a client (ADR 0051).
+    switchyard_events::redact::register_secret_env(
+        spec.env.iter().filter_map(|(k, v)| Some((k.to_str()?, v.to_str()?))),
+    );
     Command::new(&spec.program)
         .args(&spec.args)
         .current_dir(&spec.cwd)
@@ -217,6 +222,34 @@ pub async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> s
     }
 }
 
+/// A child's stderr tail and the task draining it. The exit report reads the
+/// tail through [`StderrTail::finish`], which first waits (bounded) for the
+/// drain to reach end of stream: the process can be reaped before the drain
+/// task has read the last bytes, and under load the tail was then empty.
+#[derive(Debug)]
+pub struct StderrTail {
+    buffer: std::sync::Arc<std::sync::Mutex<TailBuffer>>,
+    drain: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StderrTail {
+    pub fn new(
+        buffer: std::sync::Arc<std::sync::Mutex<TailBuffer>>,
+        drain: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self { buffer, drain: Some(drain) }
+    }
+
+    /// The tail once stderr has ended, or after `wait` (a grandchild such as a
+    /// background job can keep the pipe open).
+    pub async fn finish(&mut self, wait: Duration) -> String {
+        if let Some(drain) = self.drain.take() {
+            let _ = tokio::time::timeout(wait, drain).await;
+        }
+        self.buffer.lock().map(|t| t.contents()).unwrap_or_default()
+    }
+}
+
 /// Keeps the last `capacity` bytes written to it (for stderr diagnostics).
 #[derive(Debug)]
 pub struct TailBuffer {
@@ -249,6 +282,29 @@ mod tests {
     use tokio::io::BufReader;
 
     use super::*;
+
+    #[tokio::test]
+    async fn the_stderr_tail_waits_for_the_drain_to_end() {
+        // The race seen under load: the child is reaped before its drain task
+        // has stored the last stderr bytes. `finish` waits for the drain's end.
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(TailBuffer::new(64)));
+        let late = std::sync::Arc::clone(&buffer);
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            late.lock().unwrap().push(b"fatal: boom");
+        });
+        let mut tail = StderrTail::new(buffer, drain);
+        assert_eq!(tail.finish(Duration::from_secs(5)).await, "fatal: boom");
+    }
+
+    #[tokio::test]
+    async fn a_stderr_pipe_held_open_does_not_block_the_exit_report() {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(TailBuffer::new(64)));
+        buffer.lock().unwrap().push(b"partial");
+        let drain = tokio::spawn(std::future::pending::<()>());
+        let mut tail = StderrTail::new(buffer, drain);
+        assert_eq!(tail.finish(Duration::from_millis(50)).await, "partial");
+    }
 
     #[tokio::test]
     async fn bounded_lines_resync_after_oversized_line() {

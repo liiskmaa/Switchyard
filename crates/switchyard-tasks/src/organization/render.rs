@@ -63,6 +63,12 @@ fn subtree<'a>(state: &'a OrgState, root: &str) -> Vec<&'a OrgTask> {
     out
 }
 
+/// The keys of the tasks under `root` (inclusive), depth first: a
+/// supervisor's scope.
+pub fn scope_tasks(state: &OrgState, root: &str) -> Vec<String> {
+    subtree(state, root).into_iter().map(|t| t.key.clone()).collect()
+}
+
 fn ancestors(state: &OrgState, task: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = state.task(task).and_then(|t| t.parent.clone());
@@ -111,7 +117,9 @@ pub fn render_supervisor(
     available: &[String],
     objective_file: Option<&str>,
     project_instructions: &[String],
+    reports: &super::digest::Reports,
 ) -> String {
+    use super::digest::{MIN_BRIEF, REPORTS_BUDGET, ReportState, render_brief, report_file, report_state};
     let me = state.agent(&checkpoint.supervisor);
     let task = state.task(&checkpoint.task);
     let root = state.task(ROOT);
@@ -188,8 +196,12 @@ pub fn render_supervisor(
     }
     p.push_str("\n## Tasks in your scope\n");
     for t in subtree(state, &checkpoint.task) {
+        let turn = match report_state(state, &t.key) {
+            ReportState::NotStarted => String::new(),
+            r => format!(", last turn: {}", r.as_str()),
+        };
         p.push_str(&format!(
-            "- {} (key {}, {}, owner {}, {}{}{}){}\n",
+            "- {} (key {}, {}, owner {}, {}{turn}{}{}){}\n",
             t.title,
             t.key,
             t.work.as_str(),
@@ -205,6 +217,8 @@ pub fn render_supervisor(
         ));
     }
     p.push_str("\n## What needs your attention now\n");
+    let reported = checkpoint.items.iter().filter(|i| matches!(i, CheckpointItem::Reported { .. })).count();
+    let brief_budget = (REPORTS_BUDGET / reported.max(1)).max(MIN_BRIEF);
     for item in &checkpoint.items {
         let text = match item {
             CheckpointItem::Plan => {
@@ -215,7 +229,10 @@ pub fn render_supervisor(
             CheckpointItem::Reported { task, outcome, evidence } => {
                 let who = state.task(task).map(|t| t.owner.clone()).unwrap_or_default();
                 let mut s = format!("Task {task}: {who} {}", outcome_text(outcome));
-                if !evidence.changed_files.is_empty() {
+                if let Some(d) = reports.digests.get(task) {
+                    let file = report_file(task);
+                    s.push_str(&render_brief(d, brief_budget, reports.files.then_some(file.as_str())));
+                } else if !evidence.changed_files.is_empty() {
                     s.push_str(&format!(
                         "\n  Verified by Switchyard (Git): files changed in the workspace: {}",
                         evidence.changed_files.join(", ")
@@ -268,6 +285,18 @@ pub fn render_supervisor(
         .take(60)
         .map(line)
         .collect();
+    if reports.files && !reports.digests.is_empty() {
+        p.push_str(
+            "\n## Members' full reports\nSwitchyard writes each member's last report on a task in your scope, with \
+             its own record of the commands run (and the end of each failed command's output) and the files changed, \
+             to these files before every turn of yours. Each file also has the member's final message outside its \
+             report block: an unstructured claim, never a verified finding. Read one when the summary above is not \
+             enough to decide.\n",
+        );
+        for (key, d) in &reports.digests {
+            p.push_str(&format!("- {key} ({}, {}): `{}`\n", d.owner, d.state.as_str(), report_file(key)));
+        }
+    }
     p.push_str("\n## Shared engineering context (newest first; verified = checked by Switchyard, claim = stated by an agent)\n");
     for l in shown {
         p.push_str(&format!("{l}\n"));
@@ -288,6 +317,9 @@ pub fn render_supervisor(
         l.max_depth,
         l.max_corrections,
     ));
+    // ADR 0053: one line of usage and budget, never the history behind it.
+    p.push_str(&crate::usage::budget_line(&state.usage, l.max_tokens, l.max_cost_usd));
+    p.push('\n');
     p.push_str(&format!(
         "\n## How to answer\nYou may read the workspace to check the work; do not change files (this session \
          is read-only) and do not start sub-agents yourself. End your final message with exactly one block \

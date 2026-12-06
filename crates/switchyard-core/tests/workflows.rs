@@ -495,7 +495,7 @@ async fn step_through_holds_each_hand_off_and_previews_it() {
         .unwrap();
     let preview = f.client.call::<WorkflowsPreviewNext>(TaskIdParams { task_id: task }).await.unwrap();
     assert_eq!((preview.step_key.as_str(), preview.role.as_str()), ("implement#1", "implement"));
-    assert!(preview.prompt.starts_with("SWITCHYARD TASK CONTEXT v6"));
+    assert!(preview.prompt.starts_with("SWITCHYARD TASK CONTEXT v8"));
     assert_eq!(preview.context["investigation"]["summary"], "found");
     assert_eq!(preview.context["operator_notes"], json!(["Keep the change small."]));
 

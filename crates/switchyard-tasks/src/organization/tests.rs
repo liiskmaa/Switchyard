@@ -44,6 +44,7 @@ fn objective() -> OrgTask {
         current_instructions: vec![],
         summary: None,
         created_by: "user".into(),
+        last_turn: None,
     }
 }
 
@@ -61,6 +62,8 @@ fn empty() -> OrgState {
         started_at_ms: 0,
         cost_usd: 0.0,
         tokens: 0,
+        usage: Default::default(),
+        supervisor_sessions: Default::default(),
         question_from: None,
         final_summary: None,
         sessions: BTreeMap::new(),
@@ -127,7 +130,11 @@ fn supervise(state: &OrgState, agent: &str, json: &str) -> Decision {
 }
 
 fn worked(state: &OrgState, task: &str, outcome: WorkerOutcome, evidence: Evidence) -> Decision {
-    decide(state, &Input::Worked { task: task.into(), outcome, evidence, now_ms: T0 + 2 }).unwrap()
+    decide(
+        state,
+        &Input::Worked { task: task.into(), outcome, evidence, report_incomplete: false, now_ms: T0 + 2 },
+    )
+    .unwrap()
 }
 
 const PLAN: &str = r#"{"summary": "One implementer is enough",
@@ -500,7 +507,15 @@ fn prompts_carry_scope_evidence_and_status_labels() {
             supersedes: None,
         })
         .collect();
-    let p = render_supervisor(&d.state, checkpoint, &entries, &["codex: gpt-6-luna".into()], None, &[]);
+    let p = render_supervisor(
+        &d.state,
+        checkpoint,
+        &entries,
+        &["codex: gpt-6-luna".into()],
+        None,
+        &[],
+        &Default::default(),
+    );
     assert!(p.contains("\"role\": \"supervise\"") && p.contains("OUTSIDE the task's scope: x"));
     assert!(p.contains("(verified, from core)") && p.contains("```switchyard-org"));
     assert!(p.contains("one session at a time"));
@@ -723,6 +738,52 @@ fn a_spent_turn_budget_is_named_for_the_watchdog() {
     assert_eq!(d.state.reason, s.spent_limit());
     s.limits.max_supervision_turns += 10;
     assert_eq!(s.spent_limit(), None, "a raised limit is no longer spent");
+}
+
+/// ADR 0053: the token and cost limits are checked against the usage Core
+/// set from the journal; turns without counts are named, never counted as 0.
+#[test]
+fn a_measured_token_budget_stops_new_work_and_names_the_lower_bound() {
+    use crate::usage::{Ended, Tokens, Totals, Turn};
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.limits.max_tokens = Some(1_000);
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    let mut t = Totals::default();
+    t.add(&Turn {
+        ended: Ended::Failed,
+        tokens: Some(Tokens { total_tokens: 999, ..Tokens::default() }),
+        cost_usd: Some(0.4),
+        retry: false,
+    });
+    s.set_usage(t.clone());
+    assert_eq!((s.tokens, s.spent_limit()), (999, None), "below the limit");
+    t.add(&Turn {
+        ended: Ended::Failed,
+        tokens: Some(Tokens { total_tokens: 1, ..Tokens::default() }),
+        cost_usd: None,
+        retry: true,
+    });
+    t.add(&Turn { ended: Ended::Interrupted, tokens: None, cost_usd: None, retry: false });
+    s.set_usage(t);
+    assert_eq!(s.tokens, 1_000);
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting, "no supervision turn starts");
+    assert!(matches!(d.state.activity, Activity::Idle));
+    let reason = d.state.reason.unwrap();
+    assert!(
+        reason.contains("token limit (1000 tokens measured, at least: 1 turn reported no token counts)"),
+        "{reason}"
+    );
+    // A cost limit counts the estimates only, and says when some are missing.
+    let mut c = s.clone();
+    c.limits.max_tokens = None;
+    c.limits.max_cost_usd = Some(0.4);
+    let reason = c.spent_limit().unwrap();
+    assert!(
+        reason.contains("($0.40 estimated at API prices, at least: 2 turns reported no estimate)"),
+        "{reason}"
+    );
 }
 
 /// The loop of 2026-11-30: Resume at a spent turn budget stopped at the same
@@ -1011,7 +1072,7 @@ fn work_for_a_provider_that_is_out_goes_to_the_supervisor_until_it_is_back() {
     assert_eq!(checkpoint.supervisor, LEAD);
     assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
     assert!(d.state.task("greet").unwrap().summary.as_deref().unwrap().contains("claude_code is out"));
-    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[]);
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[], &Default::default());
     assert!(prompt.contains("## Providers that are out"), "{prompt}");
     assert!(prompt.contains("could not run"), "{prompt}");
     // An hour later it is tried again.
@@ -1231,7 +1292,10 @@ fn the_objective_file_carries_the_whole_description() {
 
     let checkpoint =
         Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
-    let with = render_supervisor(&s, &checkpoint, &[], &[], Some(OBJECTIVE_FILE), &[]);
+    let with = render_supervisor(&s, &checkpoint, &[], &[], Some(OBJECTIVE_FILE), &[], &Default::default());
     assert!(with.contains("`.switchyard/objective.md`") && with.contains("name the sections"));
-    assert!(!render_supervisor(&s, &checkpoint, &[], &[], None, &[]).contains("objective.md"));
+    assert!(
+        !render_supervisor(&s, &checkpoint, &[], &[], None, &[], &Default::default())
+            .contains("objective.md")
+    );
 }

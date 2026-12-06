@@ -79,6 +79,20 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   `organization::Input::Advise` (a claim by `diagnostician`), UI `features/workflows/DiagnosisCard.tsx`. Its only
   automatic remedies: Resume (at most 2 per task) and the diagnosis handed to a team's lead; once per distinct wait.
   A suspected Switchyard bug gets a bug report; never work around or patch Switchyard at runtime from it.
+- Members' reports for supervisors (ADR 0052): pure `crates/switchyard-tasks/src/organization/digest.rs`
+  (`ReportDigest`, `render_brief`/`render_full`, `check_test`, `report_state`, `TurnEnd` on `OrgTask.last_turn`),
+  Core `TaskService::reports` in `tasks/organization.rs` (rebuilt from the stored report, the command ledger and Git
+  before every supervision turn; never stored), files `.switchyard/report-<task>.md`, `organizations.get`
+  `report_state` (`incomplete`/`unusable`/`no_report` are distinct). Report format v7: `evidence`, `tests_run`,
+  `open_questions`, `blockers` (claims); context v8: a complete example block per role. The member's final message
+  outside its block (`final_message`, an unstructured claim) and failed commands' output tails (`OUTPUT_TAIL`,
+  `TAILS_BUDGET`) come from the journal, redacted.
+- Usage attribution and budgets (ADR 0053): pure `crates/switchyard-tasks/src/usage.rs` (`turns`, `Totals`,
+  `breakdown`, `budget_line`), Core `tasks/usage.rs` (journal turns attributed by assignment segments,
+  `organization.work_started.assignment_id`, `OrgState.supervisor_sessions`); `decide_in_tx` sets
+  `OrgState::set_usage` from the journal before every team decision. Tokens measured, cost an API-price
+  estimate, billing unavailable; a missing figure is counted, never 0; never store usage a second time. UI
+  `features/workflows/TeamUsage.tsx`.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.
@@ -116,8 +130,8 @@ cargo test -p switchyard-core --test team_faults -- --test-threads=4   # team fa
 cargo test -p switchyard-core --test gemini             # ADR 0044: Gemini over ACP via the fake (asks, answers, cancel, resume)
 SWITCHYARD_REAL_GEMINI=1 cargo test -p switchyard-core --test real_gemini -- --ignored   # real Gemini CLI 0.70.0, API key
 cargo test -p switchyard-git --test integrate           # Git integration primitives on temp repos
-SWITCHYARD_REAL_CLAUDE=1 cargo test -p switchyard-core --test real_claude -- --ignored   # real CLI, paid
-SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_codex -- --ignored     # real CLI, paid
+SWITCHYARD_REAL_CLAUDE=1 cargo test -p switchyard-core --test real_claude -- --ignored   # real CLI, uses model quota
+SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_codex -- --ignored     # real CLI, uses model quota
 SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_tasks -- --ignored
 SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_integration -- --ignored
 ```
@@ -302,7 +316,11 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
     assignments (`origin: workflow`, step key `org:<task>#n`). One session at a time per organization.
   - Evidence for supervisors comes from Git and Core's records (`evidence`), never from reports alone.
     Only Core and the user write `verified` context.
-  - Instructions reach the next turn's context; never claim a running turn was redirected. Core may
+  - Instructions reach the next turn's context; never claim a running turn was redirected.
+  - The three-failure observation counts only failed tool operations without an exit code
+    (`organization::counts_as_tool_failure`, ADR 0036 addendum): a command that ran and exited non-zero is
+    evidence. Claude's Bash exit code comes from its result's `Exit code N` line (verified 2.1.337); Gemini
+    reports none, so its non-zero exits still count. Core may
     interrupt a turn that leaves its scope; it never answers a permission request on that path.
   - No built-in skill estimates: selection uses verified capabilities and the user's estimates only.
   - The objective completes only through M7 delivery; the lead's "done" passes the review gate first.

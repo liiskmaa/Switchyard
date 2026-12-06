@@ -157,6 +157,24 @@ pub(super) fn validation_config(
     Ok(lines.join("\n"))
 }
 
+/// Whether the operator's authorization covers this stored command: its exact
+/// line, or the redacted line shown at the command's current version. A line with
+/// nothing redacted must match exactly; a version from another edit never matches.
+fn authorizes(
+    a: &switchyard_protocol::methods::ValidationAuthorization,
+    cmd: &CommandRecord,
+    line: &str,
+) -> bool {
+    if a.command_id != cmd.id {
+        return false;
+    }
+    if a.command_line == line {
+        return true;
+    }
+    let shown = switchyard_events::redact::redact_str(line);
+    shown != line && a.command_line == shown && a.version == Some(cmd.updated_at_ms)
+}
+
 fn plan(c: &Connection, i: &IntegrationRecord) -> Result<Vec<ValidationPlanEntry>, StorageError> {
     store::commands(c, i.project_id)?
         .into_iter()
@@ -165,6 +183,7 @@ fn plan(c: &Connection, i: &IntegrationRecord) -> Result<Vec<ValidationPlanEntry
             let e = evaluate_command(c, i.project_id, i.workspace_id, &cmd.argv)?;
             Ok(ValidationPlanEntry {
                 command_id: cmd.id,
+                version: cmd.updated_at_ms,
                 command_line: command_line(&cmd.argv),
                 name: cmd.name,
                 policy_decision: e.decision.as_str().into(),
@@ -424,10 +443,10 @@ impl IntegrationService {
                     let line = command_line(&cmd.argv);
                     let (authorized_by, status) = match e.decision {
                         Decision::Allow => (Some("policy".to_owned()), StepStatus::Pending),
-                        // Authorization names the exact command line the operator saw.
-                        Decision::Ask
-                            if authorize.iter().any(|a| a.command_id == cmd.id && a.command_line == line) =>
-                        {
+                        // Authorization names the exact command line the operator saw
+                        // (ADR 0051): as stored, or as shown with its secrets redacted
+                        // at exactly this version of the command.
+                        Decision::Ask if authorize.iter().any(|a| authorizes(a, cmd, &line)) => {
                             (Some(actor.clone()), StepStatus::Pending)
                         }
                         Decision::Ask | Decision::Deny => (None, StepStatus::Refused),

@@ -174,6 +174,7 @@ fn command_wire(c: CommandRecord) -> ValidationCommandConfig {
         timeout_secs: c.timeout_secs,
         enabled: c.enabled,
         position: c.position,
+        version: c.updated_at_ms,
     }
 }
 
@@ -585,6 +586,14 @@ impl IntegrationService {
             timeout_secs: p.timeout_secs,
         };
         validate_command(&cmd).map_err(|e| invalid_params(e.to_string()))?;
+        // Stored as written (it is run exactly); shown redacted (ADR 0051). The mark
+        // means it was copied from that display.
+        if cmd.argv.iter().any(|a| a.contains(switchyard_events::redact::MARK)) {
+            return Err(invalid_params(format!(
+                "the command contains {}: part of it was hidden as a secret when it was shown; enter it in full again",
+                switchyard_events::redact::MARK
+            )));
+        }
         let project_id = p.project_id;
         self.settings(project_id).await?;
         commit_checked(&self.inner.storage, &self.inner.bus, move |tx| {

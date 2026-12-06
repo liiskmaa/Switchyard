@@ -138,22 +138,33 @@ pub(crate) fn objective_for(c: &Connection, task: &TaskRecord) -> Result<Option<
 /// `.switchyard` folder of the project's own (one without Switchyard's
 /// `.gitignore`); a failure only means the prompts do not mention the file.
 pub(crate) async fn write_objective(workspace: &str, content: String) -> bool {
+    write_briefing(workspace, vec![("objective.md".into(), content)]).await
+}
+
+/// Writes files (by name) into the workspace's briefing folder, with the same
+/// guarantees as [`write_objective`]: the members' report files (ADR 0052).
+pub(crate) async fn write_briefing(workspace: &str, files: Vec<(String, String)>) -> bool {
     let workspace = std::path::PathBuf::from(workspace);
-    let result = tokio::task::spawn_blocking(move || write_objective_sync(&workspace, &content)).await;
+    let result = tokio::task::spawn_blocking(move || write_briefing_sync(&workspace, &files)).await;
     match result {
         Ok(Ok(written)) => written,
         Ok(Err(err)) => {
-            tracing::warn!(?err, "cannot write the objective file");
+            tracing::warn!(?err, "cannot write the briefing files");
             false
         }
         Err(err) => {
-            tracing::warn!(?err, "cannot write the objective file");
+            tracing::warn!(?err, "cannot write the briefing files");
             false
         }
     }
 }
 
+#[cfg(test)]
 fn write_objective_sync(workspace: &std::path::Path, content: &str) -> std::io::Result<bool> {
+    write_briefing_sync(workspace, &[("objective.md".into(), content.into())])
+}
+
+fn write_briefing_sync(workspace: &std::path::Path, files: &[(String, String)]) -> std::io::Result<bool> {
     use std::io::Write;
     let dir = workspace.join(org::BRIEFING_DIR);
     match std::fs::symlink_metadata(&dir) {
@@ -181,7 +192,13 @@ fn write_objective_sync(workspace: &std::path::Path, content: &str) -> std::io::
         })
     };
     put(".gitignore", org::BRIEFING_GITIGNORE)?;
-    put("objective.md", content)?;
+    for (name, text) in files {
+        // Names are Core's own (`objective.md`, `report-<task key>.md`); never a path.
+        if name.contains('/') || name.starts_with('.') {
+            continue;
+        }
+        put(name, text)?;
+    }
     Ok(true)
 }
 
@@ -489,6 +506,7 @@ impl TaskService {
                 current_instructions: Vec::new(),
                 summary: None,
                 created_by: started_by.clone(),
+                last_turn: None,
             };
             let empty = OrgState {
                 status: OrgStatus::Running,
@@ -503,6 +521,8 @@ impl TaskService {
                 started_at_ms: now,
                 cost_usd: 0.0,
                 tokens: 0,
+                usage: Default::default(),
+                supervisor_sessions: Default::default(),
                 question_from: None,
                 final_summary: None,
                 sessions: BTreeMap::new(),
@@ -769,6 +789,19 @@ impl TaskService {
             None => false,
         };
         let instructions = super::assign::project_instructions(&w.path);
+        let mut reports = self.reports(&rec, &state, &checkpoint.task).await;
+        if !reports.digests.is_empty() {
+            let files = reports
+                .digests
+                .iter()
+                .map(|(k, d)| {
+                    let text =
+                        switchyard_events::redact::redact_str(&org::digest::render_full(d)).into_owned();
+                    (org::digest::report_file_name(k), text)
+                })
+                .collect();
+            reports.files = write_briefing(&w.path, files).await;
+        }
         let prompt = org::render_supervisor(
             &state,
             &checkpoint,
@@ -776,6 +809,7 @@ impl TaskService {
             &available,
             objective.then_some(org::OBJECTIVE_FILE),
             &instructions,
+            &reports,
         );
         let provider: AgentProvider = agent
             .provider
@@ -820,6 +854,7 @@ impl TaskService {
                 return Ok(Err(invalid_state("the organization moved on")));
             }
             state.sessions.insert(key.clone(), session_id);
+            state.supervisor_sessions.insert(session_id, key.clone());
             state.turn_after_seq = switchyard_storage::events::last_seq(tx)?.unwrap_or(0);
             let value = serde_json::to_value(&state).map_err(corrupt)?;
             org_store::update(
@@ -1015,6 +1050,151 @@ impl TaskService {
         Evidence { changed_files: changed, outside_scope: outside }
     }
 
+    /// The last assistant message of a session (a member's final message), and
+    /// whether the journal cut it. Redacted on read (ADR 0051).
+    async fn last_message(&self, session_id: Uuid) -> Option<(String, bool)> {
+        let mut last = None;
+        let mut after = 0;
+        loop {
+            let page = self
+                .bus
+                .read(EventFilter {
+                    after_seq: Some(after),
+                    session_id: Some(session_id),
+                    event_types: vec!["agent.message".into()],
+                    limit: 500,
+                    ..Default::default()
+                })
+                .await
+                .ok()?;
+            if let Some(e) = page.last()
+                && let Ok(DomainEvent::AgentMessage { text, truncated, .. }) = e.decode()
+            {
+                last = Some((text, truncated));
+            }
+            match page.last() {
+                Some(e) if page.len() == 500 => after = e.seq,
+                _ => break,
+            }
+        }
+        last
+    }
+
+    /// The member reports of `root`'s scope (ADR 0052), rebuilt from Core's
+    /// own records before every supervision turn: each task's last report
+    /// (claims), the command ledger of that turn's session and Git. Nothing is
+    /// stored twice, so they are the same after a restart.
+    async fn reports(&self, rec: &OrgRecord, state: &OrgState, root: &str) -> org::digest::Reports {
+        use org::digest::{CommandFact, OUTPUT_TAIL, ReportDigest, report_state};
+        use switchyard_events::redact::redact_string;
+        let mut out = org::digest::Reports::default();
+        let worked: Vec<(String, String, Uuid)> = org::scope_tasks(state, root)
+            .into_iter()
+            .filter_map(|k| {
+                let t = state.task(&k)?;
+                (t.last_turn.is_some()).then_some((k.clone(), t.owner.clone(), t.task_id?))
+            })
+            .collect();
+        if worked.is_empty() {
+            return out;
+        }
+        let changed = self.evidence(rec, state, root).await.changed_files;
+        for (key, owner, task_id) in worked {
+            let found = self
+                .storage
+                .call(move |c| {
+                    let last = store::assignments_for_task(c, task_id)?
+                        .into_iter()
+                        .rfind(|a| a.step_key.as_deref().is_some_and(|k| k.starts_with("org:")));
+                    let Some(a) = last else { return Ok(None) };
+                    let report = store::messages_for_task(c, task_id)?
+                        .into_iter()
+                        .rev()
+                        .find(|m| {
+                            m.assignment_id == Some(a.id)
+                                && m.sender == "agent"
+                                && m.payload.get("report").is_some()
+                        })
+                        .map(|m| m.payload["report"].clone());
+                    Ok(Some((a.session_id, a.provider, report)))
+                })
+                .await;
+            let Ok(Some((session, provider, report))) = found else { continue };
+            // Reports are redacted when stored (ADR 0051); older ones are redacted here,
+            // because the digest reaches a prompt and a file.
+            let report = report
+                .map(|mut v| {
+                    switchyard_events::redact::redact_json(&mut v);
+                    v
+                })
+                .and_then(|v| serde_json::from_value::<switchyard_tasks::Report>(v).ok());
+            let mut commands = Vec::new();
+            if let Some(sid) = session
+                && let Ok(events) = crate::agents::commands::tool_events(&self.bus, sid).await
+            {
+                commands = crate::agents::commands::project(&events, false, now_ms())
+                    .into_iter()
+                    .map(|c| {
+                        let failed = c.status == "failed" || c.exit_code.is_some_and(|e| e != 0);
+                        // Only a failed command's output, from its end: stderr when the
+                        // provider reports it, else the output. The journal redacts on
+                        // read (ADR 0051); redacted again because it reaches a prompt.
+                        let output_tail = failed
+                            .then(|| {
+                                let stderr = c.stderr.as_deref().filter(|e| !e.trim().is_empty());
+                                match stderr {
+                                    Some(e) => org::digest::output_tail(
+                                        "stderr",
+                                        &redact_string(e.to_owned()),
+                                        false,
+                                        OUTPUT_TAIL,
+                                    ),
+                                    None => org::digest::output_tail(
+                                        "output",
+                                        &redact_string(c.output.clone().unwrap_or_default()),
+                                        c.output_truncated,
+                                        OUTPUT_TAIL,
+                                    ),
+                                }
+                            })
+                            .flatten();
+                        CommandFact {
+                            command: c.command.unwrap_or_else(|| c.tool.clone()),
+                            status: c.status,
+                            exit_code: c.exit_code,
+                            duration_ms: c.duration_ms,
+                            output_tail,
+                        }
+                    })
+                    .collect();
+            }
+            let final_message = match session {
+                Some(sid) => self.last_message(sid).await.and_then(|(text, cut)| {
+                    org::digest::final_message(&redact_string(text), cut, org::digest::FINAL_MESSAGE_MAX)
+                }),
+                None => None,
+            };
+            let not_exposed = provider
+                .parse::<AgentProvider>()
+                .map(|p| {
+                    switchyard_agents::command_fields_not_exposed(p).iter().map(|s| (*s).to_owned()).collect()
+                })
+                .unwrap_or_default();
+            let digest = ReportDigest {
+                task: key.clone(),
+                owner,
+                state: report_state(state, &key),
+                report,
+                commands,
+                not_exposed,
+                changed_files: changed.clone(),
+                final_message,
+            };
+            out.digests.insert(key, digest);
+        }
+        out
+    }
+
     // --- the driver ----------------------------------------------------------------
 
     async fn org_of_session(
@@ -1049,31 +1229,18 @@ impl TaskService {
             DomainEvent::AgentTurnCompleted { .. }
             | DomainEvent::AgentExited { .. }
             | DomainEvent::AgentFailed { .. } => {
-                let (result, usage, turn_cost_usd) = match &event {
-                    DomainEvent::AgentTurnCompleted { result, usage, turn_cost_usd, .. } => {
-                        (result.clone(), usage.clone(), *turn_cost_usd)
-                    }
-                    _ => (None, None, None),
+                let result = match &event {
+                    DomainEvent::AgentTurnCompleted { result, .. } => result.clone(),
+                    _ => None,
                 };
                 let Some(session) = e.context.session_id else { return };
                 let Some((rec, state, assignment)) = self.org_of_session(session).await else { return };
                 if seq <= rec.last_event_seq {
                     return;
                 }
+                // Usage is not passed along here: Core reads it from the journal
+                // before every decision (ADR 0053), whichever turn it was.
                 if assignment.is_some() {
-                    if let DomainEvent::AgentTurnCompleted { usage, turn_cost_usd, .. } = &event {
-                        let tokens =
-                            usage.as_ref().and_then(|u| u.get("total_tokens")).and_then(Value::as_u64);
-                        if tokens.is_some() || turn_cost_usd.is_some() {
-                            let _ = self
-                                .apply_org(
-                                    rec.task_id,
-                                    Input::Usage { cost_usd: *turn_cost_usd, tokens },
-                                    None,
-                                )
-                                .await;
-                        }
-                    }
                     return;
                 }
                 let Activity::Supervising { checkpoint } = &state.activity else { return };
@@ -1120,17 +1287,6 @@ impl TaskService {
                                     return;
                                 }
                             };
-                        let tokens =
-                            usage.as_ref().and_then(|u| u.get("total_tokens")).and_then(Value::as_u64);
-                        if tokens.is_some() || turn_cost_usd.is_some() {
-                            let _ = self
-                                .apply_org(
-                                    rec.task_id,
-                                    Input::Usage { cost_usd: turn_cost_usd, tokens },
-                                    None,
-                                )
-                                .await;
-                        }
                         self.supervised_input(&rec, &state, &checkpoint.supervisor, &text, cut_off).await
                     }
                     DomainEvent::AgentTurnCompleted { .. } => {
@@ -1174,7 +1330,12 @@ impl TaskService {
                     }
                 }
             }
-            DomainEvent::AgentToolFailed { rejected: false, .. } => {
+            // A command that ran and exited non-zero has an exit code: its result is
+            // evidence (a failing test, a probe), not a failed tool operation, and it
+            // does not count toward the limit (ADR 0036 addendum).
+            DomainEvent::AgentToolFailed { rejected: false, detail, .. }
+                if org::counts_as_tool_failure(detail.exit_code) =>
+            {
                 let Some(session) = e.context.session_id else { return };
                 let Some((rec, state, Some(a))) = self.org_of_session(session).await else { return };
                 let Some(t) = state.task_by_id(a.task_id) else { return };
@@ -1248,8 +1409,17 @@ impl TaskService {
                     _ => WorkerOutcome::Failed { reason: outcome },
                 };
                 let evidence = self.evidence(&rec, &state, &t.key).await;
-                let input =
-                    Input::Worked { task: t.key.clone(), outcome: worker, evidence, now_ms: now_ms() };
+                // The report state shows a report block that lacks detail (ADR 0052).
+                let report_incomplete = status == "reported"
+                    && serde_json::from_value::<switchyard_tasks::Report>(report.clone())
+                        .is_ok_and(|r| !org::digest::report_gaps(&r).is_empty());
+                let input = Input::Worked {
+                    task: t.key.clone(),
+                    outcome: worker,
+                    evidence,
+                    report_incomplete,
+                    now_ms: now_ms(),
+                };
                 if let Err(err) = self.apply_org(rec.task_id, input, Some(seq)).await {
                     tracing::error!(?err, "cannot apply a work turn");
                 }
@@ -1278,8 +1448,11 @@ impl TaskService {
                 let text = summary.clone().unwrap_or_else(|| "no details".into());
                 let outcome = if kind == "info_request" {
                     WorkerOutcome::Question { summary: text }
+                } else if super::reactor::is_missing_report(&text) {
+                    // No block at all is not an unusable report (ADR 0052).
+                    WorkerOutcome::Failed { reason: format!("{}: {text}", org::digest::NO_REPORT_PREFIX) }
                 } else {
-                    WorkerOutcome::Failed { reason: format!("no usable report: {text}") }
+                    WorkerOutcome::Failed { reason: format!("{}: {text}", org::digest::UNUSABLE_PREFIX) }
                 };
                 let evidence = self.evidence(&rec, &state, &t.key).await;
                 // The turn is over for the organization: free the workspace (and the
@@ -1287,7 +1460,13 @@ impl TaskService {
                 // still stopping. The cancellation's own event comes later and finds
                 // the organization moved on.
                 let _ = self.cancel_assignment(a.id, Some(HANDED_OFF.into()), ACTOR.into()).await;
-                let input = Input::Worked { task: t.key.clone(), outcome, evidence, now_ms: now_ms() };
+                let input = Input::Worked {
+                    task: t.key.clone(),
+                    outcome,
+                    evidence,
+                    report_incomplete: false,
+                    now_ms: now_ms(),
+                };
                 if let Err(err) = self.apply_org(rec.task_id, input, Some(seq)).await {
                     tracing::error!(?err, "cannot apply a work turn");
                 }
@@ -1550,7 +1729,13 @@ impl TaskService {
                 let entries = org::current(&entries_of(c, task_id)?);
                 let created: BTreeMap<i64, i64> =
                     org_store::context(c, task_id)?.into_iter().map(|r| (r.seq, r.created_at_ms)).collect();
-                Ok(Some((info(&rec, &state, &entries, &created), state)))
+                let mut info = info(&rec, &state, &entries, &created);
+                // The current account, not the one of the last decision.
+                let b = super::usage::breakdown(c, task_id)?;
+                info.usage.tokens = b.total.total_tokens;
+                info.usage.cost_usd = b.total.estimated_cost_usd.unwrap_or(0.0);
+                info.usage.breakdown = Some(b);
+                Ok(Some((info, state)))
             })
             .await
             .map_err(errors::storage)?;
@@ -1624,6 +1809,7 @@ fn info(
                 corrections: t.corrections,
                 summary: t.summary.clone(),
                 created_by: t.created_by.clone(),
+                report_state: org::digest::report_state(s, &t.key).code().into(),
             })
             .collect(),
         activity,
@@ -1638,6 +1824,7 @@ fn info(
             max_tasks: s.limits.max_tasks,
             cost_usd: s.cost_usd,
             tokens: s.tokens,
+            breakdown: None,
         },
         question: s.question_from.as_ref().and_then(|_| s.reason.clone()),
         question_from: s.question_from.clone(),
@@ -1674,12 +1861,25 @@ fn decide_in_tx(
     drafts: &mut Vec<EventDraft>,
 ) -> Checked<Option<Followup>> {
     let rec = org_store::get(tx, task_id)?;
-    let state = state_of(&rec)?;
+    let stored = state_of(&rec)?;
+    // ADR 0053: the decision sees every turn the journal has, a failed or
+    // interrupted lead turn included, before it can start more work.
+    let mut state = stored.clone();
+    state.set_usage(super::usage::breakdown(tx, task_id)?.total);
     let mut d = match org::decide(&state, input) {
         Ok(d) => d,
         Err(e) => return Ok(Err(invalid_state(e.to_string()))),
     };
-    if d.state == state && d.action == Action::None && d.changes.is_empty() && d.context.is_empty() {
+    let usage_only = {
+        let mut same = d.state.clone();
+        same.tokens = stored.tokens;
+        same.cost_usd = stored.cost_usd;
+        same.usage = stored.usage.clone();
+        same == stored
+    };
+    // A change of usage alone is not a decision: it is not written, so it does
+    // not move the record's update time (the watchdog's idle clock).
+    if usage_only && d.action == Action::None && d.changes.is_empty() && d.context.is_empty() {
         return Ok(Ok(None));
     }
     let root = store::get_task(tx, task_id)?;
@@ -2029,6 +2229,7 @@ fn decide_in_tx(
                             key: t.key.clone(),
                             agent: a.key.clone(),
                             instructions,
+                            assignment_id: Some(aid),
                         },
                         &ctx,
                     )?);

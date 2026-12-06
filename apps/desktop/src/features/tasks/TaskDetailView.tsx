@@ -33,6 +33,7 @@ import { TaskNeedsYou, deliveryNeedsYou } from "../workflows/TaskNeedsYou";
 import { DeliveryPanel } from "../workflows/DeliveryPanel";
 import { SupervisorBox } from "../workflows/SupervisorBox";
 import { SubtaskList } from "./SubtaskList";
+import { tokensText, turnsText } from "../workflows/usage";
 
 /** A short label for an event type: `organization.status_changed` → `team · status changed`. */
 export function eventLabel(type: string): string {
@@ -225,14 +226,18 @@ function UsageLine({ u }: { u: TaskUsage }) {
   const detail = [
     `${u.input_tokens.toLocaleString()} input tokens (${u.cached_input_tokens.toLocaleString()} from cache)`,
     `${u.output_tokens.toLocaleString()} output tokens`,
-    `${u.turns} agent turns in ${u.sessions} sessions`,
-    ...(u.turns_without_tokens > 0 ? [`${u.turns_without_tokens} turns reported no token counts`] : []),
+    u.totals ? `${turnsText(u.totals)} in ${u.sessions} sessions` : `${u.turns} agent turns in ${u.sessions} sessions`,
+    ...(u.turns_without_tokens > 0
+      ? [`${u.turns_without_tokens} turns reported no token counts: the total is a lower bound`]
+      : []),
     // Claude reports a price for every turn, subscription or not: it is not what a subscription pays.
     ...(typeof u.cost_usd === "number"
       ? [`Claude turns at API prices: $${u.cost_usd.toFixed(2)} (an estimate; a subscription does not pay this)`]
-      : []),
+      : u.turns > 0
+        ? ["No cost estimate: the CLIs that worked on it report none"]
+        : []),
   ].join("\n");
-  return <span title={detail}>{formatTokens(u.total_tokens)} tokens</span>;
+  return <span title={detail}>{u.totals ? tokensText(u.totals) : formatTokens(u.total_tokens)} tokens</span>;
 }
 
 export function TaskDetailView({

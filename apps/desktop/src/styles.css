@@ -396,6 +396,13 @@ button { font: inherit; color: inherit; }
 .composer { display: flex; flex-direction: column; gap: 8px; }
 .composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .composer-note { padding: 4px 2px; }
+.ledger { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.ledger-row summary { display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 4px 0; }
+.ledger-command { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ledger-time { white-space: nowrap; }
+.ledger-detail { padding: 4px 0 8px 24px; }
+.ledger-stderr { border-left: 2px solid var(--warn); }
+.redacted { padding: 0 3px; border-radius: var(--radius-sm); background: var(--warn-soft); color: var(--muted); font-style: italic; }
 .supervisor-thread { list-style: none; margin: 12px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .supervisor-message { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--border); max-width: 92%; }
 .supervisor-message.from-operator { align-self: flex-end; background: var(--panel-raised); }
@@ -435,6 +442,25 @@ button { font: inherit; color: inherit; }
 
 .agent-live { display: flex; align-items: center; gap: 10px; }
 .agent-live .btn { margin-left: auto; }
+
+/* Team usage (ADR 0053) ------------------------------------------------------- */
+.team-usage { display: flex; flex-direction: column; gap: 8px; }
+.team-usage p { margin: 0; }
+.usage-budget { margin: 0; padding-left: 18px; }
+.usage-table { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.usage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(0, 1.1fr) minmax(0, 0.6fr) minmax(0, 0.6fr) minmax(0, 0.7fr);
+  gap: 10px;
+  align-items: center;
+  padding: 6px 10px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.usage-row + .usage-row { border-top: 1px solid var(--border); }
+.usage-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-head { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+.usage-total { font-weight: 600; }
 
 /* Workspaces ---------------------------------------------------------------- */
 .notice-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid rgb(215 164 60 / 0.25); }

@@ -23,6 +23,7 @@ import {
   stateTone,
   stopSession,
 } from "./api";
+import { CommandLedger } from "./CommandLedger";
 import { SessionTimeline } from "./SessionTimeline";
 
 export function SessionView({ sessionId, projectName }: { sessionId: string; projectName?: string | undefined }) {
@@ -77,6 +78,7 @@ export function SessionView({ sessionId, projectName }: { sessionId: string; pro
           <p className="muted small">Some streamed output was missed while disconnected; complete messages appear above when each finishes.</p>
         ) : null}
       </Panel>
+      <CommandLedger sessionId={sessionId} />
       <Composer session={session} />
     </div>
   );

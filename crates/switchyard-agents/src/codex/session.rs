@@ -69,7 +69,7 @@ pub fn spawn_session(
 
     let tail = Arc::new(Mutex::new(TailBuffer::new(4096)));
     let stderr_tail = Arc::clone(&tail);
-    tokio::spawn(async move {
+    let drain = tokio::spawn(async move {
         let mut stderr = stderr;
         let mut buf = [0u8; 4096];
         loop {
@@ -99,7 +99,7 @@ pub fn spawn_session(
             stdout: BufReader::new(stdout),
             protocol,
             updates,
-            tail,
+            tail: process::StderrTail::new(tail, drain),
             config: config.clone(),
             malformed: 0,
             failure: None,
@@ -115,7 +115,7 @@ struct Driver {
     stdout: BufReader<ChildStdout>,
     protocol: Protocol,
     updates: mpsc::Sender<SessionUpdate>,
-    tail: Arc<Mutex<TailBuffer>>,
+    tail: process::StderrTail,
     config: CodexConfig,
     malformed: u64,
     /// Set when the protocol cannot continue; ends the process.
@@ -283,7 +283,7 @@ async fn drive(mut d: Driver, mut child: Child, mut commands: mpsc::Receiver<Com
     })
     .await;
 
-    let stderr_tail = d.tail.lock().map(|t| t.contents()).unwrap_or_default();
+    let stderr_tail = d.tail.finish(Duration::from_secs(2)).await;
     tracing::info!(exit = %exit.describe(), stop_requested, failure = ?d.failure, "Codex app-server exited");
     let report = ExitReport {
         exit,

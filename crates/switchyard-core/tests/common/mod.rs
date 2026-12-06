@@ -16,7 +16,7 @@ pub struct TestCore {
     pub real: RealCli,
 }
 
-// --- test isolation: no real (paid) CLI unless explicitly opted in -----------
+// --- test isolation: no real CLI (model quota) unless explicitly opted in -----------
 
 pub const ENV_REAL_CLAUDE: &str = "SWITCHYARD_REAL_CLAUDE";
 pub const ENV_REAL_CODEX: &str = "SWITCHYARD_REAL_CODEX";
@@ -124,7 +124,10 @@ impl TestCore {
                 .map(|(_, var)| var)
                 .collect();
         if !missing.is_empty() || real == RealCli::default() {
-            eprintln!("skipped: set {} to exactly 1 to run real CLIs (paid)", missing.join(" and "));
+            eprintln!(
+                "skipped: set {} to exactly 1 to run real CLIs (uses model quota)",
+                missing.join(" and ")
+            );
             return None;
         }
         let dir = data_dir();

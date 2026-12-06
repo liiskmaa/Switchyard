@@ -366,7 +366,8 @@ pub fn upsert_command(conn: &Connection, c: &CommandRecord) -> Result<(), Storag
         &format!(
             "INSERT INTO validation_commands ({COMMAND_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) \
              ON CONFLICT (id) DO UPDATE SET position = excluded.position, name = excluded.name, argv = excluded.argv, \
-             timeout_secs = excluded.timeout_secs, enabled = excluded.enabled, updated_at = excluded.updated_at"
+             timeout_secs = excluded.timeout_secs, enabled = excluded.enabled, \
+             updated_at = MAX(excluded.updated_at, validation_commands.updated_at + 1)"
         ),
         params![
             c.id.to_string(),

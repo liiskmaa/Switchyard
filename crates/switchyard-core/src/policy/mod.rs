@@ -25,8 +25,8 @@ use switchyard_policy::{
 };
 use switchyard_protocol::methods::{PoliciesCreateParams, PoliciesEvaluationsParams, PoliciesUpdateParams};
 use switchyard_protocol::model::{
-    EffectivePolicy, PolicyCategoryInfo, PolicyEvaluation, PolicyRule, PolicyRuleRevision, PolicySettings,
-    WorkspaceKind, WorkspaceStatus,
+    EffectivePolicy, PolicyCategoryInfo, PolicyConditions, PolicyEvaluation, PolicyRule, PolicyRuleRevision,
+    PolicySettings, WorkspaceKind, WorkspaceStatus,
 };
 use switchyard_protocol::{ErrorCode, ProtocolError};
 use switchyard_storage::policies::{self as repo, EvaluationFilter, EvaluationRecord, RuleRecord};
@@ -507,6 +507,7 @@ impl PolicyService {
         p: PoliciesCreateParams,
         changed_by: String,
     ) -> Result<(PolicyRule, i64), ProtocolError> {
+        refuse_redacted(&p.conditions)?;
         let conditions = normalized_conditions(p.conditions);
         let description = p.description.trim().to_owned();
         validate_rule(p.category, p.decision, &conditions, &description).map_err(rule_error)?;
@@ -624,6 +625,9 @@ impl PolicyService {
         p: PoliciesUpdateParams,
         by: String,
     ) -> Result<(PolicyRule, i64), ProtocolError> {
+        if let Some(c) = &p.conditions {
+            refuse_redacted(c)?;
+        }
         let change =
             Change::Update { decision: p.decision, conditions: p.conditions, description: p.description };
         self.change(p.rule_id, p.expected_revision, change, by).await
@@ -775,4 +779,21 @@ impl PolicyService {
             .await
             .map_err(errors::storage)
     }
+}
+
+/// A rule keeps its condition exactly as the operator wrote it (it must match
+/// the real command), and clients are shown it redacted (ADR 0051). A condition
+/// holding the redaction mark was copied from that display: saving it would
+/// silently replace the secret, so it is refused.
+fn refuse_redacted(c: &PolicyConditions) -> Result<(), ProtocolError> {
+    let mark = switchyard_events::redact::MARK;
+    if [c.command.as_deref(), c.path_prefix.as_deref()].into_iter().flatten().any(|v| v.contains(mark)) {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidRule,
+            format!(
+                "the condition contains {mark}: part of it was hidden as a secret when it was shown; enter it in full again"
+            ),
+        ));
+    }
+    Ok(())
 }

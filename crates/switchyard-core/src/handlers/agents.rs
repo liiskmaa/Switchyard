@@ -62,6 +62,13 @@ pub(crate) async fn get(state: &CoreState, p: SessionIdParams) -> Result<Session
     Ok(SessionDetail { session, live_text, live_seq })
 }
 
+pub(crate) async fn commands(
+    state: &CoreState,
+    p: switchyard_protocol::methods::CommandsListParams,
+) -> Result<switchyard_protocol::methods::CommandsListResult, ProtocolError> {
+    state.agents.commands(&state.bus, p).await
+}
+
 pub(crate) async fn send(
     state: &CoreState,
     p: SessionsSendParams,

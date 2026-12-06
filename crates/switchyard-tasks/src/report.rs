@@ -47,6 +47,20 @@ pub enum ReportKind {
     Triage,
 }
 
+impl ReportKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Findings => "findings",
+            Self::Proposal => "proposal",
+            Self::Implementation => "implementation",
+            Self::Review => "review",
+            Self::Blocker => "blocker",
+            Self::Question => "question",
+            Self::Triage => "triage",
+        }
+    }
+}
+
 /// Which kind of test a command runs (ADR 0039). Unit, integration and
 /// regression tests are always required; browser tests when the change
 /// touches the UI.
@@ -133,6 +147,43 @@ pub struct ReportFinding {
     pub explanation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// What the finding rests on: the code, output or document it was read
+    /// from (context v7). A claim, like the rest of the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// How a test the agent ran ended, by its own account (context v7). Core
+/// checks it against its command ledger (ADR 0052); the claim never counts
+/// as a result by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimedOutcome {
+    Passed,
+    Failed,
+    Error,
+    Skipped,
+}
+
+impl ClaimedOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Error => "error",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// A test (or check) the agent says it ran in this turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestRun {
+    /// The command line as the agent ran it.
+    pub command: String,
+    pub outcome: ClaimedOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A dependency of a proposed subtask: an earlier subtask of the same report
@@ -196,6 +247,15 @@ pub struct Report {
     /// Reasoning's decision (only for `triage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<TriageDecision>,
+    /// Tests or checks the agent ran and what it says they did (context v7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests_run: Vec<TestRun>,
+    /// Questions the work leaves open (context v7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<String>,
+    /// What stops or limits the work (context v7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
     /// Top-level fields the schema does not know (kept for the operator).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexpected_fields: Vec<String>,
@@ -227,7 +287,13 @@ const KNOWN: &[&str] = &[
     "question",
     "decision",
     "tests",
+    "tests_run",
+    "open_questions",
+    "blockers",
 ];
+
+/// Most entries in `tests_run`, `open_questions` or `blockers`.
+pub const MAX_LIST: usize = 20;
 
 /// Finds the last `switchyard-report` block in `text` and validates it for
 /// an assignment with `role`.
@@ -313,7 +379,7 @@ fn validate(r: &Report, role: Role) -> Result<(), ReportError> {
             return Err(ReportError::Invalid("a finding has no title".into()));
         }
         too_long("finding title", &f.title, 300)?;
-        for t in [&f.explanation, &f.suggestion].into_iter().flatten() {
+        for t in [&f.explanation, &f.suggestion, &f.evidence].into_iter().flatten() {
             too_long("finding text", t, MAX_TEXT)?;
         }
     }
@@ -336,6 +402,27 @@ fn validate(r: &Report, role: Role) -> Result<(), ReportError> {
         if let Some(n) = &t.name {
             too_long("test name", n, 200)?;
         }
+    }
+    for (field, n) in [
+        ("tests_run", r.tests_run.len()),
+        ("open_questions", r.open_questions.len()),
+        ("blockers", r.blockers.len()),
+    ] {
+        if n > MAX_LIST {
+            return Err(ReportError::Invalid(format!("more than {MAX_LIST} entries in {field}")));
+        }
+    }
+    for t in &r.tests_run {
+        if t.command.trim().is_empty() {
+            return Err(ReportError::Invalid("a tests_run entry has no command".into()));
+        }
+        too_long("tests_run command", &t.command, 1000)?;
+        if let Some(n) = &t.note {
+            too_long("tests_run note", n, MAX_TEXT)?;
+        }
+    }
+    for q in r.open_questions.iter().chain(&r.blockers) {
+        too_long("open question or blocker", q, MAX_TEXT)?;
     }
     if r.proposed_subtasks.len() > MAX_SUBTASKS {
         return Err(ReportError::Invalid(format!("more than {MAX_SUBTASKS} proposed subtasks")));

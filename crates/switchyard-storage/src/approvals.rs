@@ -93,6 +93,11 @@ fn collect(
 }
 
 pub fn insert(conn: &Connection, a: &ApprovalRecord) -> Result<(), StorageError> {
+    // Stored redacted (ADR 0051). The adapter answers the CLI from the request it
+    // holds in memory, never from this row; a re-evaluation of a redacted command
+    // can only keep asking or deny.
+    let mut request = a.request.clone();
+    switchyard_events::redact::redact_json(&mut request);
     conn.execute(
         &format!("INSERT INTO approvals (kind, {COLUMNS}) VALUES ('tool_use', ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
         params![
@@ -103,7 +108,7 @@ pub fn insert(conn: &Connection, a: &ApprovalRecord) -> Result<(), StorageError>
             a.tool_name,
             a.tool_use_id,
             a.native_request_id,
-            a.request.to_string(),
+            request.to_string(),
             a.status.as_str(),
             a.requested_at_ms,
             a.expires_at_ms,

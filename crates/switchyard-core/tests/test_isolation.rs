@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Regression tests for test isolation: the default suite can never run a
-//! real (paid) Claude Code or Codex CLI. A real CLI is only reachable through
+//! real Claude Code or Codex CLI (model quota). A real CLI is only reachable through
 //! `TestCore::start_real` with an exact `=1` opt-in, checked before Core
 //! starts.
 

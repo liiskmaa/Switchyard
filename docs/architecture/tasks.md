@@ -109,7 +109,7 @@ Allowed types per role:
 | review | `review` (with `result`), `blocker`, `question` |
 
 Limits: 6 KiB of JSON, a 2000-character summary, 50 findings, 10 proposed subtasks, 20 test commands. Unknown fields
-are kept in `unexpected_fields` and ignored. Context v5 adds `organization.objective_file` (see organizations.md); v6 adds `project_instructions`, the project's instruction files present in the workspace, with what each role does with them. Journaled agent text is capped at 64 KiB per message (8 KiB until 2026-12-01), so
+are kept in `unexpected_fields` and ignored. Context v5 adds `organization.objective_file` (see organizations.md); v6 adds `project_instructions`, the project's instruction files present in the workspace, with what each role does with them. v7 (ADR 0052) lets every report kind but triage add `evidence` per finding, `tests_run` (`{command, outcome: passed\|failed\|error\|skipped, note?}`), `open_questions` and `blockers` (20 each); a team's supervisor receives them, with the claimed tests checked against Core's command ledger. v8 (ADR 0052 addendum) gives each role a complete example block and states that only the block is the structured report; text outside it reaches a supervisor only as a labelled unstructured claim. Journaled agent text is capped at 64 KiB per message (8 KiB until 2026-12-01), so
 the context asks for a short final message, and a report lost to truncation is recorded as such.
 
 ## Guarantees
@@ -185,4 +185,4 @@ instructions.
 - `crates/switchyard-policy`: `RequestScope.review_session`.
 - `apps/desktop/src/features/tasks/`: the Tasks view.
 - Tests: `crates/switchyard-core/tests/tasks.rs` (fake agents, `[fake:report:HEX]` scenarios in
-  `src/bin/fake_support/report.rs`); `tests/real_tasks.rs` (opt-in, paid).
+  `src/bin/fake_support/report.rs`); `tests/real_tasks.rs` (opt-in, uses model quota).

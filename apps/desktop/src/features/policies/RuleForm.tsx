@@ -43,7 +43,12 @@ export function RuleForm({
   const info = categories.find((c) => c.category === category);
   const allowBlocked = info !== undefined && !info.allow_supported;
   const shellAllow = category === "shell" && decision === "allow";
-  const commandIssue = info?.command_condition && (command !== "" || shellAllow) ? commandProblem(command) : null;
+  // An edit that leaves the conditions alone does not send them: Core shows a
+  // rule's secrets redacted, and the stored condition must stay as written.
+  const conditionsUnchanged =
+    rule !== undefined && path === (rule.conditions.path_prefix ?? "") && command === (rule.conditions.command ?? "");
+  const commandIssue =
+    info?.command_condition && !conditionsUnchanged && (command !== "" || shellAllow) ? commandProblem(command) : null;
   const note = categoryNote(category);
 
   async function submit(e: React.FormEvent) {
@@ -55,7 +60,7 @@ export function RuleForm({
     if (info?.command_condition && command !== "") conditions.command = command;
     try {
       if (rule) {
-        await updateRule(rule, { decision, conditions, description });
+        await updateRule(rule, conditionsUnchanged ? { decision, description } : { decision, conditions, description });
       } else {
         await createRule({
           project_id: projectId,

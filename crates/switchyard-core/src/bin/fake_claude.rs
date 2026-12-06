@@ -20,7 +20,7 @@
 //! | `whoami`      | replies with its session id |
 //! | `exit`        | completes the turn, then exits 0 on its own |
 //! | `report:HEX` | task scenario: see `fake_support/report.rs` (a role's steps: an optional tool, then a report block) |
-//! | `tool:NAME\|JSON` | requests permission for tool NAME with input JSON (`$CWD` is replaced by the working directory; NAME `-` omits the tool name; invalid JSON is sent as a string). On allow, `Write` writes its file; other tools report success. |
+//! | `tool:NAME\|JSON` | requests permission for tool NAME with input JSON (`$CWD` is replaced by the working directory; NAME `-` omits the tool name; invalid JSON is sent as a string). On allow, `Write` writes its file; other tools report success (`Read` of a missing file fails, like the real CLI). |
 //!
 //! With `SWITCHYARD_FAKE_CLAUDE_LOG=FILE`, every permission answer it receives
 //! is appended to FILE as a JSON line (end-to-end test evidence).
@@ -34,6 +34,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[path = "fake_support/command.rs"]
+mod command;
 #[path = "fake_support/report.rs"]
 mod report;
 
@@ -341,6 +343,24 @@ impl Fake {
         ));
     }
 
+    /// Bash's result as Claude Code 2.1.322 sends it: the combined text as the
+    /// tool result and the streams in `tool_use_result` beside the message.
+    fn bash_result(&self, tool_use_id: &str, command: &str) {
+        let o = command::run(command);
+        let failed = o.exit_code != 0;
+        let content = if failed {
+            format!("Exit code {}\n{}{}", o.exit_code, o.stdout, o.stderr)
+        } else {
+            format!("{}{}", o.stdout, o.stderr)
+        };
+        let mut m = self.base(json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user",
+            "content": [{"tool_use_id": tool_use_id, "type": "tool_result", "content": content.trim_end(),
+            "is_error": failed}]}}));
+        m["tool_use_result"] = json!({"stdout": o.stdout.trim_end(), "stderr": o.stderr.trim_end(),
+            "interrupted": false, "isImage": false, "noOutputExpected": false});
+        out(&m);
+    }
+
     /// Runs permission-gated writes. Returns `Err(terminal)` if interrupted.
     fn gated_writes(&mut self, files: &[&str]) -> Result<(), String> {
         let calls: Vec<_> = files.iter().map(|f| (f.to_string(), self.tool_use(f))).collect();
@@ -423,11 +443,18 @@ impl Fake {
                                 .and_then(|()| std::fs::write(path, "written by fake claude\n"))
                                 .map(|()| format!("File created successfully at: {path}"))
                                 .map_err(|e| format!("write failed: {e}")),
+                            // Like Claude Code's Read, a missing file is a tool error (no exit code).
+                            ("Read", Some(path)) if !std::path::Path::new(path).exists() => {
+                                Err("File does not exist.".to_owned())
+                            }
                             _ => Ok(format!("{name} ran")),
                         };
-                        match result {
-                            Ok(text) => self.tool_result(&tool_use_id, &text, false),
-                            Err(text) => self.tool_result(&tool_use_id, &text, true),
+                        let bash =
+                            (name == "Bash").then(|| input.get("command").and_then(Value::as_str)).flatten();
+                        match (bash, result) {
+                            (Some(command), _) => self.bash_result(&tool_use_id, command),
+                            (None, Ok(text)) => self.tool_result(&tool_use_id, &text, false),
+                            (None, Err(text)) => self.tool_result(&tool_use_id, &text, true),
                         }
                     } else {
                         let message = decision["message"].as_str().unwrap_or("denied");

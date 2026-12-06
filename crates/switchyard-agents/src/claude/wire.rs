@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::event::{
     AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
-    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, ToolOutcome, bound_json, truncate,
+    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, ToolOutcome, bound_json, truncate, truncate_middle,
 };
 use crate::failure;
 use crate::model::PermissionDecision;
@@ -295,13 +295,20 @@ impl Normalizer {
                         continue;
                     };
                     self.tools.insert(id.clone(), name.clone());
-                    let (input, input_truncated) =
-                        bound_json(block.get("input").unwrap_or(&Value::Null), MAX_DURABLE_INPUT);
+                    let raw_input = block.get("input").unwrap_or(&Value::Null);
+                    // Bash's command line; the CLI runs it in the session's cwd
+                    // (journaled with `agent.started`), not a per-command one.
+                    let command = (name == "Bash")
+                        .then(|| raw_input.get("command").and_then(Value::as_str).map(str::to_owned))
+                        .flatten();
+                    let (input, input_truncated) = bound_json(raw_input, MAX_DURABLE_INPUT);
                     out.push(AdapterOutput::Event(AgentEvent::ToolStarted {
                         tool_use_id: id,
                         tool_name: name,
                         input,
                         input_truncated,
+                        command: command.map(|c| truncate(&c, MAX_DURABLE_INPUT).0),
+                        cwd: None,
                     }));
                 }
                 _ => {}
@@ -313,6 +320,17 @@ impl Normalizer {
     fn user(&mut self, m: &Value) -> Vec<AdapterOutput> {
         let content = m.get("message").and_then(|msg| msg.get("content"));
         let Some(blocks) = content.and_then(Value::as_array) else { return Vec::new() };
+        // Bash's structured result (`stdout`, `stderr`) sits beside the message;
+        // it belongs to the tool result only when the message holds exactly one.
+        let results =
+            blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")).count();
+        let streams = m
+            .get("tool_use_result")
+            .filter(|r| results == 1 && r.get("stdout").is_some_and(Value::is_string))
+            .map(|r| {
+                let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+                (get("stdout"), get("stderr"))
+            });
         let mut out = Vec::new();
         for block in blocks {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -327,14 +345,33 @@ impl Normalizer {
             } else {
                 ToolOutcome::Succeeded
             };
-            let text = tool_result_text(block.get("content").unwrap_or(&Value::Null));
-            let (output, output_truncated) = truncate(&text, MAX_DURABLE_TEXT);
+            let tool_name = self.tools.remove(&tool_use_id);
+            let (text, stderr) = match &streams {
+                Some((stdout, stderr)) if tool_name.as_deref() == Some("Bash") && !is_error => {
+                    (stdout.clone(), Some(stderr.clone()).filter(|s| !s.is_empty()))
+                }
+                _ => (tool_result_text(block.get("content").unwrap_or(&Value::Null)), None),
+            };
+            // A Bash command that ran and exited non-zero is an error result whose text
+            // starts with "Exit code N" [verified 2.1.337]: the command ran, so it has
+            // an exit code (a timeout or a tool error has none).
+            let exit_code =
+                if is_error && tool_name.as_deref() == Some("Bash") { bash_exit_code(&text) } else { None };
+            let (output, mut output_truncated) = truncate_middle(&text, MAX_DURABLE_TEXT);
+            let stderr = stderr.map(|s| {
+                let (s, cut) = truncate_middle(&s, MAX_DURABLE_TEXT / 2);
+                output_truncated |= cut;
+                s
+            });
             out.push(AdapterOutput::Event(AgentEvent::ToolFinished {
-                tool_name: self.tools.remove(&tool_use_id),
+                tool_name,
                 tool_use_id,
                 outcome,
                 output,
                 output_truncated,
+                exit_code,
+                run_ms: None,
+                stderr,
             }));
         }
         out
@@ -479,6 +516,12 @@ impl Normalizer {
     }
 }
 
+/// The exit code of a Bash error result: its first line is `Exit code N`.
+fn bash_exit_code(text: &str) -> Option<i64> {
+    let first = text.lines().next()?.trim();
+    first.strip_prefix("Exit code ")?.trim().parse().ok()
+}
+
 fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -525,6 +568,33 @@ fn turn_usage(m: &Value) -> Option<crate::event::TokenUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bash_command_that_exits_non_zero_has_its_exit_code() {
+        let mut n = Normalizer::new();
+        n.ingest(br#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"sh -c 'exit 3'"}},{"type":"tool_use","id":"b2","name":"Bash","input":{"command":"sleep 999"}},{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"/x"}}]}}"#);
+        // Recorded from 2.1.337: a command that ran and exited 3.
+        let ran = n.ingest(br#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Exit code 3\nout\nerr","is_error":true,"tool_use_id":"b1"}]},"tool_use_result":"Error: Exit code 3\nout\nerr"}"#);
+        let other = n.ingest(br#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Command timed out after 2m","is_error":true,"tool_use_id":"b2"},{"type":"tool_result","content":"Exit code 1","is_error":true,"tool_use_id":"r1"}]}}"#);
+        let codes: Vec<(String, Option<i64>)> = ran
+            .iter()
+            .chain(other.iter())
+            .filter_map(|o| match o {
+                AdapterOutput::Event(AgentEvent::ToolFinished {
+                    tool_use_id, exit_code, outcome, ..
+                }) => {
+                    assert_eq!(*outcome, ToolOutcome::Failed);
+                    Some((tool_use_id.clone(), *exit_code))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            vec![("b1".into(), Some(3)), ("b2".into(), None), ("r1".into(), None)],
+            "only a Bash command that ran has an exit code"
+        );
+    }
 
     #[test]
     fn turn_usage_counts_every_prompt_token_and_the_cached_part() {

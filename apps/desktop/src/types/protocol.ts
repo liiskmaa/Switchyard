@@ -487,6 +487,7 @@ export interface CoreMethods extends TaskMethods, IntegrationMethods {
     result: { sessions: Session[] };
   };
   "sessions.get": { params: { session_id: Uuid }; result: { session: Session; live_text: string; live_seq: number } };
+  "commands.list": { params: { session_id: Uuid; limit?: number }; result: CommandsListResult };
   "sessions.send": {
     params: { session_id: Uuid; text: string; queue_if_busy?: boolean };
     result: { delivery: Delivery };
@@ -753,7 +754,22 @@ export interface OrgTaskInfo {
   corrections: number;
   summary: string | null;
   created_by: string;
+  /** How the member's work stands (ADR 0052). */
+  report_state: OrgReportState;
 }
+
+export type OrgReportState =
+  | "not_started"
+  | "working"
+  | "reported"
+  | "incomplete"
+  | "waiting"
+  | "blocked"
+  | "unusable"
+  | "no_report"
+  | "failed_before_report"
+  | "interrupted"
+  | "cancelled";
 
 export interface OrgContextEntry {
   seq: number;
@@ -783,8 +799,12 @@ export interface OrganizationInfo {
     max_agents: number;
     tasks: number;
     max_tasks: number;
+    /** Claude's API-price estimate of the team's turns: what the cost limit is checked against. */
     cost_usd: number;
+    /** Measured tokens: what the token limit is checked against (a lower bound when turns lack counts). */
     tokens: number;
+    /** Every turn of the team's sessions, by member and by provider and model (ADR 0053). */
+    breakdown?: UsageBreakdown | null;
   };
   question: string | null;
   question_from: string | null;
@@ -992,6 +1012,60 @@ export interface TaskUsage {
   /** Turns whose CLI reported no token counts. */
   turns_without_tokens: number;
   sessions: number;
+  /** The whole account (ADR 0053). */
+  totals?: UsageTotals | null;
+}
+
+/** Turns added up (ADR 0053). Token sums cover the turns that reported counts; the others are counted, never as 0. */
+export interface UsageTotals {
+  turns: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  /** Started without a recorded end: usage unavailable. */
+  unrecorded: number;
+  running: number;
+  retried: number;
+  turns_without_tokens: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  /** Tokens of failed and interrupted turns (part of total_tokens). */
+  unsuccessful_tokens: number;
+  /** Tokens of retried turns (part of total_tokens). */
+  retried_tokens: number;
+  /** Claude's API-price estimate; null when no turn reported one. Never a billed amount. */
+  estimated_cost_usd?: number | null;
+  turns_without_cost: number;
+}
+
+/** One member (or role, when no member is recorded), or one provider and model. */
+export interface UsageRow {
+  agent: string | null;
+  roles: string[];
+  provider: string;
+  model: string | null;
+  tasks: string[];
+  sessions: number;
+  totals: UsageTotals;
+}
+
+export interface UsageSession {
+  session_id: string;
+  agent: string | null;
+  role: string;
+  task: string | null;
+  provider: string;
+  model: string | null;
+  totals: UsageTotals;
+}
+
+export interface UsageBreakdown {
+  total: UsageTotals;
+  members: UsageRow[];
+  models: UsageRow[];
+  sessions: UsageSession[];
 }
 
 export type TestKind = "unit" | "integration" | "regression" | "browser";
@@ -1220,12 +1294,16 @@ export interface ValidationCommandConfig {
   timeout_secs: number;
   enabled: boolean;
   position: number;
+  /** Changes with every edit (ADR 0051). */
+  version: number;
 }
 
 export interface ValidationPlanEntry {
   command_id: Uuid;
   name: string;
   command_line: string;
+  /** The command's version this line was shown at; an authorization names it. */
+  version: number;
   policy_decision: "allow" | "ask" | "deny";
   policy_explanation: string;
 }
@@ -1299,7 +1377,7 @@ export interface IntegrationMethods {
   "integrations.abort_resolution": { params: IntegrationId; result: IntegrationResult };
   "integrations.validate": {
     /** Each authorization names the exact command line the operator saw. */
-    params: { integration_id: Uuid; authorize?: { command_id: Uuid; command_line: string }[] };
+    params: { integration_id: Uuid; authorize?: { command_id: Uuid; command_line: string; version?: number }[] };
     result: { integration: Integration; run: ValidationRunInfo };
   };
   "integrations.cancel_validation": { params: IntegrationId; result: IntegrationResult };
@@ -1433,4 +1511,35 @@ export interface StuckItem {
   session_id?: Uuid | null;
   /** What Switchyard did by itself. */
   remedy_applied?: string | null;
+}
+
+/** One tool call of an agent session (the command ledger, ADR 0051). Text is redacted
+ * by Core; an absent field is "not exposed by the CLI", never zero. */
+export interface CommandRecord {
+  call_id: string;
+  tool: string;
+  command: string | null;
+  cwd: string | null;
+  input: unknown;
+  input_truncated: boolean;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+  /** Start to end as Core observed it, approval waits included; for a running call, its age. */
+  duration_ms: number | null;
+  /** Execution time the CLI reported. */
+  run_ms: number | null;
+  exit_code: number | null;
+  status: "running" | "succeeded" | "failed" | "rejected" | "unfinished";
+  output: string | null;
+  stderr: string | null;
+  output_truncated: boolean;
+}
+
+export interface CommandsListResult {
+  session_id: Uuid;
+  provider: string;
+  /** Ledger fields this provider's CLI does not report. */
+  not_exposed: string[];
+  total: number;
+  commands: CommandRecord[];
 }

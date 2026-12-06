@@ -47,3 +47,52 @@ Neither CLI's mid-turn steering is verified (Claude: unsupported; Codex: `turn/s
   shared context.
 - Throughput is sequential; supervision adds a model turn per checkpoint. Both are stated in the UI.
 - Fakes cannot show real model collaboration; tests prove the machinery with scripted directives.
+
+## Addendum: what counts as a failed tool operation (2026-12-05)
+
+Real-CLI runs of the ADR 0052 investigation demo showed a member interrupted before it could
+report. Every `agent.tool_failed` that was not a rejection counted toward the three-failure
+observation. That included commands that ran and exited non-zero: a failing test, a check script
+that exits 3, a probe for a missing directory. In an investigation those results are the evidence.
+
+- **Rule.** A failed tool operation counts only when it has no exit code
+  (`organization::counts_as_tool_failure`). A command that ran carries its exit code and never
+  counts. These still count, unchanged:
+  - a tool error result (a Read of a missing file);
+  - a command that did not run, or timed out;
+  - a failed patch;
+  - any provider failure without an exit code.
+
+  Rejected operations never counted. The threshold (three) and the interruption are unchanged.
+- **Claude.** A Bash command that exits non-zero comes back as an error result whose first line is
+  `Exit code N`; this was verified against 2.1.337. The adapter now sets `exit_code` from that line,
+  only for Bash. A zero exit is still not reported, so the ledger names `exit_code_on_success` as
+  not exposed (ADR 0051's table).
+- **Codex** already reported `exitCode`.
+- **Gemini** (ACP) reports no exit code, so a Gemini command that exits non-zero still counts. This
+  is a known limit until its CLI exposes the code.
+- Exit codes and output stay in the command ledger as evidence for the supervisor (ADR 0052).
+
+Assessed and deferred: a report-only turn after an interruption, so a member could still report
+with no tools. The adapters cannot do this without new architecture:
+
+- Claude's tools are fixed when the process launches (`--tools`), so it would need a relaunch on
+  resume.
+- Codex has no per-turn switch that turns tools off; every request would have to be denied by a new
+  policy path.
+- ACP offers neither.
+
+Each adapter would need a new launch mode, and the organization a new step. Until then, an
+interrupted member's last message reaches the supervisor as an unstructured claim (ADR 0052
+addendum), and the supervisor decides.
+
+Tests (`--test organizations`):
+
+- `commands_that_exit_non_zero_do_not_consume_the_failure_allowance` (Codex: exit 1, a diagnostic
+  that exits 3, two missing-file probes; reported, nothing observed);
+- `only_genuine_tool_failures_count_in_a_mixed_sequence` (Claude: three non-zero exits and two Read
+  errors report; a third Read error interrupts);
+- `three_genuine_tool_failures_still_interrupt_the_turn`.
+
+Also `claude::wire` `a_bash_command_that_exits_non_zero_has_its_exit_code` (a timeout and a Read
+error have none) and `--test commands`, where Claude's failing command now has its exit code.

@@ -5,6 +5,8 @@ import { Badge, type Tone } from "../../components/ui";
 import { providerName } from "../../lib/agents";
 import { formatClock, formatTimestamp, toolSummary, turnCostText, turnFailureText, usageText } from "../../lib/format";
 import type { EventEnvelope } from "../../types/protocol";
+import { Redactable } from "./CommandLedger";
+import { durationText } from "./ledger";
 
 const str = (p: Record<string, unknown>, k: string): string => (typeof p[k] === "string" ? (p[k] as string) : "");
 
@@ -31,15 +33,29 @@ const Item = memo(function Item({ e, agent }: { e: EventEnvelope; agent: string 
       return line(
         "neutral",
         str(p, "tool_name") || "tool",
-        <code className="tl-tool">{toolSummary(str(p, "tool_name"), p["input"]) || JSON.stringify(p["input"]).slice(0, 200)}</code>,
+        <code className="tl-tool">
+          <Redactable
+            text={str(p, "command") || toolSummary(str(p, "tool_name"), p["input"]) || JSON.stringify(p["input"]).slice(0, 200)}
+          />
+        </code>,
       );
     case "agent.tool_completed":
       return line(
         "ok",
         "result",
         <details>
-          <summary>{str(p, "tool_name")} succeeded</summary>
-          <pre className="code-block">{str(p, "output")}</pre>
+          <summary>
+            {str(p, "tool_name")} succeeded
+            {typeof p["duration_ms"] === "number" ? <span className="muted"> · {durationText(p["duration_ms"])}</span> : null}
+          </summary>
+          <pre className="code-block">
+            <Redactable text={str(p, "output")} />
+          </pre>
+          {str(p, "stderr") ? (
+            <pre className="code-block ledger-stderr">
+              <Redactable text={str(p, "stderr")} />
+            </pre>
+          ) : null}
         </details>,
       );
     case "agent.tool_failed":
@@ -47,7 +63,8 @@ const Item = memo(function Item({ e, agent }: { e: EventEnvelope; agent: string 
         p["rejected"] === true ? "warn" : "error",
         p["rejected"] === true ? "not run" : "failed",
         <span>
-          {str(p, "tool_name")}: {str(p, "output")}
+          {str(p, "tool_name")}
+          {typeof p["exit_code"] === "number" ? ` (exit ${p["exit_code"]})` : ""}: <Redactable text={str(p, "output")} />
         </span>,
       );
     case "agent.permission_requested":

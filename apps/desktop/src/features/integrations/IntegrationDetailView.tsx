@@ -22,6 +22,7 @@ import {
   refreshIntegration,
   runValidation,
   updateFromTarget,
+  type Authorization,
 } from "./api";
 import { RUN_TONE, STATUS_LABEL, STEP_TONE, consequences, integrationActions, operationLine, shortOid, statusTone } from "./labels";
 
@@ -219,7 +220,8 @@ export function IntegrationDetailView({
   const [message, setMessage] = useState("");
   // Each authorization keeps the exact command line the operator checked;
   // Core refuses one whose line no longer matches the command.
-  const [authorized, setAuthorized] = useState<{ command_id: string; command_line: string }[]>([]);
+  // A line with a redacted secret authorizes only at the version it was shown at.
+  const [authorized, setAuthorized] = useState<Authorization[]>([]);
   // The approval is for the commits shown when the operator confirmed.
   const [confirming, setConfirming] = useState<{ source_commit: string; target_commit: string } | null>(null);
   // Authorizations are for the plan as shown: any change to it clears them.
@@ -238,8 +240,8 @@ export function IntegrationDetailView({
   const merge = facts?.merge;
   const latestForSource = d.runs.find((r) => r.source_commit === i.source_commit);
   const asks = d.plan.filter((p) => p.policy_decision === "ask");
-  const isAuthorized = (p: { command_id: string; command_line: string }) =>
-    authorized.some((a) => a.command_id === p.command_id && a.command_line === p.command_line);
+  const isAuthorized = (p: Authorization) =>
+    authorized.some((a) => a.command_id === p.command_id && a.command_line === p.command_line && a.version === p.version);
   const op = operationLine(i);
 
   return (
@@ -444,7 +446,7 @@ export function IntegrationDetailView({
                       onChange={(e) =>
                         setAuthorized(
                           e.target.checked
-                            ? [...authorized.filter((a) => a.command_id !== p.command_id), { command_id: p.command_id, command_line: p.command_line }]
+                            ? [...authorized.filter((a) => a.command_id !== p.command_id), { command_id: p.command_id, command_line: p.command_line, version: p.version }]
                             : authorized.filter((a) => a.command_id !== p.command_id),
                         )
                       }

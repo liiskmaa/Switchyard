@@ -237,7 +237,7 @@ async fn auth(f: &Fx, ids: &[Uuid]) -> Vec<ValidationAuthorization> {
     ids.iter()
         .map(|id| {
             let c = s.commands.iter().find(|c| c.id == *id).unwrap();
-            ValidationAuthorization { command_id: c.id, command_line: c.command_line.clone() }
+            ValidationAuthorization { command_id: c.id, command_line: c.command_line.clone(), version: None }
         })
         .collect()
 }
@@ -1451,7 +1451,11 @@ async fn runs_record_exactly_the_configuration_they_executed() {
     for _ in 0..6 {
         let s = f.c.call::<IntegrationsSettings>(IntegrationsSettingsParams { project_id }).await.unwrap();
         let c = &s.commands[0];
-        let a = vec![ValidationAuthorization { command_id: c.id, command_line: c.command_line.clone() }];
+        let a = vec![ValidationAuthorization {
+            command_id: c.id,
+            command_line: c.command_line.clone(),
+            version: None,
+        }];
         let _ = f
             .c
             .call::<IntegrationsValidate>(IntegrationsValidateParams { integration_id: i.id, authorize: a })
@@ -1804,4 +1808,170 @@ async fn an_observer_never_sees_a_result_with_its_operation_running() {
         }
     }
     assert!(integrating_seen > 0, "the observer saw the integration in progress");
+}
+
+// --- ADR 0051: commands holding secrets are shown redacted -------------------------
+
+const SECRET_A: &str = "ghp_Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2G3h4";
+const SECRET_B: &str = "ghp_Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
+
+async fn set_argv(f: &Fx, id: Uuid, argv: &[&str]) {
+    f.c.call::<IntegrationsSetCommand>(IntegrationsSetCommandParams {
+        project_id: f.project_id,
+        command_id: Some(id),
+        name: "check".into(),
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        timeout_secs: 10,
+        enabled: true,
+        position: None,
+    })
+    .await
+    .unwrap();
+}
+
+async fn shown(f: &Fx, id: Uuid) -> (String, i64) {
+    let s =
+        f.c.call::<IntegrationsSettings>(IntegrationsSettingsParams { project_id: f.project_id })
+            .await
+            .unwrap();
+    let c = s.commands.iter().find(|c| c.id == id).unwrap();
+    (c.command_line.clone(), c.version)
+}
+
+async fn run_with(f: &Fx, i: Uuid, a: ValidationAuthorization) -> StepStatus {
+    let r = f
+        .c
+        .call::<IntegrationsValidate>(IntegrationsValidateParams { integration_id: i, authorize: vec![a] })
+        .await
+        .unwrap();
+    let status = r.run.steps[0].status;
+    if status != StepStatus::Refused {
+        wait_run(f, i).await;
+    }
+    status
+}
+
+#[tokio::test]
+async fn a_redacted_command_line_authorizes_only_the_exact_stored_command() {
+    let f = fixture().await;
+    no_review(&f).await;
+    std::fs::write(f.ws.join("a.txt"), "a\n").unwrap();
+    let i = create(&f, None).await;
+    let i = commit_ws(&f, i.id, "a").await.unwrap();
+    // `test X = X` passes only when run with the exact stored arguments.
+    let cmd = add_command(&f, "check", &["/bin/test", SECRET_A, "=", SECRET_A], 10).await;
+    let (line_a, v_a) = shown(&f, cmd).await;
+    assert_eq!(line_a, "/bin/test [redacted] = [redacted]");
+    let auth = |line: &str, version: Option<i64>| ValidationAuthorization {
+        command_id: cmd,
+        command_line: line.to_owned(),
+        version,
+    };
+
+    // A redacted line without the version it was shown at authorizes nothing.
+    assert_eq!(run_with(&f, i.id, auth(&line_a, None)).await, StepStatus::Refused);
+    // At the version shown, it authorizes exactly the stored command, which runs as stored.
+    assert_ne!(run_with(&f, i.id, auth(&line_a, Some(v_a))).await, StepStatus::Refused);
+    let d = get(&f, i.id).await;
+    assert_eq!(d.runs[0].status, RunStatus::Passed, "{:?}", d.runs[0]);
+
+    // Substitution: another secret, the same redacted form. The old authorization does not apply.
+    set_argv(&f, cmd, &["/bin/test", SECRET_B, "=", SECRET_B]).await;
+    let (line_b, v_b) = shown(&f, cmd).await;
+    assert_eq!(line_b, line_a, "the redacted forms are identical");
+    assert_ne!(v_b, v_a, "every edit changes the version");
+    assert_eq!(run_with(&f, i.id, auth(&line_a, Some(v_a))).await, StepStatus::Refused);
+    assert_eq!(run_with(&f, i.id, auth(&line_b, Some(v_b))).await, StepStatus::Pending);
+
+    // Altered arguments: the old line does not match, even at the current version.
+    set_argv(&f, cmd, &["/bin/test", "-n", SECRET_B]).await;
+    let (line_c, v_c) = shown(&f, cmd).await;
+    assert_eq!(line_c, "/bin/test -n [redacted]");
+    assert_eq!(run_with(&f, i.id, auth(&line_b, Some(v_c))).await, StepStatus::Refused);
+
+    // A line with nothing redacted still needs the exact line; the version alone is not enough.
+    set_argv(&f, cmd, &["/bin/test", "-f", "a.txt"]).await;
+    let (plain, v_d) = shown(&f, cmd).await;
+    assert_eq!(run_with(&f, i.id, auth("/bin/test -f b.txt", Some(v_d))).await, StepStatus::Refused);
+    assert_eq!(run_with(&f, i.id, auth(&plain, None)).await, StepStatus::Pending);
+
+    // Nothing served holds a secret; the stored command is exact.
+    let served = serde_json::to_string(&get(&f, i.id).await).unwrap();
+    assert!(!served.contains(SECRET_A) && !served.contains(SECRET_B));
+}
+
+#[tokio::test]
+async fn conditions_copied_from_a_redacted_display_are_refused_and_unchanged_ones_kept() {
+    let f = fixture().await;
+    // A rule's command is kept exactly as written: it must match the real command.
+    let rule =
+        f.c.call::<PoliciesCreate>(PoliciesCreateParams {
+            project_id: f.project_id,
+            workspace_id: None,
+            category: OperationCategory::Shell,
+            decision: PolicyDecision::Allow,
+            conditions: PolicyConditions {
+                path_prefix: None,
+                command: Some(format!("deploy --token {SECRET_A}")),
+            },
+            description: "deploy".into(),
+            enabled: None,
+        })
+        .await
+        .unwrap()
+        .rule;
+    // Shown redacted.
+    assert_eq!(rule.conditions.command.as_deref(), Some("deploy --token [redacted]"));
+    let stored = |f: &Fx| -> String {
+        f.db().query_row("SELECT conditions FROM policy_rules", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    assert!(stored(&f).contains(SECRET_A));
+
+    // Saving the displayed condition back is refused: it would replace the secret.
+    let err =
+        f.c.call::<PoliciesUpdate>(PoliciesUpdateParams {
+            rule_id: rule.id,
+            expected_revision: rule.revision,
+            decision: None,
+            conditions: Some(rule.conditions.clone()),
+            description: Some("changed".into()),
+        })
+        .await
+        .unwrap_err();
+    match err {
+        ClientError::Remote(e) => {
+            assert_eq!(e.code, ErrorCode::InvalidRule);
+            assert!(e.message.contains("[redacted]") && !e.message.contains(SECRET_A), "{}", e.message);
+        }
+        other => panic!("{other:?}"),
+    }
+    // An edit that leaves the conditions alone keeps them exactly.
+    let rule =
+        f.c.call::<PoliciesUpdate>(PoliciesUpdateParams {
+            rule_id: rule.id,
+            expected_revision: rule.revision,
+            decision: None,
+            conditions: None,
+            description: Some("deploy, renamed".into()),
+        })
+        .await
+        .unwrap()
+        .rule;
+    assert_eq!(rule.description, "deploy, renamed");
+    assert!(stored(&f).contains(&format!("deploy --token {SECRET_A}")));
+
+    // A validation command copied from the display is refused the same way.
+    let err =
+        f.c.call::<IntegrationsSetCommand>(IntegrationsSetCommandParams {
+            project_id: f.project_id,
+            command_id: None,
+            name: "copied".into(),
+            argv: vec!["/bin/test".into(), "[redacted]".into()],
+            timeout_secs: 10,
+            enabled: true,
+            position: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Remote(ref e) if e.message.contains("[redacted]")), "{err:?}");
 }

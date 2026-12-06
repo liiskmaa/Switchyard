@@ -626,6 +626,13 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<Result<MessageRecord, Stora
 /// Inserts a message. Returns `false` (and inserts nothing) when the same
 /// agent turn was already recorded (replay).
 pub fn insert_message(conn: &Connection, m: &MessageRecord) -> Result<bool, StorageError> {
+    // Agents' and Core's messages (reports, unusable-turn excerpts) are stored
+    // redacted (ADR 0051). The operator's own words are kept as written: they are
+    // what the agent is told.
+    let mut payload = m.payload.clone();
+    if m.sender != "operator" {
+        switchyard_events::redact::redact_json(&mut payload);
+    }
     let n = conn.execute(
         &format!("INSERT OR IGNORE INTO messages ({MESSAGE_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
         params![
@@ -638,7 +645,7 @@ pub fn insert_message(conn: &Connection, m: &MessageRecord) -> Result<bool, Stor
             m.sender_session_id.map(|u| u.to_string()),
             m.recipient,
             m.recipient_assignment_id.map(|u| u.to_string()),
-            m.payload.to_string(),
+            payload.to_string(),
             m.causation_id,
             m.correlation_id,
             m.delivery,
@@ -704,6 +711,10 @@ pub struct FindingRecord {
 const FINDING_COLUMNS: &str = "id, project_id, task_id, message_id, assignment_id, severity, title, explanation, suggestion, path, line, status, created_at, resolved_at";
 
 pub fn insert_finding(conn: &Connection, f: &FindingRecord) -> Result<(), StorageError> {
+    use switchyard_events::redact::{redact_str, redact_string};
+    let title = redact_str(&f.title);
+    let explanation = f.explanation.clone().map(redact_string);
+    let suggestion = f.suggestion.clone().map(redact_string);
     conn.execute(
         &format!(
             "INSERT INTO findings ({FINDING_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
@@ -715,9 +726,9 @@ pub fn insert_finding(conn: &Connection, f: &FindingRecord) -> Result<(), Storag
             f.message_id.to_string(),
             f.assignment_id.map(|u| u.to_string()),
             f.severity.as_str(),
-            f.title,
-            f.explanation,
-            f.suggestion,
+            title,
+            explanation,
+            suggestion,
             f.path,
             f.line,
             f.status,

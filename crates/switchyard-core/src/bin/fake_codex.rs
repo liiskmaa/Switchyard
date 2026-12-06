@@ -46,6 +46,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[path = "fake_support/command.rs"]
+mod command;
 #[path = "fake_support/report.rs"]
 mod report;
 
@@ -272,9 +274,17 @@ impl Fake {
         if accepted && let Some(file) = command.strip_prefix("touch ") {
             let _ = std::fs::write(PathBuf::from(&self.cwd).join(file.trim()), "");
         }
-        let (status, output, code) =
-            if accepted { ("completed", "ok\n", json!(0)) } else { ("declined", "", Value::Null) };
-        self.notify("item/completed", json!({ "threadId": t, "turnId": turn, "item": { "type": "commandExecution", "id": item, "command": wrapped, "cwd": self.cwd, "status": status, "aggregatedOutput": output, "exitCode": code } }));
+        // Codex 0.166.0 merges both streams into `aggregatedOutput`; a non-zero
+        // exit is status `failed`.
+        let ran = command::run(command);
+        let (status, output, code, duration) = match accepted {
+            true if ran.exit_code == 0 => {
+                ("completed", format!("{}{}", ran.stdout, ran.stderr), json!(0), json!(7))
+            }
+            true => ("failed", format!("{}{}", ran.stdout, ran.stderr), json!(ran.exit_code), json!(7)),
+            false => ("declined", String::new(), Value::Null, Value::Null),
+        };
+        self.notify("item/completed", json!({ "threadId": t, "turnId": turn, "item": { "type": "commandExecution", "id": item, "command": wrapped, "cwd": self.cwd, "status": status, "aggregatedOutput": output, "exitCode": code, "durationMs": duration } }));
         self.notify("serverRequest/resolved", json!({ "threadId": t, "requestId": self.next_request - 1 }));
         if thread_is_main(&t, &self.thread()) {
             self.message(turn, if accepted { "Command finished." } else { "The command was rejected." });

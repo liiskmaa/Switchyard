@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Opt-in end-to-end task test with the locally installed Claude Code and
 //! Codex CLIs: Claude investigates, Codex implements, Claude reviews. It makes
-//! real (paid) model requests with your existing logins, so it never runs by
+//! real model requests with your existing logins (your plan's quota, or
+//! billed with an API key), so it never runs by
 //! default and needs both opt-ins:
 //!
 //! ```sh
@@ -150,7 +151,7 @@ fn commit_all(repo: &Path) {
 }
 
 #[tokio::test]
-#[ignore = "real CLIs (paid): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
+#[ignore = "real CLIs (model quota): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
 async fn claude_investigates_codex_implements_claude_reviews() {
     let Some(core) = real_core().await else { return };
     let (c, _rx) = core.connect().await;

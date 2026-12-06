@@ -8,6 +8,7 @@
 //! transaction, and then publishes the events.
 
 mod approvals;
+pub(crate) mod commands;
 mod convert;
 mod live;
 mod supervisor;

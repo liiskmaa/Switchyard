@@ -21,6 +21,8 @@ export const sendMessage = (sessionId: string, text: string, queueIfBusy: boolea
 export const interruptSession = (sessionId: string) => coreRequest("sessions.interrupt", { session_id: sessionId });
 export const stopSession = (sessionId: string) => coreRequest("sessions.stop", { session_id: sessionId });
 export const resumeSession = (sessionId: string) => coreRequest("sessions.resume", { session_id: sessionId });
+export const listCommands = (sessionId: string, limit?: number) =>
+  coreRequest("commands.list", limit === undefined ? { session_id: sessionId } : { session_id: sessionId, limit });
 export const sessionEvents = async (sessionId: string) =>
   (await coreRequest("events.list", { session_id: sessionId, after_seq: 0, limit: 1000 })).events;
 export const pendingApprovals = async (sessionId?: string) =>

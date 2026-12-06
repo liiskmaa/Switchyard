@@ -14,7 +14,8 @@ export const commitWorkspace = (id: string, message: string) =>
   coreRequest("integrations.commit_workspace", { integration_id: id, message });
 export const updateFromTarget = (id: string) => coreRequest("integrations.update_from_target", { integration_id: id });
 export const abortResolution = (id: string) => coreRequest("integrations.abort_resolution", { integration_id: id });
-export const runValidation = (id: string, authorize: { command_id: string; command_line: string }[]) =>
+export type Authorization = { command_id: string; command_line: string; version: number };
+export const runValidation = (id: string, authorize: Authorization[]) =>
   coreRequest("integrations.validate", { integration_id: id, authorize });
 export const cancelValidation = (id: string) => coreRequest("integrations.cancel_validation", { integration_id: id });
 /** Approves exactly the commits the operator was shown. */

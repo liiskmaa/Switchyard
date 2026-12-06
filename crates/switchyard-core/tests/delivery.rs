@@ -349,7 +349,7 @@ async fn ask_commands_wait_for_the_operators_authorization() {
     f.client
         .call::<IntegrationsValidate>(IntegrationsValidateParams {
             integration_id: i.integration.id,
-            authorize: vec![ValidationAuthorization { command_id: cmd, command_line: line }],
+            authorize: vec![ValidationAuthorization { command_id: cmd, command_line: line, version: None }],
         })
         .await
         .unwrap();

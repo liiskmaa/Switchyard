@@ -11,6 +11,7 @@
 //! * [`organization`]: dynamic agent organizations (`organization@1`) as a pure decision function.
 //! * [`watchdog`]: decides whether a workflow or team is stuck, and the safe remedy (ADR 0045).
 //! * [`supervisor`]: the task supervisor's prompt and reply parser (ADR 0041).
+//! * [`usage`]: usage accounting from the journal's turns: attribution, totals, budget line (ADR 0053).
 //! * [`diagnosis`]: the diagnostician's case file, answer and safe remedies (ADR 0050).
 //!
 //! Nothing here knows about Claude, Codex or any wire protocol.
@@ -23,6 +24,7 @@ pub mod organization;
 pub mod report;
 pub mod setback;
 pub mod supervisor;
+pub mod usage;
 pub mod watchdog;
 pub mod workflow;
 

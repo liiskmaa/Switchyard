@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[path = "fake_support/command.rs"]
+mod command;
 #[path = "fake_support/report.rs"]
 mod report;
 
@@ -164,9 +166,15 @@ impl Fake {
             "cmd" => ("execute", arg.to_owned(), json!([]), json!([])),
             _ => ("other", spec.to_owned(), json!([]), json!([])),
         };
+        // Gemini 0.70.0 names a shell command's directory in the call's first content line.
+        let intro = if kind == "execute" {
+            json!([{ "type": "content", "content": { "type": "text", "text": format!("[current working directory {cwd}] (fake)") } }])
+        } else {
+            json!([])
+        };
         self.update(
             json!({ "sessionUpdate": "tool_call", "toolCallId": tool_id, "title": title, "kind": kind,
-            "status": "pending", "locations": locations }),
+            "status": "pending", "locations": locations, "content": intro }),
         );
         let allowed = match self.ask(&tool_id, kind, &title, locations, content) {
             Wait::Closed => return Err(()),
@@ -189,9 +197,17 @@ impl Fake {
                 _ => {}
             }
         }
+        let (text, ok) = match (allowed, name) {
+            (true, "cmd") => {
+                let o = command::run(arg);
+                (format!("{}{}", o.stdout, o.stderr), o.exit_code == 0)
+            }
+            (true, _) => ("done".to_owned(), true),
+            (false, _) => ("rejected".to_owned(), false),
+        };
         self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": tool_id,
-            "status": if allowed { "completed" } else { "failed" },
-            "content": [{ "type": "content", "content": { "type": "text", "text": if allowed { "done" } else { "rejected" } } }] }));
+            "status": if ok { "completed" } else { "failed" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": text } }] }));
         Ok(true)
     }
 

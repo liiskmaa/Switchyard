@@ -8,6 +8,7 @@ import { useCoreQuery } from "../../stores/useCoreQuery";
 import type {
   OrgAgentInfo,
   OrgContextEntry,
+  OrgReportState,
   OrganizationInfo,
   OrgTaskInfo,
   OrgTaskState,
@@ -16,9 +17,25 @@ import type {
 import { cancelWorkflow, getOrganization, isOrganizationEvent, organizationEvents, pauseWorkflow, resumeWorkflow } from "./api";
 import { GoalPanel } from "./GoalPanel";
 import { TeamFlow } from "./TeamFlow";
+import { TeamUsage } from "./TeamUsage";
+import { tokensText } from "./usage";
 import { LiveActivity } from "./LiveActivity";
 import { type Team, YOU, buildTeam } from "./team";
 import { type BoardItem, type BoardLane, WorkBoard, openTask, providerModel } from "./WorkBoard";
+
+/** How a member's last turn on a task ended (ADR 0052). */
+const REPORT_STATE: Record<Exclude<OrgReportState, "not_started">, string> = {
+  working: "Working",
+  reported: "Reported",
+  incomplete: "Incomplete report",
+  waiting: "Waiting for an answer",
+  blocked: "Blocked",
+  unusable: "Report block could not be used",
+  no_report: "Finished without a structured report",
+  failed_before_report: "Failed before reporting",
+  interrupted: "Interrupted by Switchyard",
+  cancelled: "Cancelled",
+};
 
 type Tone = "ok" | "warn" | "error" | "accent" | "neutral";
 
@@ -164,6 +181,9 @@ function orgLanes(o: OrganizationInfo, team: Team, projectId: string): BoardLane
           }
           if (t.scope.length) details.push(["Files", t.scope.join(", ")]);
           if (t.depends_on.length) details.push(["After", t.depends_on.map((k) => taskTitle(o, k)).join(", ")]);
+          if (t.report_state && t.report_state !== "not_started") {
+            details.push(["Last turn", REPORT_STATE[t.report_state]]);
+          }
           if (t.summary) details.push(["Latest report", <span className="board-text">{t.summary}</span>]);
           if (t.corrections) details.push(["Corrections", String(t.corrections)]);
           details.push(["Delegated by", t.created_by === "core" ? "Switchyard" : title(o, t.created_by)]);
@@ -369,13 +389,21 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
         <summary>Findings, risks and progress ({facts.length})</summary>
         <ContextList entries={facts} empty="Nothing recorded." />
       </details>
+      <details className="small workflow-tech">
+        <summary>
+          Usage
+          {o.usage.breakdown && o.usage.breakdown.total.turns > 0
+            ? ` (${tokensText(o.usage.breakdown.total)} tokens)`
+            : ""}
+        </summary>
+        <TeamUsage o={o} />
+      </details>
       <details className="small muted workflow-tech">
         <summary>Limits</summary>
         <p>
           {o.usage.agents} of {o.usage.max_agents} agents · {o.usage.tasks} of {o.usage.max_tasks} tasks ·{" "}
-          {o.usage.supervision_turns} of {o.usage.max_supervision_turns} supervision turns
-          {o.usage.cost_usd > 0 ? ` · $${o.usage.cost_usd.toFixed(2)} reported` : ""}
-          {o.usage.tokens > 0 ? ` · ${o.usage.tokens.toLocaleString()} tokens reported` : ""}
+          {o.usage.supervision_turns} of {o.usage.max_supervision_turns} supervision turns. Token and cost limits are
+          under Usage.
         </p>
         <p>
           Agents work one after another in one workspace: a supervisor checks each result before the next step starts.

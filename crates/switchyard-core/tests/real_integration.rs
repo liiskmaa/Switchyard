@@ -4,7 +4,7 @@
 //! Claude reviews (Codex addresses findings if the review asks for changes),
 //! then the operator integrates through Switchyard: commit the workspace,
 //! validate through the policy, approve the exact commits, and verify Git
-//! history. Real (paid) requests, so it never runs by default:
+//! history. Real model requests (your plan's quota, or billed with an API key), so it never runs by default:
 //!
 //! ```sh
 //! SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1 \
@@ -534,7 +534,7 @@ mod operator_policy {
         fn harmless_chained_reads_are_approved() {
             let f = fixture();
             assert!(f.ctx.git_ok, "a fresh repository is inert");
-            // The exact command Codex was denied in the first paid run.
+            // The exact command Codex was denied in the first real run.
             ok(&f, "/bin/zsh -lc \"pwd && rg --files -g 'durations.py' -g 'AGENTS.md'\"");
             ok(&f, "ls -la; git ls-files; cat durations.py");
             ok(&f, "cat durations.py | head -n 20");
@@ -574,7 +574,7 @@ mod operator_policy {
             let f = fixture();
             denied(&f, "cat durations.py > copy.py");
             denied(&f, "ls tests 2>/dev/null");
-            // Claude's exact command in the first paid run: still denied (redirections).
+            // Claude's exact command in the first real run: still denied (redirections).
             denied(&f, "ls -la; git ls-files; cat durations.py 2>/dev/null; ls tests 2>/dev/null");
             denied(&f, "cat < durations.py");
             denied(&f, "ls >> log");
@@ -1106,7 +1106,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-#[ignore = "real CLIs (paid): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
+#[ignore = "real CLIs (model quota): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
 async fn agents_build_and_review_then_the_operator_integrates() {
     let Some(core) = real_core().await else { return };
     let (c, _rx) = core.connect().await;
@@ -1250,6 +1250,7 @@ async fn agents_build_and_review_then_the_operator_integrates() {
             .map(|p| ValidationAuthorization {
                 command_id: p.command_id,
                 command_line: p.command_line.clone(),
+                version: None,
             })
             .collect(),
     })
@@ -1852,7 +1853,11 @@ async fn operator_integrates(
     let shown = plan[0].command_line.clone();
     c.call::<IntegrationsValidate>(IntegrationsValidateParams {
         integration_id: i.id,
-        authorize: vec![ValidationAuthorization { command_id: check, command_line: shown.clone() }],
+        authorize: vec![ValidationAuthorization {
+            command_id: check,
+            command_line: shown.clone(),
+            version: None,
+        }],
     })
     .await
     .unwrap();
@@ -2171,7 +2176,7 @@ async fn spend(c: &CoreClient, project: Uuid) {
 const RUN_DEFECTIVE_FIXTURE: bool = false;
 
 #[tokio::test]
-#[ignore = "real CLIs (paid): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
+#[ignore = "real CLIs (model quota): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
 async fn final_acceptance_review_fix_review_and_core_owned_operations() {
     let mut hooks = tempfile::Builder::new().prefix("syh").tempdir().unwrap();
     let wrapper = git_wrapper(hooks.path());
@@ -2240,7 +2245,7 @@ async fn final_acceptance_review_fix_review_and_core_owned_operations() {
 }
 
 /// The operator half of the acceptance test with no agent at all, so a test
-/// bug cannot waste a paid run. Runs by default.
+/// bug cannot waste a real run. Runs by default.
 #[tokio::test]
 async fn acceptance_operator_half_without_agents() {
     let hooks = tempfile::Builder::new().prefix("syh").tempdir().unwrap();
@@ -2684,7 +2689,7 @@ async fn fake_task(c: &CoreClient, project: Uuid, title: &str, spec: &serde_json
     .id
 }
 
-/// Experiment 1's failure, reproduced without paid agents: a review is
+/// Experiment 1's failure, reproduced without real agents: a review is
 /// recorded while the reviewer's process is still exiting (`linger_ms`), so
 /// the task reads as reviewed while a session is still attached. Core
 /// refuses the operator's commit then, with exactly the error the real run
@@ -2845,7 +2850,7 @@ async fn assert_terminal(c: &CoreClient, session: Uuid) {
     assert!(s.state.is_terminal(), "terminal before the next operator action: {:?}", s.state);
 }
 
-/// The whole correction cycle with fake agents (no paid sessions): Claude
+/// The whole correction cycle with fake agents (no real sessions): Claude
 /// investigates, Codex implements, the reviewer requests changes with
 /// structured findings, Codex gets exactly those findings in its next
 /// assignment's context and corrects, and the reviewer approves. Task and
@@ -3087,7 +3092,7 @@ async fn fake_correction_cycle_carries_review_findings_to_the_next_implementatio
 const MINOR_SEVERITY_ERROR: &str = "the report is not valid: unknown variant `minor`, expected one of `info`, \
                                     `low`, `medium`, `high`, `critical`";
 
-/// Report repair with a fake agent (no paid sessions): an investigation
+/// Report repair with a fake agent (no real sessions): an investigation
 /// report with the invalid severity `minor` is rejected by Core, the exact
 /// parser error reaches the same agent session, and the corrected report is
 /// accepted. Both reports and the repair message stay in the journal and the
@@ -3371,7 +3376,7 @@ async fn replay_validate(
     let shown = plan[0].command_line.clone();
     c.call::<IntegrationsValidate>(IntegrationsValidateParams {
         integration_id: i.id,
-        authorize: vec![ValidationAuthorization { command_id: check, command_line: shown }],
+        authorize: vec![ValidationAuthorization { command_id: check, command_line: shown, version: None }],
     })
     .await
     .unwrap();
@@ -3401,7 +3406,7 @@ async fn replay_validate(
 }
 
 #[tokio::test]
-#[ignore = "real CLIs (paid): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
+#[ignore = "real CLIs (model quota): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
 async fn replay_recovers_the_failed_runs_defective_implementation() {
     let Some(core) = TestCore::start_real(RealCli { claude: true, codex: true, gemini: false }, |cfg| {
         cfg.agent_ready_timeout = Duration::from_secs(90);
@@ -3795,7 +3800,7 @@ fn usage_by_task(dir: &Path) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[ignore = "real CLIs (paid): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
+#[ignore = "real CLIs (model quota): SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1"]
 async fn correction_cycle_and_report_repair_with_real_agents() {
     let Some(mut core) = TestCore::start_real(RealCli { claude: true, codex: true, gemini: false }, |cfg| {
         cfg.agent_ready_timeout = Duration::from_secs(90);

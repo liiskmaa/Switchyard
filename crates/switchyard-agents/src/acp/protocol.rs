@@ -424,6 +424,9 @@ impl Protocol {
                         outcome: ToolOutcome::Rejected,
                         output: String::new(),
                         output_truncated: false,
+                        exit_code: None,
+                        run_ms: None,
+                        stderr: None,
                     });
                 }
                 self.tools.clear();
@@ -540,12 +543,30 @@ impl Protocol {
                     "locations": u.get("locations").cloned().unwrap_or(Value::Null),
                 });
                 let (input, input_truncated) = crate::event::bound_json(&input, 8 * 1024);
+                // Gemini 0.70.0 shows a shell command as the call's title and its
+                // directory in the first content line ("[current working directory
+                // …]"); it sends no `rawInput`.
+                let command = (name == "execute").then(|| str_of(u, "title").map(str::to_owned)).flatten();
+                let cwd = (name == "execute")
+                    .then(|| {
+                        u.get("content")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(content_text)
+                    })
+                    .flatten()
+                    .and_then(|t| {
+                        let rest = t.strip_prefix("[current working directory ")?;
+                        rest.split_once(']').map(|(d, _)| d.to_owned())
+                    });
                 self.tools.insert(id.clone(), Tool { name: name.clone(), finished: false });
                 step.event(AgentEvent::ToolStarted {
                     tool_use_id: id,
                     tool_name: name,
                     input,
                     input_truncated,
+                    command,
+                    cwd,
                 });
             }
             Some("tool_call_update") => {
@@ -565,13 +586,16 @@ impl Protocol {
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(content_text).collect::<Vec<_>>().join("\n"))
                     .unwrap_or_default();
-                let (output, output_truncated) = truncate(&output, MAX_TOOL_OUTPUT);
+                let (output, output_truncated) = crate::event::truncate_middle(&output, MAX_TOOL_OUTPUT);
                 step.event(AgentEvent::ToolFinished {
                     tool_use_id: id,
                     tool_name: Some(tool.name.clone()),
                     outcome,
                     output,
                     output_truncated,
+                    exit_code: None,
+                    run_ms: None,
+                    stderr: None,
                 });
             }
             Some("current_mode_update") => {

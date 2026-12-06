@@ -401,6 +401,8 @@ const EVAL_COLUMNS: &str = "id, evaluated_at, trigger, project_id, workspace_id,
                             system_version, approval_id";
 
 pub fn insert_evaluation(conn: &Connection, e: &EvaluationRecord) -> Result<(), StorageError> {
+    let mut input = e.input.clone();
+    switchyard_events::redact::redact_json(&mut input);
     conn.execute(
         &format!(
             "INSERT INTO policy_evaluations ({EVAL_COLUMNS}) VALUES \
@@ -418,7 +420,7 @@ pub fn insert_evaluation(conn: &Connection, e: &EvaluationRecord) -> Result<(), 
             e.tool_name,
             e.native_request_id,
             e.category.as_str(),
-            e.input.to_string(),
+            input.to_string(),
             e.decision.as_str(),
             e.reason,
             e.explanation,

@@ -67,7 +67,7 @@ pub fn spawn_session(
 
     let tail = Arc::new(Mutex::new(TailBuffer::new(4096)));
     let stderr_tail = Arc::clone(&tail);
-    tokio::spawn(async move {
+    let drain = tokio::spawn(async move {
         let mut stderr = stderr;
         let mut buf = [0u8; 4096];
         loop {
@@ -92,7 +92,7 @@ pub fn spawn_session(
             normalizer: Normalizer::new(),
             pending_inputs: HashMap::new(),
             updates,
-            tail,
+            tail: process::StderrTail::new(tail, drain),
             config: config.clone(),
             malformed: 0,
         },
@@ -109,7 +109,7 @@ struct Driver {
     /// native request id → original tool input (echoed on allow).
     pending_inputs: HashMap<String, Value>,
     updates: mpsc::Sender<SessionUpdate>,
-    tail: Arc<Mutex<TailBuffer>>,
+    tail: process::StderrTail,
     config: ClaudeConfig,
     malformed: u64,
 }
@@ -249,7 +249,7 @@ async fn drive(mut d: Driver, mut child: Child, mut commands: mpsc::Receiver<Com
     })
     .await;
 
-    let stderr_tail = d.tail.lock().map(|t| t.contents()).unwrap_or_default();
+    let stderr_tail = d.tail.finish(Duration::from_secs(2)).await;
     tracing::info!(exit = %exit.describe(), stop_requested, "Claude Code process exited");
     let report =
         ExitReport { exit, stop_requested, stderr_tail, malformed_lines: d.malformed, failure: None };

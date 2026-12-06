@@ -107,7 +107,7 @@ pub fn insert(conn: &Connection, s: &SessionRecord) -> Result<(), StorageError> 
             s.last_activity_at_ms,
             s.exit_code,
             s.exit_signal,
-            s.failure,
+            s.failure.clone().map(switchyard_events::redact::redact_string),
             s.resume_count,
             s.access.as_str(),
         ],
@@ -192,7 +192,8 @@ pub fn transition(
         current.exit_signal = signal;
     }
     if let Some(failure) = &changes.failure {
-        current.failure = failure.clone();
+        // The CLI's stderr tail comes straight from the process (ADR 0051).
+        current.failure = failure.clone().map(switchyard_events::redact::redact_string);
     }
     if changes.increment_resume_count {
         current.resume_count += 1;

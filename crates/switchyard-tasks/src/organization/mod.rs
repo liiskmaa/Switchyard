@@ -20,6 +20,7 @@
 //! subtasks and context entries, and only then performs the [`Action`].
 //! Nothing here performs I/O or knows a provider.
 
+pub mod digest;
 mod directive;
 pub mod goal;
 mod render;
@@ -35,7 +36,7 @@ pub use directive::{
 };
 pub use render::{
     BRIEFING_DIR, BRIEFING_GITIGNORE, ContextEntry, OBJECTIVE_FILE, OrgBrief, current, objective_file,
-    render_supervisor, supervisor_marker, worker_brief,
+    render_supervisor, scope_tasks, supervisor_marker, worker_brief,
 };
 
 use crate::model::{ReviewResult, Role, TaskKind};
@@ -329,6 +330,9 @@ pub struct OrgTask {
     /// The latest report or acceptance summary.
     pub summary: Option<String>,
     pub created_by: String,
+    /// How the last work turn on this task ended (ADR 0052).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<digest::TurnEnd>,
 }
 
 /// What Core verified about a work turn (from Git and its own records,
@@ -478,8 +482,19 @@ pub struct OrgState {
     pub repairs: u32,
     pub supervision_turns: u32,
     pub started_at_ms: i64,
+    /// The budget figures (ADR 0053): the measured tokens and the API-price
+    /// estimate of every turn of the team's sessions, set by Core from the
+    /// journal before every decision ([`OrgState::set_usage`]). Turns without
+    /// counts are in `usage`, never added as 0.
     pub cost_usd: f64,
     pub tokens: u64,
+    /// The whole account behind `tokens` and `cost_usd`.
+    #[serde(default)]
+    pub usage: crate::usage::Totals,
+    /// Every supervisor session the team ran, with its supervisor's key (the
+    /// usage attribution; `sessions` keeps only the current one per supervisor).
+    #[serde(default)]
+    pub supervisor_sessions: BTreeMap<Uuid, String>,
     /// The supervisor whose escalation waits for the user's answer.
     pub question_from: Option<String>,
     pub final_summary: Option<String>,
@@ -613,17 +628,15 @@ pub enum Input {
         task: String,
         outcome: WorkerOutcome,
         evidence: Evidence,
+        /// Whether the turn's stored report has [`digest::report_gaps`] (Core
+        /// reads it from its record); only the report state shows it.
+        report_incomplete: bool,
         now_ms: i64,
     },
     /// Core noticed something during a work turn.
     Observed {
         task: String,
         observation: Observation,
-    },
-    /// Usage of a finished turn, when the provider reports it.
-    Usage {
-        cost_usd: Option<f64>,
-        tokens: Option<u64>,
     },
     /// The running session ended without a result (a restart, a crash).
     Interrupted {
@@ -810,17 +823,45 @@ impl OrgState {
         self.spent_budget().or_else(|| self.spent_turns())
     }
 
+    /// The measured usage of the team's sessions (ADR 0053). Called by Core
+    /// before every decision, so a decision that could start work sees every
+    /// turn that ended before it, failed and interrupted ones included.
+    pub fn set_usage(&mut self, totals: crate::usage::Totals) {
+        self.tokens = totals.total_tokens;
+        self.cost_usd = totals.estimated_cost_usd.unwrap_or(0.0);
+        self.usage = totals;
+    }
+
+    /// Limits are enforced on what was measured: turns without token counts or
+    /// cost estimates are not counted as anything, so the figure is a lower
+    /// bound, and the reason says so.
     fn spent_budget(&self) -> Option<String> {
         let l = &self.limits;
         if l.max_cost_usd.is_some_and(|m| self.cost_usd >= m) {
+            let gap = match self.usage.turns_without_cost {
+                0 => String::new(),
+                n => format!(
+                    ", at least: {n} {} no estimate",
+                    if n == 1 { "turn reported" } else { "turns reported" }
+                ),
+            };
             return Some(format!(
-                "the organization reached its cost limit (${:.2}). Raise it in the project settings to continue.",
+                "the organization reached its cost limit (${:.2} estimated at API prices{gap}). Raise it in the \
+                 project settings to continue.",
                 self.cost_usd
             ));
         }
         if l.max_tokens.is_some_and(|m| self.tokens >= m) {
+            let gap = match self.usage.turns_without_tokens {
+                0 => String::new(),
+                n => format!(
+                    ", at least: {n} {} no token counts",
+                    if n == 1 { "turn reported" } else { "turns reported" }
+                ),
+            };
             return Some(format!(
-                "the organization reached its token limit ({}). Raise it in the project settings to continue.",
+                "the organization reached its token limit ({} tokens measured{gap}). Raise it in the project \
+                 settings to continue.",
                 self.tokens
             ));
         }
@@ -1119,7 +1160,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             }
             schedule(&mut d, *now_ms);
         }
-        Input::Worked { task, outcome, evidence, now_ms } => {
+        Input::Worked { task, outcome, evidence, report_incomplete, now_ms } => {
             let Activity::Working { task: running, agent, .. } = &state.activity else { return Ok(d) };
             if running != task {
                 return Ok(d);
@@ -1129,7 +1170,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             if let Some(a) = d.state.agent_mut(&agent) {
                 a.status = AgentStatus::Idle;
             }
-            on_worked(&mut d, task, outcome, evidence, *now_ms);
+            on_worked(&mut d, task, outcome, evidence, *report_incomplete, *now_ms);
             schedule(&mut d, *now_ms);
         }
         Input::Observed { task, observation } => {
@@ -1355,10 +1396,6 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 schedule(&mut d, *now_ms);
             }
         }
-        Input::Usage { cost_usd, tokens } => {
-            d.state.cost_usd += cost_usd.unwrap_or(0.0).max(0.0);
-            d.state.tokens += tokens.unwrap_or(0);
-        }
         Input::Interrupted { reason } => match &state.activity {
             Activity::Idle => {}
             Activity::Supervising { checkpoint } => {
@@ -1536,7 +1573,27 @@ fn wait_for_provider(d: &mut Decision, until: i64, why: String, now_ms: i64) {
     d.state.resume_at_ms = Some(until);
 }
 
-fn on_worked(d: &mut Decision, task: &str, outcome: &WorkerOutcome, evidence: &Evidence, now_ms: i64) {
+/// Whether a failed tool operation counts toward the observation limit
+/// (`Observation::RepeatedFailures`, ADR 0036). A command that ran and exited
+/// non-zero carries its exit code and does not: a failing test or a probe that
+/// finds nothing is evidence. A tool that could not do its work (an error
+/// result, a command that did not run, a timeout) has none and counts.
+/// Rejected operations never reach this check.
+pub fn counts_as_tool_failure(exit_code: Option<i64>) -> bool {
+    exit_code.is_none()
+}
+
+fn on_worked(
+    d: &mut Decision,
+    task: &str,
+    outcome: &WorkerOutcome,
+    evidence: &Evidence,
+    report_incomplete: bool,
+    now_ms: i64,
+) {
+    if let Some(tt) = d.state.task_mut(task) {
+        tt.last_turn = Some(digest::TurnEnd::of(outcome, report_incomplete));
+    }
     let limits = d.state.limits.clone();
     let Some(t) = d.state.task(task).cloned() else { return };
     let provider = provider_of(&d.state, &t.owner);
@@ -1922,6 +1979,7 @@ fn apply_directive_inner(
             current_instructions: Vec::new(),
             summary: None,
             created_by: me.into(),
+            last_turn: None,
         });
         if let Some(p) = d.state.task_mut(&parent)
             && p.state == TaskState::Planning

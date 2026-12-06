@@ -10,7 +10,12 @@ const COLUMNS: &str = "seq, id, schema_version, event_type, occurred_at, project
                        session_id, task_id, agent_id, causation_id, payload";
 
 /// Appends `draft` within the caller's connection/transaction.
-pub fn append(conn: &Connection, draft: EventDraft) -> Result<EventEnvelope, StorageError> {
+///
+/// The payload is redacted first (`switchyard_events::redact`, ADR 0051): the
+/// stored event and the returned envelope (which the bus fans out) carry the
+/// same, redacted text.
+pub fn append(conn: &Connection, mut draft: EventDraft) -> Result<EventEnvelope, StorageError> {
+    switchyard_events::redact::redact_json(&mut draft.payload);
     let payload = serde_json::to_string(&draft.payload)
         .map_err(|e| StorageError::Corrupt(format!("unserializable payload: {e}")))?;
     let ctx = &draft.context;
@@ -137,8 +142,14 @@ impl RawEvent {
                 agent_id: opt(agent, "events.agent_id")?,
                 causation_id: opt(causation, "events.causation_id")?,
             },
-            payload: serde_json::from_str(&self.payload)
-                .map_err(|e| StorageError::Corrupt(format!("event {} payload: {e}", self.seq)))?,
+            // History journaled before the redaction boundary existed is
+            // redacted on every read, so it is never served as stored (ADR 0051).
+            payload: {
+                let mut payload: serde_json::Value = serde_json::from_str(&self.payload)
+                    .map_err(|e| StorageError::Corrupt(format!("event {} payload: {e}", self.seq)))?;
+                switchyard_events::redact::redact_json(&mut payload);
+                payload
+            },
         })
     }
 }
@@ -183,7 +194,8 @@ pub fn tool_inputs(
         .query_map(rusqlite::params![session.to_string(), from, until, limit], |r| r.get::<_, String>(0))?;
     let mut out = Vec::new();
     for row in rows {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row?) {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&row?) {
+            switchyard_events::redact::redact_json(&mut v["input"]);
             out.push(v["input"].clone());
         }
     }
@@ -217,6 +229,60 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0], expected.into_envelope(a.seq));
         assert_eq!(storage.with_conn(|c| last_seq(c)).unwrap(), Some(b.seq));
+    }
+
+    const SECRET: &str = "ghp_Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2G3h4";
+
+    fn message(text: &str) -> EventDraft {
+        EventDraft::new(
+            DomainEvent::AgentMessage { message_id: None, text: text.into(), truncated: false },
+            EventContext::default(),
+        )
+        .unwrap()
+    }
+
+    fn stored_payloads(storage: &crate::Storage) -> String {
+        storage
+            .with_conn(|c| {
+                let mut st = c.prepare("SELECT payload FROM events")?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_secret_is_redacted_before_it_is_stored_and_in_what_the_bus_fans_out() {
+        let (_dir, storage) = temp_storage();
+        let env = EventJournal::append(&storage, message(&format!("token {SECRET}"))).unwrap();
+        assert_eq!(env.payload["text"], "token [redacted]");
+        assert!(!stored_payloads(&storage).contains(SECRET));
+    }
+
+    #[test]
+    fn history_stored_before_the_boundary_is_redacted_on_every_read() {
+        let (_dir, storage) = temp_storage();
+        // An event journaled by an older Core, written as it was then.
+        storage
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO events (id, schema_version, event_type, occurred_at, payload) \
+                     VALUES (?1, 1, 'agent.tool_completed', 1, ?2)",
+                    params![
+                        new_id().to_string(),
+                        serde_json::json!({"tool_use_id": "t", "tool_name": "shell",
+                            "output": format!("GITHUB_TOKEN={SECRET}"), "output_truncated": false})
+                        .to_string()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(stored_payloads(&storage).contains(SECRET), "the old row stays as stored (append-only)");
+        let read = EventJournal::read(&storage, &EventFilter { limit: 10, ..Default::default() }).unwrap();
+        assert_eq!(read[0].payload["output"], "GITHUB_TOKEN=[redacted]");
+        let newest = storage.with_conn(|c| read_latest(c, 5)).unwrap();
+        assert!(!serde_json::to_string(&newest[0].payload).unwrap().contains(SECRET));
     }
 
     #[test]

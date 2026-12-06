@@ -217,7 +217,7 @@ export function DeliveryPanel({ detail, onChanged }: { detail: TaskDetail; onCha
                     i.id,
                     d.plan
                       .filter((p) => p.policy_decision === "ask")
-                      .map((p) => ({ command_id: p.command_id, command_line: p.command_line })),
+                      .map((p) => ({ command_id: p.command_id, command_line: p.command_line, version: p.version })),
                   ),
                 )
               }

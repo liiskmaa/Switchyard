@@ -27,6 +27,26 @@ pub fn truncate(text: &str, max: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+/// Truncates `text` to about `max` bytes keeping its start **and** its end
+/// (where errors and test summaries usually are), with a marker naming what was
+/// left out.
+pub fn truncate_middle(text: &str, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text.to_owned(), false);
+    }
+    let half = max / 2;
+    let mut head = half;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - half;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let omitted = tail - head;
+    (format!("{}\n… [{omitted} bytes omitted] …\n{}", &text[..head], &text[tail..]), true)
+}
+
 /// Bounds a JSON value's serialized size. Oversized values are replaced by a
 /// truncated string preview.
 pub fn bound_json(value: &Value, max: usize) -> (Value, bool) {
@@ -64,30 +84,33 @@ pub enum ToolOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     /// The agent finished its handshake and reported its native identity.
-    Ready {
-        native_session_id: String,
-        model: Option<String>,
-        cwd: Option<String>,
-        tools: Vec<String>,
-    },
+    Ready { native_session_id: String, model: Option<String>, cwd: Option<String>, tools: Vec<String> },
     /// A complete assistant text message (never individual tokens).
-    Message {
-        message_id: Option<String>,
-        text: String,
-        truncated: bool,
-    },
+    Message { message_id: Option<String>, text: String, truncated: bool },
     ToolStarted {
         tool_use_id: String,
         tool_name: String,
         input: Value,
         input_truncated: bool,
+        /// The command line of a shell tool, when the CLI exposes it.
+        command: Option<String>,
+        /// The command's working directory, when the CLI reports one per command.
+        cwd: Option<String>,
     },
     ToolFinished {
         tool_use_id: String,
         tool_name: Option<String>,
         outcome: ToolOutcome,
+        /// The tool's output (a command's stdout, or its combined output when
+        /// the CLI does not separate the streams). Head and tail kept.
         output: String,
         output_truncated: bool,
+        /// A command's exit code, when the CLI reports it.
+        exit_code: Option<i64>,
+        /// Execution time the CLI reported for the command itself.
+        run_ms: Option<u64>,
+        /// A command's stderr, when the CLI reports it separately.
+        stderr: Option<String>,
     },
     /// The agent finished a turn (successfully, with an error, or interrupted).
     TurnFinished {
@@ -115,9 +138,7 @@ pub enum AgentEvent {
     InterruptAcknowledged,
     /// Vendor-reported problem that does not end the session (retries,
     /// malformed output lines).
-    Warning {
-        message: String,
-    },
+    Warning { message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -660,6 +660,10 @@ pub struct ValidationCommandConfig {
     pub timeout_secs: u32,
     pub enabled: bool,
     pub position: i64,
+    /// Changes with every edit of the command (ADR 0051): an authorization of a
+    /// redacted command line names it.
+    #[serde(default)]
+    pub version: i64,
 }
 
 /// What the policy says about one configured command, before running it.
@@ -668,6 +672,9 @@ pub struct ValidationPlanEntry {
     pub command_id: Uuid,
     pub name: String,
     pub command_line: String,
+    /// The command's version (see `ValidationCommandConfig::version`).
+    #[serde(default)]
+    pub version: i64,
     /// `allow`: runs; `ask`: runs only if you authorize it; `deny`: never runs.
     pub policy_decision: String,
     pub policy_explanation: String,
@@ -773,6 +780,11 @@ pub struct OrgTaskInfo {
     pub corrections: u32,
     pub summary: Option<String>,
     pub created_by: String,
+    /// How the member's work stands (ADR 0052): `not_started`, `working`, `reported`, `waiting` (a question),
+    /// `blocked`, `unusable` (a report Switchyard could not use), `no_report`, `failed_before_report`,
+    /// `interrupted`, `cancelled`.
+    #[serde(default)]
+    pub report_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,9 +806,16 @@ pub struct OrgUsage {
     pub max_agents: u32,
     pub tasks: u32,
     pub max_tasks: u32,
-    /// Spend where the provider reports it (Claude); Codex does not.
+    /// Claude's API-price estimate of the team's turns (Codex and Gemini report
+    /// none): the figure the cost limit is checked against. See `breakdown`.
     pub cost_usd: f64,
+    /// Measured tokens of the team's turns: the figure the token limit is
+    /// checked against, a lower bound when `breakdown.total.turns_without_tokens` > 0.
     pub tokens: u64,
+    /// Every turn of the team's sessions, by member and by provider and model
+    /// (ADR 0053). Absent from older Cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<switchyard_tasks::usage::Breakdown>,
 }
 
 /// One entry of the shared engineering context.

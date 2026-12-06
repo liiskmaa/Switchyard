@@ -38,6 +38,7 @@ function task(key: string, owner: string, state: OrgTaskInfo["state"]): OrgTaskI
     corrections: 0,
     summary: null,
     created_by: "lead",
+    report_state: "not_started",
   };
 }
 

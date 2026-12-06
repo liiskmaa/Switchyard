@@ -128,4 +128,4 @@ the merge commit is on the task.
 - Storage: `crates/switchyard-storage/src/workflows.rs`, `migrations/0008_workflows.sql`.
 - UI: `apps/desktop/src/features/workflows/`.
 - Tests: `crates/switchyard-core/tests/workflows.rs` (fakes); real CLIs' model lists:
-  `real_codex_lists_its_models`, `real_claude_names_its_model_aliases` (opt-in, no paid turns).
+  `real_codex_lists_its_models`, `real_claude_names_its_model_aliases` (opt-in, no model turns).

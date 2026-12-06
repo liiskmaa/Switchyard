@@ -55,6 +55,13 @@ pub enum DomainEvent {
         tool_name: String,
         input: serde_json::Value,
         input_truncated: bool,
+        /// A shell tool's command line, when the CLI exposes it (since the command
+        /// ledger, ADR 0051; absent from older events).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        /// The command's working directory, when the CLI reports one per command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     #[serde(rename = "agent.tool_completed")]
     AgentToolCompleted {
@@ -62,6 +69,8 @@ pub enum DomainEvent {
         tool_name: Option<String>,
         output: String,
         output_truncated: bool,
+        #[serde(flatten)]
+        detail: ToolDetail,
     },
     /// The tool failed, or did not run (`rejected`: permission denied or the
     /// turn was interrupted first).
@@ -72,6 +81,8 @@ pub enum DomainEvent {
         output: String,
         output_truncated: bool,
         rejected: bool,
+        #[serde(flatten)]
+        detail: ToolDetail,
     },
     #[serde(rename = "agent.turn_completed")]
     AgentTurnCompleted {
@@ -536,7 +547,15 @@ pub enum DomainEvent {
     /// A work turn began. `instructions` were put into the turn's task context
     /// (delivered when the turn starts; never injected into a running turn).
     #[serde(rename = "organization.work_started")]
-    OrganizationWorkStarted { key: String, agent: String, instructions: Vec<String> },
+    OrganizationWorkStarted {
+        key: String,
+        agent: String,
+        instructions: Vec<String>,
+        /// The assignment the turn runs in (ADR 0053: usage attribution). Absent
+        /// from events journaled before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment_id: Option<Uuid>,
+    },
     /// A supervisor assessed reported work: accept, correct, reassign or cancel.
     #[serde(rename = "organization.assessed")]
     OrganizationAssessed { key: String, verdict: String, by: String, instructions: Option<String> },
@@ -693,6 +712,26 @@ pub struct EventContext {
 
 /// An event that has been constructed but not yet stored. It has no sequence
 /// number; the journal assigns one on append.
+/// What Core and the CLI know about how a tool call ended, beyond its output
+/// (the command ledger, ADR 0051). Every field is optional: absent means the CLI
+/// does not expose it (or the event predates the ledger), never zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolDetail {
+    /// The command's exit code, as the CLI reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    /// Time from `agent.tool_started` to this event as Core observed it. Includes
+    /// any wait for an approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Execution time the CLI reported for the command itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ms: Option<u64>,
+    /// The command's stderr, when the CLI reports it apart from `output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventDraft {
     pub id: EventId,
@@ -958,6 +997,7 @@ mod tests {
                 key: "t".into(),
                 agent: "docs".into(),
                 instructions: vec![],
+                assignment_id: Some(Uuid::now_v7()),
             },
             DomainEvent::OrganizationAssessed {
                 key: "t".into(),

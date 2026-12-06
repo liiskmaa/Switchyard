@@ -34,8 +34,12 @@ pub(crate) struct Reply {
 
 impl Reply {
     pub fn encode<T: Serialize>(result: T) -> Result<Self, ProtocolError> {
-        let value = serde_json::to_value(result)
+        let mut value = serde_json::to_value(result)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, format!("cannot encode result: {e}")))?;
+        // Every result leaves Core redacted (ADR 0051): rows outside the journal
+        // (reports, findings, approvals, team state) may hold text recorded
+        // before the boundary existed.
+        switchyard_events::redact::redact_json(&mut value);
         Ok(Self { value, after_send: None })
     }
 }
@@ -84,6 +88,9 @@ pub(crate) async fn dispatch(conn: &Connection, method: &str, params: Value) -> 
         }
         methods::SessionsList::NAME => {
             typed::<methods::SessionsList, _, _>(params, |p| agents::sessions(state, p)).await
+        }
+        methods::CommandsList::NAME => {
+            typed::<methods::CommandsList, _, _>(params, |p| agents::commands(state, p)).await
         }
         methods::SessionsGet::NAME => {
             typed::<methods::SessionsGet, _, _>(params, |p| agents::get(state, p)).await
@@ -378,4 +385,25 @@ where
     Fut: Future<Output = Result<M::Result, ProtocolError>>,
 {
     Reply::encode(handler(parse::<M>(params)?).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn every_result_leaves_core_redacted() {
+        // A row recorded before the boundary existed (a report, a finding, a team's
+        // context), served by any method.
+        let r = Reply::encode(serde_json::json!({
+            "findings": [{ "title": "leak", "explanation": "AWS key AKIAIOSFODNN7EXAMPLE in .env" }],
+            "context": "export API_TOKEN=a1b2c3d4e5f6g7h8",
+            "usage": { "total_tokens": 1200 }
+        }))
+        .unwrap();
+        let text = r.value.to_string();
+        assert!(!text.contains("AKIAIOSFODNN7EXAMPLE") && !text.contains("a1b2c3d4e5f6g7h8"), "{text}");
+        assert_eq!(r.value["usage"]["total_tokens"], 1200);
+    }
 }

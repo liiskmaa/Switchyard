@@ -338,6 +338,59 @@ pub struct SessionDetail {
 
 method!(SessionsGet, "sessions.get", SessionIdParams, SessionDetail);
 
+// --- command ledger (ADR 0051) ----------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandsListParams {
+    pub session_id: Uuid,
+    /// Newest calls returned (default 200, at most 1000).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One tool call of an agent session, from Core's journal: what the CLI ran and how
+/// it ended. Text is redacted (ADR 0051). An absent field means the CLI does not
+/// expose it (see `not_exposed`) or the call predates the ledger, never zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandRecord {
+    pub call_id: String,
+    pub tool: String,
+    /// A shell command's command line.
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub input: serde_json::Value,
+    pub input_truncated: bool,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    /// Start to end as Core observed it (includes any wait for an approval). For a
+    /// running call, its age so far.
+    pub duration_ms: Option<u64>,
+    /// Execution time the CLI reported.
+    pub run_ms: Option<u64>,
+    pub exit_code: Option<i64>,
+    /// `running`, `succeeded`, `failed`, `rejected` (denied or interrupted before it
+    /// ran) or `unfinished` (the session ended before the call did).
+    pub status: String,
+    pub output: Option<String>,
+    pub stderr: Option<String>,
+    pub output_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandsListResult {
+    pub session_id: Uuid,
+    pub provider: String,
+    /// Ledger fields this provider's CLI does not report.
+    pub not_exposed: Vec<String>,
+    /// Calls in the session (all of them, not only those returned).
+    pub total: u32,
+    /// Newest calls, oldest first.
+    pub commands: Vec<CommandRecord>,
+}
+
+method!(CommandsList, "commands.list", CommandsListParams, CommandsListResult);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionsSendParams {
@@ -659,6 +712,10 @@ pub struct TaskUsage {
     /// Turns whose CLI reported no token counts (an interrupted turn, say).
     pub turns_without_tokens: u32,
     pub sessions: u32,
+    /// The whole account (ADR 0053): turns by how they ended, retries, and
+    /// turns without counts or cost. Absent from older Cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<switchyard_tasks::usage::Totals>,
 }
 
 /// One run of the workflow's test gate (ADR 0039): what Core ran, what the
@@ -985,10 +1042,17 @@ pub struct IntegrationsValidateParams {
 
 /// The operator's authorization of one command, bound to its exact command
 /// line: if the command was edited since, the authorization does not apply.
+///
+/// A command holding a secret is shown with it redacted (ADR 0051). Such a line
+/// authorizes only together with the `version` it was shown at
+/// (`ValidationPlanEntry::version`): every edit changes the version, so a
+/// different command whose redacted form looks the same is not authorized.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationAuthorization {
     pub command_id: Uuid,
     pub command_line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -19,9 +19,9 @@ use switchyard_protocol::methods::{
     EventsList, EventsListParams, IntegrationIdParams, IntegrationsApprove, IntegrationsApproveParams,
     IntegrationsCommitWorkspace, IntegrationsCommitWorkspaceParams, IntegrationsGet, OrganizationsAnswer,
     OrganizationsAnswerParams, OrganizationsGet, OrganizationsSetSettings, OrganizationsSetSettingsParams,
-    OrganizationsSettings, PoliciesCreate, PoliciesCreateParams, ProjectIdParams, ProjectsAdd,
-    ProjectsAddParams, TaskDetail, TaskIdParams, TasksCreate, TasksCreateParams, TasksGet, WorkflowsStart,
-    WorkflowsStartParams,
+    OrganizationsSettings, PoliciesCreate, PoliciesCreateParams, PoliciesSetAutoMode,
+    PoliciesSetAutoModeParams, ProjectIdParams, ProjectsAdd, ProjectsAddParams, TaskDetail, TaskIdParams,
+    TasksCreate, TasksCreateParams, TasksGet, WorkflowsStart, WorkflowsStartParams,
 };
 use switchyard_protocol::model::{
     OperationCategory, OrganizationInfo, PolicyConditions, PolicyDecision, RoleBinding, TaskKind, TaskStatus,
@@ -502,21 +502,31 @@ async fn a_restart_interrupts_the_running_turn_and_waits() {
     let (client, _rx) = f.core.connect().await;
     f.client = client;
     let (o, _) = wait_org(&f, task, "a wait after the restart", |o, _| o.status == "waiting").await;
-    assert!(o.reason.unwrap().contains("Core restarted"));
+    assert!(o.reason.clone().unwrap().contains("Core restarted"));
     let code = o.tasks.iter().find(|t| t.key == "code").unwrap().task_id.unwrap();
     assert_eq!(detail(&f, code).await.assignments.len(), 1, "nothing restarted automatically");
+    // ADR 0053: the turn the restart ended is one turn, with its usage.
+    let before = breakdown(&o);
+    assert_eq!(member(&before, "impl").totals.turns, 1, "{before:?}");
     f.core.restart().await;
     let (client, _rx) = f.core.connect().await;
     f.client = client;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(org(&f, task).await.status, "waiting");
+    let o = org(&f, task).await;
+    assert_eq!(o.status, "waiting");
     assert_eq!(detail(&f, code).await.assignments.len(), 1, "a replay creates nothing");
+    assert_eq!(breakdown(&o), before, "a restart neither loses nor repeats usage");
+    assert_eq!(o.usage.tokens, journal_sum(&f).await.0);
     f.client
         .call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task })
         .await
         .unwrap();
-    wait_org(&f, task, "delivery", |o, _| o.status == "done").await;
+    let (o, _) = wait_org(&f, task, "delivery", |o, _| o.status == "done").await;
     assert_eq!(detail(&f, code).await.assignments.len(), 2);
+    let after = breakdown(&o);
+    assert_eq!(member(&after, "impl").totals.turns, 2, "{after:?}");
+    let (tokens, _, completed) = journal_sum(&f).await;
+    assert_eq!((after.total.total_tokens, after.total.turns), (tokens, completed));
 }
 
 #[tokio::test]
@@ -673,6 +683,14 @@ async fn a_failed_turn_ends_the_step_and_reaches_the_supervisor() {
         .collect();
     assert_eq!(failed.len(), 2, "one try and one retry, each ended as failed: {ended:?}");
     assert!(failed.iter().all(|e| e["payload"]["status"] == "failed"));
+    // ADR 0052: the member failed before it could report, and both views say so.
+    let (o, _) = wait_org(&f, task, "the org view", |_, _| true).await;
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap();
+    assert_eq!(code.report_state, "failed_before_report", "{code:?}");
+    let prompts = supervision_prompts(task);
+    let p = prompts.last().unwrap();
+    assert!(p.contains("last turn: failed before reporting"), "{p}");
+    assert!(p.contains("code (impl, failed before reporting)"), "{p}");
 }
 
 /// ADR 0049: a specialist whose provider reports a usage limit with its reset
@@ -815,4 +833,642 @@ async fn a_suspected_switchyard_bug_is_reported_to_the_user_not_worked_around() 
     // Not diagnosed again while the same wait lasts.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(events(&f, "task.diagnosed").await.len(), 1);
+}
+
+fn workspace_of(f: &Fixture, o: &OrganizationInfo) -> std::path::PathBuf {
+    f.core
+        .dir
+        .path()
+        .join("data")
+        .join("workspaces")
+        .join(f.project_id.to_string())
+        .join(o.workspace_id.to_string())
+}
+
+/// The lead's whole supervision prompts so far, oldest first, as the fake
+/// received them (the journal keeps only a prompt's start).
+fn supervision_prompts(task: Uuid) -> Vec<String> {
+    let dir = std::env::temp_dir().join("switchyard-fake-report");
+    (0..)
+        .map_while(|n| std::fs::read_to_string(dir.join(format!("{task}-supervise-{n}.prompt"))).ok())
+        .collect()
+}
+
+/// ADR 0052 acceptance: a member investigates without changing a file and
+/// reports several findings with their evidence, the tests it ran, open
+/// questions and a blocker. The lead's next prompt carries all of it next to
+/// Switchyard's own record (the commands it saw, their exit codes, Git), and
+/// the complete report is a file the read-only lead can open: no database or
+/// log reading. The fake lead's decision is scripted; what this proves is
+/// that the information reaches it.
+#[tokio::test]
+async fn the_lead_receives_a_members_complete_investigation_report() {
+    let mut f = fixture().await;
+    no_review_required(&f).await;
+    // Shell commands run without asking (an allow rule per command would do too).
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let report = json!({
+        "type": "findings",
+        "summary": "The parser has three problems; one claimed test failed.",
+        "findings": [
+            { "severity": "high", "title": "Panics on empty input", "path": "src/parse.rs", "line": 40,
+              "evidence": "src/parse.rs:40 calls unwrap() on the first token",
+              "explanation": "An empty file reaches the unwrap.", "suggestion": "Return ParseError::Empty" },
+            { "severity": "medium", "title": "Quadratic scan", "path": "src/scan.rs",
+              "evidence": "nested loops over the whole input at src/scan.rs:12-30" },
+            { "severity": "low", "title": "Comment names the wrong encoding", "path": "src/lib.rs", "line": 3,
+              "evidence": "the comment says UTF-16; read_to_string reads UTF-8" }
+        ],
+        "tests_run": [
+            { "command": "cargo test -p parse", "outcome": "passed" },
+            { "command": "fail 1", "outcome": "passed", "note": "the scan suite" },
+            { "command": "cargo bench", "outcome": "skipped", "note": "too slow in the workspace" }
+        ],
+        "open_questions": ["Should empty input be an error or an empty document?"],
+        "blockers": ["No access to the production corpus to measure the scan"]
+    });
+    let analyst = json!({ "investigate": [
+        { "tools": ["cmd:cargo test -p parse", "cmd:fail 1"], "report": report },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst investigates; nothing changes.",
+            "agents": [{ "key": "analyst", "title": "Parser analyst", "kind": "specialist",
+                "responsibility": "Investigate the parser", "scope": ["src"], "capabilities": ["analysis"], "provider": "codex" }],
+            "tasks": [{ "key": "audit", "title": "Audit the parser", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Find the parser's problems; change nothing. {}", script(&analyst)),
+                "acceptance": ["Each problem has evidence"] }] })),
+        directive(json!({ "summary": "The analyst's scan test claim is contradicted by Switchyard's record.",
+            "escalate": { "to": "user", "question": "Empty input: an error or an empty document?" } })),
+        directive(json!({ "summary": "Empty input is an error; the audit needs a rerun of the scan tests.",
+            "escalate": { "to": "user", "question": "Rerun the scan tests with the corpus?" } })),
+    ]});
+    let task = create_task(&f, format!("Audit the parser. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) =
+        wait_org(&f, task, "the lead's question after the report", |o, _| o.question.is_some()).await;
+
+    // organizations.get: the member's work is reported; no file changed.
+    let org_events: Vec<String> =
+        events(&f, "organization.").await.iter().map(|e| e.to_string().chars().take(400).collect()).collect();
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap_or_else(|| panic!("{org_events:#?}"));
+    assert_eq!(audit.report_state, "reported");
+    let workspace = workspace_of(&f, &o);
+
+    // The lead's prompt after the report: findings with paths and evidence,
+    // claimed tests checked against the ledger, questions, blockers, Git.
+    let prompts = supervision_prompts(task);
+    assert_eq!(prompts.len(), 2, "plan, then the report");
+    let p = &prompts[1];
+    for needle in [
+        "last turn: reported",
+        "Summary (findings report, a claim): The parser has three problems",
+        "Finding 1 of 3 [high] at src/parse.rs:40: Panics on empty input",
+        "evidence: src/parse.rs:40 calls unwrap() on the first token",
+        "suggestion: Return ParseError::Empty",
+        "Finding 2 of 3 [medium] at src/scan.rs: Quadratic scan",
+        "Finding 3 of 3 [low] at src/lib.rs:3",
+        "`cargo test -p parse` claimed passed; confirmed by Switchyard (exit code 0)",
+        "`fail 1` claimed passed; CONTRADICTED by Switchyard (exit code 1)",
+        "`cargo bench` claimed skipped; Switchyard saw no such command",
+        "Open questions:",
+        "Should empty input be an error or an empty document?",
+        "Blockers:",
+        "No access to the production corpus",
+        "no file in the workspace differs (Git)",
+        "commands run in this work: 2, of which 1 failed",
+        "Full report: `.switchyard/report-audit.md`",
+        "- audit (analyst, reported): `.switchyard/report-audit.md`",
+        // The failed command's own output, from Switchyard's record (Codex: combined output).
+        "Output of failed commands",
+        "`fail 1` failed, exit code 1 — output:\n      fake failure",
+    ] {
+        assert!(p.contains(needle), "the lead's prompt lacks {needle:?}:\n{p}");
+    }
+    assert!(
+        !p.contains("UNSTRUCTURED MEMBER CLAIM"),
+        "a complete report needs no fallback in the prompt:\n{p}"
+    );
+    assert!(!p.contains("ok\n"), "no output of successful commands:\n{p}");
+    // The complete report, readable by the read-only lead in the workspace (Git ignores it).
+    let file = std::fs::read_to_string(workspace.join(".switchyard/report-audit.md")).unwrap();
+    for needle in [
+        "# Task audit (analyst): reported",
+        "evidence: nested loops over the whole input at src/scan.rs:12-30",
+        "explanation: An empty file reaches the unwrap.",
+        "(note: the scan suite)",
+        "cargo test -p parse` succeeded, exit code 0",
+        "`fail 1` failed, exit code 1",
+        // The rest of the final message is kept, labelled as a claim.
+        "SUPPLEMENTARY UNSTRUCTURED MEMBER CLAIM",
+        "> Work summary.",
+    ] {
+        assert!(file.contains(needle), "the report file lacks {needle:?}:\n{file}");
+    }
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(&workspace)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "", "nothing changed and nothing to commit");
+
+    // After a restart the report is rebuilt from Core's records, not from memory:
+    // the next supervision turn (the user's answer) points to it again, rewritten.
+    std::fs::write(workspace.join(".switchyard/report-audit.md"), "tampered").unwrap();
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    f.client
+        .call::<OrganizationsAnswer>(OrganizationsAnswerParams { task_id: task, text: "An error.".into() })
+        .await
+        .unwrap();
+    wait_org(&f, task, "the lead's next question", |o, _| {
+        o.question.as_deref().is_some_and(|q| q.contains("Rerun the scan tests"))
+    })
+    .await;
+    let prompts = supervision_prompts(task);
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[2].contains("- audit (analyst, reported): `.switchyard/report-audit.md`"),
+        "{}",
+        prompts[2]
+    );
+    let file = std::fs::read_to_string(workspace.join(".switchyard/report-audit.md")).unwrap();
+    assert!(
+        file.contains("Finding 3 of 3") && file.contains("CONTRADICTED"),
+        "rewritten after the restart: {file}"
+    );
+}
+
+/// ADR 0052: a final message whose report Switchyard cannot use is not "no
+/// report": the lead and `organizations.get` see it as unusable.
+#[tokio::test]
+async fn an_unusable_report_is_shown_as_unusable() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let unusable =
+        json!({ "text": "Done.\n\n```switchyard-report\n{\"type\": \"findings\", \"summary\": \n```" });
+    // The turn and its automatic retry.
+    let worker = json!({ "investigate": [unusable.clone(), unusable] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" }],
+            "tasks": [{ "key": "look", "title": "Look", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Look. {}", script(&worker)) }] })),
+        directive(json!({ "summary": "The report could not be used.",
+            "escalate": { "to": "user", "question": "The analyst's report is unusable: retry?" } })),
+    ]});
+    let task = create_task(&f, format!("Unusable report. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let look = o.tasks.iter().find(|t| t.key == "look").unwrap();
+    assert_eq!(look.report_state, "unusable", "{look:?}");
+    let prompts = supervision_prompts(task);
+    let p = prompts.last().unwrap();
+    assert!(p.contains("last turn: unusable report block"), "{p}");
+    assert!(p.contains("- look (analyst, unusable report block): `.switchyard/report-look.md`"), "{p}");
+    assert!(p.contains("its report block could not be used, so nothing below is structured"), "{p}");
+    let file = std::fs::read_to_string(workspace_of(&f, &o).join(".switchyard/report-look.md")).unwrap();
+    assert!(
+        file.contains("unusable report block")
+            && file.contains("The member's report block could not be used"),
+        "{file}"
+    );
+}
+
+/// A secret-shaped value the redaction rules know (ADR 0051).
+const LEAKED: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx";
+
+/// A one-analyst team whose analyst plays `analyst`, its lead then asking the
+/// user; returns the task, the organization and the lead's prompt after the
+/// analyst's turn.
+async fn one_analyst(f: &Fixture, analyst: serde_json::Value) -> (Uuid, OrganizationInfo, String) {
+    one_analyst_on(f, "codex", analyst).await
+}
+
+async fn one_analyst_on(
+    f: &Fixture,
+    provider: &str,
+    analyst: serde_json::Value,
+) -> (Uuid, OrganizationInfo, String) {
+    no_review_required(f).await;
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": provider }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit; change nothing. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "Assessed.", "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(f, format!("Audit. {}", script(&lead))).await;
+    start(f, task).await;
+    let (o, _) = wait_org(f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let prompts = supervision_prompts(task);
+    let p = prompts.last().cloned().unwrap();
+    (task, o, p)
+}
+
+/// ADR 0052 addendum: a member that ends without a report block is "no
+/// report", not "unusable"; its final message reaches the lead labelled as an
+/// unstructured claim, with the end of its failed commands' output, redacted
+/// and bounded.
+#[tokio::test]
+async fn a_missing_report_reaches_the_lead_as_an_unstructured_claim_with_failed_output() {
+    let f = fixture().await;
+    let prose = format!(
+        "I audited the parser.\n1. src/parse.rs:40 unwraps the first token, so empty input panics.\n\
+         2. src/scan.rs is quadratic.\nOpen question: should empty input be an error?\n\
+         Blocker: the corpus is missing. The key I saw was {LEAKED}."
+    );
+    let turn = json!({ "tools": [format!("cmd:failout 3 400 FAILED test_order: expected [a, b] with key {LEAKED}")],
+        "text": prose });
+    // The turn and its automatic retry.
+    let (_, o, p) = one_analyst(&f, json!({ "investigate": [turn.clone(), turn] })).await;
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+    assert_eq!(audit.report_state, "no_report", "{audit:?}");
+    let file = std::fs::read_to_string(workspace_of(&f, &o).join(".switchyard/report-audit.md")).unwrap();
+    for (what, text) in [("prompt", &p), ("file", &file)] {
+        for needle in [
+            "UNSTRUCTURED MEMBER CLAIM: the member's final message (it sent no structured report",
+            "> 1. src/parse.rs:40 unwraps the first token, so empty input panics.",
+            "> Blocker: the corpus is missing.",
+            "Output of failed commands",
+            "exit code 3 — output (end only):",
+            "noise line 399",
+            "FAILED test_order: expected [a, b] with key [redacted]",
+        ] {
+            assert!(text.contains(needle), "the {what} lacks {needle:?}:\n{text}");
+        }
+        assert!(
+            !text.contains(LEAKED) && !text.contains("sk-ant-api03"),
+            "the {what} leaks the secret:\n{text}"
+        );
+        assert!(!text.contains("unusable"), "a missing block is not an unusable report ({what}):\n{text}");
+        assert!(!text.contains("noise line 0\n"), "only the end of the output ({what})");
+        assert!(!text.contains("Finding 1 of"), "prose is never a finding ({what})");
+    }
+    assert!(p.contains("last turn: finished without a structured report"), "{p}");
+    assert!(p.contains("The member finished without a structured report block."), "{p}");
+    // The output is bounded per command.
+    let start = p.find("exit code 3 — output (end only):").unwrap();
+    let after = &p[start..];
+    let end = after.find("FAILED test_order").unwrap();
+    let kept: usize = after[..end].lines().skip(1).map(|l| l.trim_start().chars().count() + 1).sum();
+    // At most `OUTPUT_TAIL` (1,200 characters) of the output, from its end.
+    assert!(kept <= 1200, "{kept}");
+}
+
+/// ADR 0052 addendum: a report block with only a summary is incomplete; the
+/// rest of the final message reaches the lead as a supplementary claim.
+#[tokio::test]
+async fn a_partial_report_brings_the_rest_of_the_final_message_to_the_lead() {
+    let f = fixture().await;
+    let text = "Findings:\n1. src/encoding.rs:2 says UTF-16 but opens UTF-8 (evidence: line 3).\n\
+        2. tests fail on ordering.\n\n```switchyard-report\n{\"type\": \"findings\", \"summary\": \"Two problems.\"}\n```";
+    let (_, o, p) = one_analyst(&f, json!({ "investigate": [{ "text": text }] })).await;
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+    assert_eq!(audit.report_state, "incomplete", "{audit:?}");
+    for needle in [
+        "last turn: incomplete structured report",
+        "Summary (findings report, a claim): Two problems.",
+        "INCOMPLETE structured report: the report block has only a summary.",
+        "SUPPLEMENTARY UNSTRUCTURED MEMBER CLAIM",
+        "> 1. src/encoding.rs:2 says UTF-16 but opens UTF-8 (evidence: line 3).",
+        "- audit (analyst, incomplete structured report): `.switchyard/report-audit.md`",
+    ] {
+        assert!(p.contains(needle), "the lead's prompt lacks {needle:?}:\n{p}");
+    }
+    assert!(!p.contains("Finding 1 of"), "prose is never a structured finding:\n{p}");
+}
+
+/// ADR 0036 addendum: the failed tool operations the observation counts, as
+/// Switchyard journaled them for one organization.
+async fn observations(f: &Fixture) -> Vec<String> {
+    events(f, "organization.observed").await.iter().map(|e| e["payload"]["text"].to_string()).collect()
+}
+
+/// A step that keeps the turn open, as a real CLI is still working when Core
+/// interrupts it: a Read with a field the policy does not know asks, and waits.
+const HOLD: &str = r#"tool:Read|{"file_path": "$CWD/src/hold.py", "hold": true}"#;
+
+/// A report that names what the commands showed.
+fn audit_report() -> serde_json::Value {
+    json!({ "type": "findings", "summary": "Two problems; the tests fail.",
+        "findings": [{ "severity": "high", "title": "Wrong order", "path": "src/scan.py", "line": 3,
+            "evidence": "the test fails with ['x','y'] != ['y','x']" }],
+        "tests_run": [{ "command": "fail 1", "outcome": "failed" }],
+        "open_questions": ["Is exit 3 intended?"], "blockers": ["corpus/ is missing"] })
+}
+
+/// ADR 0036 addendum: commands that ran and exited non-zero (a failing test,
+/// a diagnostic that exits 3, a probe for a missing file) are evidence, not
+/// failed tool operations: four of them do not interrupt an investigation, and
+/// the report, with their exit codes and output, reaches the lead.
+#[tokio::test]
+async fn commands_that_exit_non_zero_do_not_consume_the_failure_allowance() {
+    let f = fixture().await;
+    let turn = json!({ "tools": [
+        "cmd:fail 1",
+        "cmd:failout 3 0 OK: 3 modules import cleanly",
+        "cmd:failout 1 0 cat: corpus/index.txt: No such file or directory",
+        "cmd:failout 2 0 rg: corpus: No such file or directory",
+    ], "report": audit_report() });
+    let (_, o, p) = one_analyst(&f, json!({ "investigate": [turn] })).await;
+    assert!(observations(&f).await.is_empty(), "nothing interrupted the analyst");
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+    assert_eq!(audit.report_state, "reported", "{audit:?}");
+    for needle in [
+        "Finding 1 of 1 [high] at src/scan.py:3: Wrong order",
+        "`fail 1` claimed failed; confirmed by Switchyard (exit code 1)",
+        "commands run in this work: 4, of which 4 failed",
+        "exit code 3 — output:\n      OK: 3 modules import cleanly",
+        "cat: corpus/index.txt: No such file or directory",
+        "Blockers:\n  - corpus/ is missing",
+    ] {
+        assert!(p.contains(needle), "the lead's prompt lacks {needle:?}:\n{p}");
+    }
+}
+
+/// The same with Claude, whose Bash reports a non-zero exit in its result text,
+/// mixed with tool operations that genuinely failed: three non-zero exits and
+/// two tool errors stay under the limit; a third tool error interrupts the turn.
+#[tokio::test]
+async fn only_genuine_tool_failures_count_in_a_mixed_sequence() {
+    let missing = |n: u32| format!(r#"tool:Read|{{"file_path": "$CWD/src/missing{n}.py"}}"#);
+    // The fake Claude's Bash: `tool:Bash|{"command": ...}`.
+    let bash = |c: &str| format!("tool:Bash|{}", json!({ "command": c }));
+    let tools = |genuine: u32| {
+        let mut t = vec![
+            bash("fail 1"),
+            missing(1),
+            bash("failout 3 0 OK"),
+            missing(2),
+            bash("failout 1 0 cat: corpus: No such file or directory"),
+        ];
+        if genuine == 3 {
+            t.push(missing(3));
+            t.push(HOLD.to_owned());
+        }
+        t
+    };
+    // Two genuine failures among five failed operations: the turn reports.
+    let f = fixture().await;
+    let turn = json!({ "tools": tools(2), "report": audit_report() });
+    let (_, o, p) = one_analyst_on(&f, "claude_code", json!({ "investigate": [turn] })).await;
+    assert!(observations(&f).await.is_empty(), "two tool errors are under the limit");
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().report_state, "reported");
+    assert!(p.contains("`fail 1` claimed failed; confirmed by Switchyard (exit code 1)"), "{p}");
+
+    // A third genuine failure interrupts it, after the three non-zero exits.
+    let f = fixture().await;
+    let turn = json!({ "tools": tools(3), "report": audit_report() });
+    let (_, o, p) = one_analyst_on(&f, "claude_code", json!({ "investigate": [turn] })).await;
+    let seen = observations(&f).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("had 3 failed tool operations in one turn"), "{seen:?}");
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().report_state, "interrupted");
+    // Six failed, and the held one never finished.
+    assert!(p.contains("commands run in this work: 7, of which 6 failed"), "{p}");
+}
+
+/// The protection itself is unchanged: three tool operations that failed
+/// without running a command interrupt the turn at once.
+#[tokio::test]
+async fn three_genuine_tool_failures_still_interrupt_the_turn() {
+    let f = fixture().await;
+    let mut tools: Vec<String> =
+        (1..=3).map(|n| format!(r#"tool:Read|{{"file_path": "$CWD/src/m{n}.py"}}"#)).collect();
+    tools.push(HOLD.to_owned());
+    let turn = json!({ "tools": tools, "report": audit_report() });
+    let (_, o, p) = one_analyst_on(&f, "claude_code", json!({ "investigate": [turn] })).await;
+    let seen = observations(&f).await;
+    assert!(seen.len() == 1 && seen[0].contains("had 3 failed tool operations in one turn"), "{seen:?}");
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().report_state, "interrupted");
+    assert!(p.contains("last turn: interrupted"), "{p}");
+    // ADR 0053: the interrupted turn reported no counts: it is counted as a
+    // turn without tokens, and the lead's figure says it is a lower bound.
+    let b = breakdown(&o);
+    let a = &member(&b, "analyst").totals;
+    assert_eq!((a.turns, a.interrupted, a.turns_without_tokens, a.total_tokens), (1, 1, 1, 0), "{a:?}");
+    assert_eq!(a.token_coverage(), switchyard_tasks::usage::Coverage::Unavailable);
+    assert!(p.contains("(1 turn reported no token counts, so this is a lower bound)"), "{p}");
+}
+
+// ADR 0053: usage attribution and the team's budget.
+
+fn breakdown(o: &OrganizationInfo) -> switchyard_tasks::usage::Breakdown {
+    o.usage.breakdown.clone().expect("organizations.get carries the usage breakdown")
+}
+
+fn member<'a>(
+    b: &'a switchyard_tasks::usage::Breakdown,
+    agent: &str,
+) -> &'a switchyard_tasks::usage::UsageRow {
+    b.members
+        .iter()
+        .find(|r| r.agent.as_deref() == Some(agent))
+        .unwrap_or_else(|| panic!("no row for {agent}: {b:#?}"))
+}
+
+/// The journal's own sum of reported tokens and estimates, independent of the
+/// attribution code: the only team in this Core is the one under test.
+async fn journal_sum(f: &Fixture) -> (u64, f64, u32) {
+    let turns = f
+        .client
+        .call::<EventsList>(EventsListParams {
+            event_types: vec!["agent.turn_completed".into()],
+            limit: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .events;
+    let tokens = turns.iter().filter_map(|e| e.payload["usage"]["total_tokens"].as_u64()).sum();
+    let cost = turns.iter().filter_map(|e| e.payload["turn_cost_usd"].as_f64()).sum();
+    (tokens, cost, turns.len() as u32)
+}
+
+async fn start_led_by(f: &Fixture, task: Uuid, provider: &str) {
+    f.client
+        .call::<WorkflowsStart>(WorkflowsStartParams {
+            task_id: task,
+            overrides: Default::default(),
+            workspace_id: None,
+            definition: Some("organization".into()),
+            lead: Some(RoleBinding { provider: provider.into(), model: None }),
+        })
+        .await
+        .unwrap();
+}
+
+/// Two members on two providers and two tasks, a failed and retried member
+/// turn in a resumed session, and the lead's turns: each turn is counted once,
+/// with its member, role, team task, provider and model; members and models
+/// add up to the mission total, which is the journal's own sum and the task's
+/// usage. Cached input is part of input; Codex's turns have no cost estimate
+/// (unavailable, not $0); the lead gets one line of it.
+#[tokio::test]
+async fn usage_is_attributed_to_members_tasks_and_models_and_adds_up() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let audit = json!({ "investigate": [{ "report": audit_report() }] });
+    let check = json!({ "investigate": [{ "fail": "max_turns" }, { "report": audit_report() }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "Two analysts", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "codex" },
+            { "key": "checker", "title": "Checker", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" }],
+            "tasks": [
+                { "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                  "description": format!("Audit; change nothing. {}", script(&audit)) },
+                { "key": "check", "title": "Check", "work": "investigation", "owner": "checker", "scope": ["src"],
+                  "depends_on": ["audit"], "description": format!("Check; change nothing. {}", script(&check)) }] })),
+        directive(json!({ "summary": "Audit assessed.", "assessments": [{ "task": "audit", "verdict": "accept" }] })),
+        directive(json!({ "summary": "Both assessed.", "assessments": [{ "task": "check", "verdict": "accept" }],
+            "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(&f, format!("Two audits. {}", script(&lead))).await;
+    start_led_by(&f, task, "claude_code").await;
+    let (o, d) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let b = breakdown(&o);
+
+    let lead = member(&b, o.agents.iter().find(|a| a.reports_to.is_none()).map(|a| a.key.as_str()).unwrap());
+    assert_eq!((lead.roles.clone(), lead.provider.as_str()), (vec!["lead".to_owned()], "claude_code"));
+    assert_eq!((lead.totals.turns, lead.totals.completed, lead.totals.total_tokens), (3, 3, 300), "{lead:?}");
+    assert!(lead.totals.estimated_cost_usd.is_some_and(|c| c > 0.0));
+
+    let analyst = member(&b, "analyst");
+    assert_eq!(
+        (analyst.provider.as_str(), analyst.roles.clone(), analyst.tasks.clone()),
+        ("codex", vec!["investigate".to_owned()], vec!["audit".to_owned()])
+    );
+    let t = &analyst.totals;
+    assert_eq!((t.input_tokens, t.cached_input_tokens, t.output_tokens, t.total_tokens), (100, 40, 20, 120));
+    assert_eq!(
+        (t.estimated_cost_usd, t.turns_without_cost),
+        (None, 1),
+        "Codex reports no cost: unavailable, not $0"
+    );
+
+    let checker = member(&b, "checker");
+    assert_eq!(checker.tasks, vec!["check".to_owned()]);
+    let t = &checker.totals;
+    assert_eq!((t.turns, t.failed, t.completed, t.retried), (2, 1, 1, 1), "{checker:?}");
+    assert_eq!((t.total_tokens, t.unsuccessful_tokens, t.retried_tokens), (200, 100, 100));
+    assert_eq!((t.input_tokens, t.cached_input_tokens), (160, 120), "cached input is part of input");
+
+    // Every way of adding up gives the same mission total, and it is the journal's.
+    let sum =
+        |rows: &[switchyard_tasks::usage::UsageRow]| rows.iter().map(|r| r.totals.total_tokens).sum::<u64>();
+    assert_eq!(sum(&b.members), b.total.total_tokens);
+    assert_eq!(sum(&b.models), b.total.total_tokens);
+    let (tokens, cost, turns) = journal_sum(&f).await;
+    assert_eq!((b.total.total_tokens, b.total.turns), (tokens, turns));
+    assert!((b.total.estimated_cost_usd.unwrap() - cost).abs() < 1e-9);
+    assert_eq!(o.usage.tokens, tokens, "the budget figure is the measured total");
+    let u = d.usage;
+    assert_eq!(
+        (u.total_tokens, u.totals.unwrap()),
+        (tokens, b.total.clone()),
+        "the task's usage is the mission's"
+    );
+    // The retry resumed the checker's session: its turns are split by
+    // assignment, each counted once (the journal count above includes both).
+    let parts: Vec<_> = b.sessions.iter().filter(|s| s.owner.agent.as_deref() == Some("checker")).collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_eq!(parts[0].session_id, parts[1].session_id, "the retry resumed the session");
+    assert_eq!(
+        parts.iter().map(|s| (s.totals.failed, s.totals.retried)).collect::<Vec<_>>(),
+        vec![(1, 0), (0, 1)]
+    );
+
+    // The lead gets one line, not the history.
+    let p = supervision_prompts(task).last().cloned().unwrap();
+    let line = p.lines().find(|l| l.starts_with("Usage so far:")).unwrap();
+    // Rendered before the lead's third turn: two lead turns, one analyst turn, two checker turns.
+    assert_eq!(line, "Usage so far: 520 tokens measured in 5 finished agent turns.");
+    assert!(
+        !p.contains("cached_input_tokens") && !p.contains("analyst: 120"),
+        "no per-member history in the prompt"
+    );
+}
+
+/// A failed lead turn uses the team's token budget like any other turn: with a
+/// limit of 150 tokens, the failed turn (100) and the next one (100) spend it,
+/// and the work the second turn planned never starts.
+#[tokio::test]
+async fn a_failed_lead_turn_counts_against_the_token_budget() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    f.client
+        .call::<OrganizationsSetSettings>(OrganizationsSetSettingsParams {
+            project_id: f.project_id,
+            limits: Some(json!({ "max_tokens": 150 })),
+            estimates: None,
+            overrides: None,
+        })
+        .await
+        .unwrap();
+    let analyst = json!({ "investigate": [{ "report": audit_report() }] });
+    let lead = json!({ "supervise": [
+        { "fail": "max_turns" },
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "codex" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit. {}", script(&analyst)) }] })),
+    ]});
+    let task = create_task(&f, format!("Budgeted. {}", script(&lead))).await;
+    start_led_by(&f, task, "claude_code").await;
+    let limit = |o: &OrganizationInfo| o.reason.as_deref().is_some_and(|r| r.contains("token limit"));
+    let (o, _) = wait_org(&f, task, "a wait", |o, _| o.status == "waiting").await;
+    if !limit(&o) {
+        // The failed turn stopped the team for the user: resume it once.
+        f.client
+            .call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task })
+            .await
+            .unwrap();
+    }
+    let (o, _) = wait_org(&f, task, "the token limit", |o, _| o.status == "waiting" && limit(o)).await;
+    let reason = o.reason.clone().unwrap();
+    assert!(reason.contains("token limit (200 tokens measured)"), "{reason}");
+    let b = breakdown(&o);
+    let lead = &b.members.iter().find(|r| r.roles == vec!["lead".to_owned()]).unwrap().totals;
+    assert_eq!(
+        (lead.turns, lead.failed, lead.total_tokens, lead.unsuccessful_tokens),
+        (2, 1, 200, 100),
+        "{lead:?}"
+    );
+    assert_eq!(b.total.total_tokens, journal_sum(&f).await.0);
+    // The planned work did not start.
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+    assert_eq!(detail(&f, audit.task_id.unwrap()).await.assignments.len(), 0, "{audit:?}");
+}
+
+/// A turn whose CLI died mid-turn has no recorded end: it is one turn without
+/// usage (unavailable, not 0), the retry after it is counted as a retry, and
+/// the total is a lower bound.
+#[tokio::test]
+async fn a_turn_without_a_recorded_end_is_counted_as_unavailable_usage() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let worker = json!({ "investigate": [{ "crash": true }, { "report": audit_report() }] });
+    let (_, o, _) = one_analyst_on(&f, "claude_code", worker).await;
+    let b = breakdown(&o);
+    let a = &member(&b, "analyst").totals;
+    assert_eq!((a.turns, a.unrecorded, a.completed, a.retried), (2, 1, 1, 1), "{a:?}");
+    assert_eq!((a.turns_without_tokens, a.total_tokens, a.retried_tokens), (1, 100, 100));
+    assert_eq!(a.token_coverage(), switchyard_tasks::usage::Coverage::Partial);
+    assert_eq!(b.total.total_tokens, journal_sum(&f).await.0);
 }

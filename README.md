@@ -176,8 +176,9 @@ cargo run -p switchyard-core -- --log-format text # run Core by itself; the app 
 - The tests use real temporary Git repositories and deterministic fake Claude and Codex CLIs
   built from recorded sessions, so they need no network and no account.
 - The test harness refuses to start a Core whose agent executable is not a fake, so the ordinary
-  suite cannot reach a real (paid) CLI. Opt-in tests drive the **real** CLIs and make a few small
-  paid requests; the variable must be exactly `1`:
+  suite cannot reach a real CLI. Opt-in tests drive the **real** CLIs and make a few small model
+  requests (counted against your plan's usage with a subscription login, billed only with an API key);
+  the variable must be exactly `1`:
 
   ```sh
   SWITCHYARD_REAL_CLAUDE=1 cargo test -p switchyard-core --test real_claude -- --ignored --nocapture
@@ -249,7 +250,7 @@ What each kind of check covers:
 - **Automated tests** (`npm test`): Core, the IPC protocol, storage, the policy engine and
   workspaces, against real Git repositories and deterministic fake Claude and Codex CLIs that speak
   the recorded protocols. The fake CLIs never decide policy; Core does.
-- **Real CLI tests** (opt-in, paid): sessions, two concurrent workspaces and policy decisions
+- **Real CLI tests** (opt-in, use model quota): sessions, two concurrent workspaces and policy decisions
   against `claude` 2.1.322 and `codex-cli` 0.166.0, and a task investigated by Claude, implemented
   by Codex and reviewed by Claude (`tests/real_tasks.rs`, needs both opt-ins).
 - **Browser end-to-end tests** (a development harness kept outside the repository): the real React

@@ -19,7 +19,8 @@
 //! before the final message. The role and task id are read from the task
 //! context in the prompt, exactly as Core rendered it. The turn count per task
 //! and role is kept in a file, so a resumed session (a new process) continues
-//! with the next step. A key `"ROLE@TITLE"` scripts one team agent (by its
+//! with the next step; each turn's whole prompt is saved beside it as
+//! `TASK-ROLE-N.prompt` (N from 0), for tests. A key `"ROLE@TITLE"` scripts one team agent (by its
 //! title) and comes before `"ROLE"`. The task supervisor's turns (ADR 0041) use the role
 //! `supervisor`, a team's goal check (ADR 0046) the role `goal`.
 
@@ -136,7 +137,13 @@ impl TaskScript {
             .filter(|k| self.spec.as_ref().is_some_and(|s| s.get(*k).is_some()))
             .unwrap_or(base);
         let steps = self.spec.as_ref()?.get(role)?;
-        let turn = count_turn(&format!("{}-{role}", self.task_id.as_deref()?).replace(['/', ' '], "_"));
+        let key = format!("{}-{role}", self.task_id.as_deref()?).replace(['/', ' '], "_");
+        let turn = count_turn(&key);
+        // The whole prompt of this turn, for tests (the journal keeps only its start).
+        let _ = std::fs::write(
+            std::env::temp_dir().join("switchyard-fake-report").join(format!("{key}-{turn}.prompt")),
+            &self.prompt,
+        );
         // The adaptive lead answers every turn; `faults` replaces given turns
         // (by index) with a scripted step, which may add tools before the
         // lead's answer or end the turn otherwise.

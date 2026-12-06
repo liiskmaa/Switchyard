@@ -45,6 +45,24 @@ Objective (root task) ── organization@1 workflow ── organizations row (p
 4. While it works, Core interrupts the turn if it starts to change a file outside its scope (or fails
    repeatedly). Either way, its supervisor gets a checkpoint: the report or interruption, plus the
    workspace's changed files and the out-of-scope ones, verified from Git.
+
+   **Members' reports (ADR 0052).** The supervisor gets the member's whole report, not only its
+   summary. Before every supervision turn, Core builds a digest for each task in the supervisor's scope
+   that has had a turn. The digest combines three records:
+   - the member's last report from that task's last turn: findings with `evidence`, `tests_run`,
+     `open_questions`, `blockers`, acceptance, changed files, details (context v7, claims);
+   - the command ledger of that turn's session: commands, status, exit codes, durations (ADR 0051);
+   - Git: the files that differ.
+
+   Each test the member says it ran is checked against the ledger: confirmed, contradicted, not
+   confirmed (no exit code from the provider), or not seen. The prompt shows the digest of newly
+   reported work within a byte budget (24 KB shared, at least 3 KB each). It keeps blockers, questions
+   and test checks before findings, and names what it left out. The full digest is written, redacted,
+   to `.switchyard/report-<task>.md`. The read-only supervisor can open it, and Core rewrites it before
+   every supervision turn (an edit is not kept). Every task line, and `organizations.get`'s
+   `report_state`, says how the member's last turn ended: `working`, `reported`, `waiting`, `blocked`,
+   `unusable`, `no_report`, `failed_before_report`, `interrupted`, `cancelled`. Nothing is stored
+   twice; the digests come from Core's records, so they are the same after a restart.
 5. The supervisor accepts, corrects (instructions for the next turn), reassigns, cancels, adds agents or
    tasks, records decisions, or escalates (to its own supervisor, or to the user, who answers on the
    task page).
@@ -79,7 +97,7 @@ work, then lower cost. Without estimates the choice says so ("no skill estimates
 | automatic retries of a failed/unusable turn | 1 |
 | supervision turns | 30 (Resume, or a message to the lead, at a spent budget grants another batch of the limit) |
 | minutes before it waits | 240 |
-| cost / tokens | off; enforced where the provider reports them |
+| cost / tokens | off; checked before every decision against the journal's turns of all the team's sessions (lead, members, failed, interrupted and retried turns, side checks): measured tokens (a lower bound when turns lack counts) and Claude's API-price estimates (Codex and Gemini report none). ADR 0053 |
 
 A directive that exceeds a limit changes nothing; the supervisor sees why and may escalate. Two rejected
 directives in a row are retried, the third makes the organization wait. A rejection must tell the

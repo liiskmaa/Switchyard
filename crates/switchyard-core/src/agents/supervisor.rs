@@ -8,7 +8,7 @@ use switchyard_agents::{
     AdapterOutput, AgentEvent, ApprovalStatus, DecisionSource, SessionState, ToolOutcome,
 };
 use switchyard_agents::{ExitReport, SessionUpdate};
-use switchyard_events::{DomainEvent, EventContext, EventId};
+use switchyard_events::{DomainEvent, EventContext, EventId, ToolDetail};
 use switchyard_storage::sessions::SessionChanges;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -20,8 +20,9 @@ const MAX_WARNINGS: u32 = 25;
 
 #[derive(Default)]
 struct Tracking {
-    /// tool_use_id → id of its `agent.tool_started` event (causation).
-    tool_events: HashMap<String, EventId>,
+    /// tool_use_id → id and time of its `agent.tool_started` event (causation,
+    /// and the duration Core observed).
+    tool_events: HashMap<String, (EventId, i64)>,
     warnings: u32,
 }
 
@@ -97,33 +98,57 @@ impl AgentService {
                 )
                 .await;
             }
-            AgentEvent::ToolStarted { tool_use_id, tool_name, input, input_truncated } => {
+            AgentEvent::ToolStarted { tool_use_id, tool_name, input, input_truncated, command, cwd } => {
                 let event = DomainEvent::AgentToolStarted {
                     tool_use_id: tool_use_id.clone(),
                     tool_name,
                     input,
                     input_truncated,
+                    command,
+                    cwd,
                 };
                 match draft(event, ctx) {
                     Ok(d) => {
-                        t.tool_events.insert(tool_use_id, d.id);
+                        t.tool_events.insert(tool_use_id, (d.id, d.occurred_at_ms));
                         self.journal(ctx, vec![DraftOrEvent::Draft(d)]).await;
                     }
                     Err(err) => tracing::error!(?err, "cannot encode tool event"),
                 }
             }
-            AgentEvent::ToolFinished { tool_use_id, tool_name, outcome, output, output_truncated } => {
-                let causation = t.tool_events.remove(&tool_use_id);
+            AgentEvent::ToolFinished {
+                tool_use_id,
+                tool_name,
+                outcome,
+                output,
+                output_truncated,
+                exit_code,
+                run_ms,
+                stderr,
+            } => {
+                let started = t.tool_events.remove(&tool_use_id);
+                let causation = started.map(|(id, _)| id);
+                let detail = ToolDetail {
+                    exit_code,
+                    duration_ms: started
+                        .map(|(_, at)| u64::try_from(switchyard_events::now_ms() - at).unwrap_or(0)),
+                    run_ms,
+                    stderr,
+                };
                 let event = match outcome {
-                    ToolOutcome::Succeeded => {
-                        DomainEvent::AgentToolCompleted { tool_use_id, tool_name, output, output_truncated }
-                    }
+                    ToolOutcome::Succeeded => DomainEvent::AgentToolCompleted {
+                        tool_use_id,
+                        tool_name,
+                        output,
+                        output_truncated,
+                        detail,
+                    },
                     ToolOutcome::Failed | ToolOutcome::Rejected => DomainEvent::AgentToolFailed {
                         tool_use_id,
                         tool_name,
                         output,
                         output_truncated,
                         rejected: outcome == ToolOutcome::Rejected,
+                        detail,
                     },
                 };
                 let ctx = EventContext { causation_id: causation, ..ctx.clone() };

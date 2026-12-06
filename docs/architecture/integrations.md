@@ -148,4 +148,4 @@ pushed or deployed. Decisions: ADRs 0028–0031.
 - **Tests:**
   - `crates/switchyard-git/tests/integrate.rs`;
   - `crates/switchyard-core/tests/integrations.rs`;
-  - `tests/real_integration.rs` (opt-in, paid).
+  - `tests/real_integration.rs` (opt-in, uses model quota).

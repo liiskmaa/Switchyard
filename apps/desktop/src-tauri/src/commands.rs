@@ -9,7 +9,7 @@ use serde_json::Value;
 use switchyard_client::ClientError;
 use switchyard_protocol::Method;
 use switchyard_protocol::methods::{
-    AgentsList, ApprovalsDecide, ApprovalsList, EventsList, PoliciesArchive, PoliciesCreate,
+    AgentsList, ApprovalsDecide, ApprovalsList, CommandsList, EventsList, PoliciesArchive, PoliciesCreate,
     PoliciesEffective, PoliciesEvaluations, PoliciesGet, PoliciesList, PoliciesSetAutoMode,
     PoliciesSetEnabled, PoliciesSettings, PoliciesUpdate, ProjectsAdd, ProjectsGet, ProjectsGitStatus,
     ProjectsList, ProjectsRemove, SessionsGet, SessionsInterrupt, SessionsList, SessionsResume, SessionsSend,
@@ -67,6 +67,7 @@ const ALLOWED_METHODS: &[&str] = &[
     SessionsStart::NAME,
     SessionsList::NAME,
     SessionsGet::NAME,
+    CommandsList::NAME,
     SessionsSend::NAME,
     SessionsInterrupt::NAME,
     SessionsStop::NAME,

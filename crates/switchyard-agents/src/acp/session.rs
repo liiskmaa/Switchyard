@@ -72,7 +72,7 @@ pub fn spawn_session(
     let stderr_tail = Arc::clone(&tail);
     // Gemini runs on without a policy file it cannot load: stop at once.
     let (policy_failed, policy_failed_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
+    let drain = tokio::spawn(async move {
         let mut stderr = stderr;
         let mut buf = [0u8; 4096];
         let mut seen = String::new();
@@ -118,7 +118,7 @@ pub fn spawn_session(
             stdout: BufReader::new(stdout),
             protocol,
             updates,
-            tail,
+            tail: process::StderrTail::new(tail, drain),
             config: config.clone(),
             malformed: 0,
             failure: None,
@@ -135,7 +135,7 @@ struct Driver {
     stdout: BufReader<ChildStdout>,
     protocol: Protocol,
     updates: mpsc::Sender<SessionUpdate>,
-    tail: Arc<Mutex<TailBuffer>>,
+    tail: process::StderrTail,
     config: GeminiConfig,
     malformed: u64,
     /// Set when the protocol cannot continue; ends the process.
@@ -317,7 +317,7 @@ async fn drive(
     })
     .await;
 
-    let stderr_tail = d.tail.lock().map(|t| t.contents()).unwrap_or_default();
+    let stderr_tail = d.tail.finish(Duration::from_secs(2)).await;
     tracing::info!(exit = %exit.describe(), stop_requested, failure = ?d.failure, "Gemini exited");
     let report = ExitReport {
         exit,

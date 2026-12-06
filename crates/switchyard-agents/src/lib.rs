@@ -52,6 +52,22 @@ pub fn capabilities(provider: AgentProvider) -> Capabilities {
     }
 }
 
+/// Command-ledger fields (ADR 0051) the provider's CLI does not expose, as verified
+/// against its recorded transcripts. The ledger shows these as "not exposed by the
+/// CLI", never as zero or empty.
+pub fn command_fields_not_exposed(provider: AgentProvider) -> &'static [&'static str] {
+    match provider {
+        // Bash results carry stdout/stderr but no timing; a non-zero exit is named in
+        // an error result's text ("Exit code N", verified 2.1.337), a zero exit is not
+        // reported; commands run in the session's directory.
+        AgentProvider::ClaudeCode => &["exit_code_on_success", "run_ms", "cwd"],
+        // `aggregatedOutput` merges both streams.
+        AgentProvider::Codex => &["stderr"],
+        // A tool call has a title, a status and text content only.
+        AgentProvider::Gemini => &["exit_code", "run_ms", "stderr"],
+    }
+}
+
 /// Display name for a provider.
 pub fn display_name(provider: AgentProvider) -> &'static str {
     match provider {

@@ -114,8 +114,8 @@ Switchyard does not use a separate `CODEX_HOME`, because the user's sign-in live
 | `item/agentMessage/delta` | live text (never journaled) |
 | `item/reasoning/summaryTextDelta` | live thinking (never journaled) |
 | `item/completed` `agentMessage` | `agent.message` + live `message_stop` |
-| `item/started` `commandExecution` | `agent.tool_started` (tool `shell`, input `{command, cwd}`) |
-| `item/completed` `commandExecution` | `agent.tool_completed` / `agent.tool_failed` (`declined` → rejected) |
+| `item/started` `commandExecution` | `agent.tool_started` (tool `shell`, input `{command, cwd}`; typed `command`, `cwd`, ADR 0051) |
+| `item/completed` `commandExecution` | `agent.tool_completed` / `agent.tool_failed` (`declined` → rejected); `aggregatedOutput` → output, `exitCode` → `exit_code`, `durationMs` → `run_ms` as typed fields (no longer an "exit code N" text prefix). Codex merges stderr into `aggregatedOutput`, so `stderr` is not exposed |
 | `item/started` `fileChange` | `agent.tool_started` (tool `apply_patch`, input: paths and kinds) |
 | `item/completed` `fileChange` | `agent.tool_completed` / `agent.tool_failed` |
 | other item types (`mcpToolCall`, `webSearch`, `collabAgentToolCall`, …) | `agent.tool_started` / finished, plus an `agent.warning` that Switchyard did not mediate it |
@@ -154,7 +154,7 @@ adapter request → Codex classifier → path facts → `policy::evaluate_in_tx`
 
 | Codex request | Normalized operation |
 |---|---|
-| `item/commandExecution/requestApproval`, `kind: "command"` | `shell`; command = the script run by the shell (`/bin/zsh -lc '<script>'` is unwrapped only when it is exactly that form). A `cwd` other than the session's working directory is flagged, so the request is never allowed automatically. |
+| `item/commandExecution/requestApproval`, `kind: "command"` | `shell`; command = the script run by the shell (`/bin/zsh -lc '<script>'` is unwrapped only when it is exactly that form). A `cwd` other than the session's working directory goes into the operation's `cwd`, which Core locates like a target path (`policy/paths.rs`): a directory inside the workspace (e.g. `npm test` in `server/`) is evaluated like the root; outside, unresolvable or under `.git` it always asks. A missing or unreadable `cwd` is an unexpected field (asks). Until 2026-12-02 every other `cwd` asked, which stalled auto-mode teams on test commands. |
 | same, with `networkApprovalContext` | `network` (denied by default) |
 | same, any other `kind` (stdin, human command, …) | `unknown` (denied) |
 | `item/fileChange/requestApproval` | all `add` → `file_write`; all `update` → `file_edit`; all `delete` → `file_delete`; paths from the matching item. A patch that mixes kinds, moves a file, or whose item was not seen is **unclassified and denied** (Codex is told to retry with separate patches). `grantRoot` is flagged (never allowed automatically, and never granted). |
@@ -248,5 +248,5 @@ Read this before relying on Codex in Switchyard.
 
 ## Verification
 
-See the milestone report and `crates/switchyard-core/tests/real_codex.rs` (opt-in, paid:
+See the milestone report and `crates/switchyard-core/tests/real_codex.rs` (opt-in, uses model quota:
 `SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_codex -- --ignored`).
