@@ -1472,3 +1472,88 @@ async fn a_turn_without_a_recorded_end_is_counted_as_unavailable_usage() {
     assert_eq!(a.token_coverage(), switchyard_tasks::usage::Coverage::Partial);
     assert_eq!(b.total.total_tokens, journal_sum(&f).await.0);
 }
+
+// --- ADR 0054: the team's supervisory picture --------------------------------------
+
+/// ADR 0054 acceptance: a member that runs the same failing command three times
+/// with nothing changed between them is shown to the lead as repeating, an
+/// inference with Switchyard's own evidence (the command, its exit code, when),
+/// in the "Team status" section before the items to decide on. `organizations.get`
+/// carries the same signal, and the picture is the same after a Core restart (it
+/// is rebuilt from the journal).
+#[tokio::test]
+async fn the_lead_sees_a_repeating_failing_command_with_its_evidence_across_a_restart() {
+    use switchyard_tasks::organization::status::{Basis, Signal, WorkState};
+    let mut f = fixture().await;
+    let turn = json!({ "tools": ["cmd:fail 1", "cmd:fail 1", "cmd:fail 1"], "report": audit_report() });
+    let (task, o, p) = one_analyst(&f, json!({ "investigate": [turn] })).await;
+    let team = p.find("## Team status").expect("the lead's prompt has a team status");
+    assert!(team < p.find("## What needs your attention now").unwrap(), "before the items to decide on");
+    let line = p.lines().find(|l| l.contains("repeats a failing command")).unwrap_or_else(|| panic!("{p}"));
+    assert!(
+        line.starts_with(
+            "- [inference] audit (analyst) repeats a failing command: `fail 1` failed 3 times in a row (exit code 1)"
+        ),
+        "{line}"
+    );
+    assert!(line.contains("with no file change and no other successful command between them"), "{line}");
+    let member = p.lines().find(|l| l.starts_with("- analyst (codex")).unwrap_or_else(|| panic!("{p}"));
+    assert!(member.contains("audit reported — its claims are unverified until you check them"), "{member}");
+    assert!(member.contains("(3 commands in its last turn, 3 failed)"), "{member}");
+    assert!(
+        member.contains("120 tokens measured in 1 turn(s)"),
+        "the analyst's own usage (ADR 0053): {member}"
+    );
+    assert!(!p[team..].contains('%'), "no invented percentages");
+
+    let ts = o.team_status.clone().expect("organizations.get carries the team status");
+    let audit = ts.tasks.iter().find(|t| t.task == "audit").unwrap();
+    assert!(
+        matches!(&audit.state, WorkState::Ended { .. }),
+        "a member whose turn ended is not active: {audit:?}"
+    );
+    assert!(matches!(&audit.signals[0], Signal::Repeating { count: 3, .. }), "{audit:?}");
+    let looped = ts.attention.iter().find(|a| a.task.as_deref() == Some("audit")).unwrap();
+    assert_eq!(looped.basis, Basis::Inference);
+
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    let again = org(&f, task).await.team_status.unwrap();
+    assert_eq!(again.tasks, ts.tasks, "the same picture after a restart");
+    assert_eq!(again.attention, ts.attention);
+}
+
+/// ADR 0054, the false positives: a test re-run after each fix (a file changed
+/// between the runs) and a command that succeeds every time are not loops, and
+/// the lead is told that nothing needs attention.
+#[tokio::test]
+async fn repeated_commands_with_changes_between_or_that_succeed_are_not_loops() {
+    let f = fixture().await;
+    let turn = json!({ "tools": [
+        "cmd:fail 1", "write:src/fix1.txt", "cmd:fail 1", "write:src/fix2.txt", "cmd:fail 1",
+        "cmd:echo ok", "cmd:echo ok", "cmd:echo ok", "cmd:echo ok",
+    ], "report": audit_report() });
+    let (_, o, p) = one_analyst(&f, json!({ "investigate": [turn] })).await;
+    assert!(!p.contains("repeats a failing command"), "{p}");
+    assert!(p.contains("Needs attention: nothing Switchyard can see."), "{p}");
+    let ts = o.team_status.unwrap();
+    let audit = ts.tasks.iter().find(|t| t.task == "audit").unwrap();
+    assert!(audit.signals.is_empty(), "{audit:?}");
+    assert_eq!((audit.commands, audit.failed_commands), (7, 3), "{audit:?}");
+}
+
+/// ADR 0054: the same with Gemini, whose ledger entries carry no approval
+/// options: its edits between the runs still count as file changes.
+#[tokio::test]
+async fn gemini_edits_between_failing_runs_are_not_a_loop() {
+    let f = fixture().await;
+    let turn = json!({ "tools": ["cmd:fail 1", "write:src/fix1.txt", "cmd:fail 1", "write:src/fix2.txt", "cmd:fail 1"],
+        "report": audit_report() });
+    let (_, o, p) = one_analyst_on(&f, "gemini", json!({ "investigate": [turn] })).await;
+    assert!(!p.contains("repeats a failing command"), "{p}");
+    let ts = o.team_status.unwrap();
+    let audit = ts.tasks.iter().find(|t| t.task == "audit").unwrap();
+    assert!(audit.signals.is_empty(), "{audit:?}");
+    assert_eq!((audit.commands, audit.failed_commands), (3, 3), "the two edits are file changes: {audit:?}");
+}

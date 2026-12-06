@@ -216,6 +216,10 @@ pub fn render_supervisor(
             t.summary.as_deref().map(|s| format!(": {s}")).unwrap_or_default(),
         ));
     }
+    // ADR 0054: the team's picture, before the items to decide on.
+    if let Some(team) = &reports.team {
+        p.push_str(team);
+    }
     p.push_str("\n## What needs your attention now\n");
     let reported = checkpoint.items.iter().filter(|i| matches!(i, CheckpointItem::Reported { .. })).count();
     let brief_budget = (REPORTS_BUDGET / reported.max(1)).max(MIN_BRIEF);

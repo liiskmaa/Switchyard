@@ -52,7 +52,10 @@ export function StuckCard({ item, onChanged }: { item: StuckItem; onChanged: () 
         {item.session_id ? (
           <Button onClick={() => navigate("agents", { sessionId: item.session_id ?? null })}>Open the agent's session</Button>
         ) : null}
-        {item.code === "resume_bounces" || item.code === "silent_agent" ? (
+        {item.code === "resume_bounces" ||
+        item.code === "silent_agent" ||
+        item.code === "long_command" ||
+        item.code === "repeating_command" ? (
           <Button onClick={askSupervisor}>Ask the supervisor</Button>
         ) : null}
         {item.code === "limit_reached" ? (

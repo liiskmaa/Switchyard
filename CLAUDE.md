@@ -93,6 +93,12 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   `OrgState::set_usage` from the journal before every team decision. Tokens measured, cost an API-price
   estimate, billing unavailable; a missing figure is counted, never 0; never store usage a second time. UI
   `features/workflows/TeamUsage.tsx`.
+- Supervisory intelligence (ADR 0054): pure `crates/switchyard-tasks/src/organization/status.rs` (`assess`,
+  `repeating`, `render`, `WorkState`, `Signal`, `Basis` fact/claim/inference), Core `tasks/status.rs` (`team_facts`
+  from each task's latest assignment: ledger, approvals, process, failed turns, S3 usage; `step_progress` for the
+  watchdog). The lead's "Team status" section, `organizations.get` `team_status`, watchdog `long_command` and
+  `repeating_command`; a running command or a pending approval is never silent or stalled. Never estimate progress;
+  never intervene from it (interventions are S5).
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.

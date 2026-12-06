@@ -20,8 +20,11 @@ pub struct Limits {
     pub bounce_lookback_ms: i64,
     /// An active step whose session is gone for this long is orphaned.
     pub orphan_grace_ms: i64,
-    /// No agent activity for this long while working.
+    /// No agent activity for this long while working (and no command running,
+    /// no approval pending: ADR 0054).
     pub silent_ms: i64,
+    /// A command running this long is named (it is never "silent").
+    pub long_command_ms: i64,
     /// A pending approval this old gets a reminder.
     pub approval_wait_ms: i64,
     /// A question to the operator this old gets a reminder.
@@ -40,6 +43,7 @@ impl Default for Limits {
             bounce_lookback_ms: 30 * 60_000,
             orphan_grace_ms: 60_000,
             silent_ms: 20 * 60_000,
+            long_command_ms: 2 * 3_600_000,
             approval_wait_ms: 10 * 60_000,
             question_wait_ms: 30 * 60_000,
             idle_team_ms: 48 * 3_600_000,
@@ -75,6 +79,12 @@ pub struct OpenStep {
     pub since_ms: i64,
     /// The latest agent activity of its session.
     pub last_activity_ms: Option<i64>,
+    /// A command of the step's turn that runs now, with its start (the command
+    /// ledger, ADR 0054): a long command is not silence.
+    pub running_command: Option<(String, i64)>,
+    /// The step's turn repeats a failing command with nothing changed between
+    /// the runs (`organization::status::repeating`), described in one line.
+    pub repeating: Option<String>,
 }
 
 /// What Core knows about one task's workflow or team now.
@@ -112,6 +122,10 @@ pub enum Code {
     IdleTeam,
     OrphanedStep,
     SilentAgent,
+    /// A command has run longer than `long_command_ms` (ADR 0054).
+    LongCommand,
+    /// The same command keeps failing with nothing changed between the runs.
+    RepeatingCommand,
     ApprovalWaiting,
     QuestionWaiting,
 }
@@ -124,6 +138,8 @@ impl Code {
             Self::IdleTeam => "idle_team",
             Self::OrphanedStep => "orphaned_step",
             Self::SilentAgent => "silent_agent",
+            Self::LongCommand => "long_command",
+            Self::RepeatingCommand => "repeating_command",
             Self::ApprovalWaiting => "approval_waiting",
             Self::QuestionWaiting => "question_waiting",
         }
@@ -266,13 +282,41 @@ pub fn check(s: &Snapshot, now_ms: i64, l: &Limits) -> Option<Stuck> {
             });
         }
     }
-    // 3. Working, but silent.
+    // 3. Working, but making no progress Switchyard can see (ADR 0054): a
+    // failing command repeated with nothing changed, a command running very
+    // long, or silence. A running command or a pending approval is not silence.
     if let Some(step) = &s.open_step
         && s.status == "running"
         && step.session_alive
     {
+        if let Some(what) = &step.repeating {
+            return Some(Stuck {
+                code: Code::RepeatingCommand,
+                title: format!("{} repeats a failing command", step.key),
+                detail: format!(
+                    "{what} The agent may be in a loop. Open its session to see its output, send it a note, or \
+                     interrupt it."
+                ),
+                since_ms: step.last_activity_ms.unwrap_or(step.since_ms),
+                remedy: Remedy::None,
+            });
+        }
+        if let Some((command, since)) = &step.running_command
+            && now_ms - since >= l.long_command_ms
+        {
+            return Some(Stuck {
+                code: Code::LongCommand,
+                title: format!("{} has run a command for {} min", step.key, minutes(now_ms - since)),
+                detail: format!(
+                    "`{command}` is still running. A long command is not inactivity, and whether it hangs is not \
+                     known: open the session to see its output, or interrupt the turn if it should have ended."
+                ),
+                since_ms: *since,
+                remedy: Remedy::None,
+            });
+        }
         let last = step.last_activity_ms.unwrap_or(step.since_ms);
-        if now_ms - last >= l.silent_ms {
+        if step.running_command.is_none() && s.oldest_approval_ms.is_none() && now_ms - last >= l.silent_ms {
             return Some(Stuck {
                 code: Code::SilentAgent,
                 title: format!("{} has been silent for {} min", step.key, minutes(now_ms - last)),
@@ -405,6 +449,8 @@ mod tests {
             session_alive: false,
             since_ms: NOW - 30_000,
             last_activity_ms: None,
+            running_command: None,
+            repeating: None,
         });
         assert_eq!(check(&s, NOW, &Limits::default()), None, "within the grace period");
         s.open_step.as_mut().unwrap().since_ms = NOW - 120_000;
@@ -425,6 +471,8 @@ mod tests {
             session_alive: true,
             since_ms: NOW - 3_600_000,
             last_activity_ms: Some(NOW - 25 * 60_000),
+            running_command: None,
+            repeating: None,
         });
         let st = check(&s, NOW, &Limits::default()).unwrap();
         assert_eq!(st.code, Code::SilentAgent);
@@ -439,5 +487,39 @@ mod tests {
         assert_eq!(check(&q, NOW, &Limits::default()).unwrap().code, Code::QuestionWaiting);
         q.waiting_since_ms = Some(NOW - 5 * 60_000);
         assert_eq!(check(&q, NOW, &Limits::default()), None);
+    }
+
+    /// ADR 0054: a 25-minute test run and a 25-minute wait for an approval are
+    /// not silence; a command past `long_command_ms` is named (no remedy), and a
+    /// repeating failing command is its own finding.
+    #[test]
+    fn a_running_command_or_a_pending_approval_is_not_silence() {
+        let l = Limits::default();
+        let mut s = base(Kind::Team, "running");
+        s.open_step = Some(OpenStep {
+            key: "org:build#1".into(),
+            session_alive: true,
+            since_ms: NOW - 3_600_000,
+            last_activity_ms: Some(NOW - 25 * 60_000),
+            running_command: Some(("cargo test --workspace".into(), NOW - 25 * 60_000)),
+            repeating: None,
+        });
+        assert_eq!(check(&s, NOW, &l), None, "a running test command is not silence");
+        s.open_step.as_mut().unwrap().running_command = Some(("cargo test".into(), NOW - l.long_command_ms));
+        let st = check(&s, NOW, &l).unwrap();
+        assert_eq!((st.code, st.remedy.clone()), (Code::LongCommand, Remedy::None));
+        assert!(st.detail.contains("not inactivity"), "{}", st.detail);
+        // Waiting for an approval: the approval reminder, never "silent".
+        s.open_step.as_mut().unwrap().running_command = None;
+        s.oldest_approval_ms = Some(NOW - 5 * 60_000);
+        assert_eq!(check(&s, NOW, &l), None, "a 5-minute approval wait is not silence yet");
+        s.oldest_approval_ms = Some(NOW - 25 * 60_000);
+        assert_eq!(check(&s, NOW, &l).unwrap().code, Code::ApprovalWaiting);
+        // Nothing running and nothing pending: silent.
+        s.oldest_approval_ms = None;
+        assert_eq!(check(&s, NOW, &l).unwrap().code, Code::SilentAgent);
+        s.open_step.as_mut().unwrap().repeating = Some("`pytest` failed 3 times.".into());
+        let st = check(&s, NOW, &l).unwrap();
+        assert_eq!((st.code, st.remedy), (Code::RepeatingCommand, Remedy::None));
     }
 }

@@ -299,6 +299,9 @@ pub struct Reports {
     pub digests: std::collections::BTreeMap<String, ReportDigest>,
     /// Whether Core wrote each digest's [`report_file`] for this turn.
     pub files: bool,
+    /// The "Team status" section (ADR 0054, [`super::status::render`]), when
+    /// Core assessed the team for this turn.
+    pub team: Option<String>,
 }
 
 /// Bytes of a supervision prompt given to newly reported work, shared by the

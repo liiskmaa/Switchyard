@@ -782,6 +782,50 @@ export interface OrgContextEntry {
   created_at_ms: number;
 }
 
+/** ADR 0054: where a team task's work stands (Switchyard's records). */
+export type TeamWorkState =
+  | { kind: "not_started" }
+  | { kind: "waiting_on"; tasks: string[] }
+  | { kind: "dead_end"; tasks: string[] }
+  | { kind: "waiting_provider"; provider: string; until_ms: number | null }
+  | { kind: "proposed" }
+  | { kind: "working"; since_ms: number }
+  | { kind: "running_command"; command: string; since_ms: number }
+  | { kind: "waiting_approval"; since_ms: number }
+  | { kind: "stalled"; since_ms: number }
+  | { kind: "agent_gone"; since_ms: number }
+  | { kind: "ended"; report: string }
+  | { kind: "coordinating" }
+  | { kind: "accepted" }
+  | { kind: "cancelled" };
+
+/** ADR 0054: a pattern Switchyard found in a task's facts. */
+export type TeamSignal =
+  | { kind: "repeating"; command: string; count: number; exit_codes: number[]; first_ms: number; last_ms: number }
+  | { kind: "failed_turns"; count: number }
+  | { kind: "long_command"; command: string; since_ms: number }
+  | { kind: "overlap"; task: string; paths: string[] };
+
+/** ADR 0054: the team's picture; every attention item names its basis. */
+export interface TeamAssessment {
+  at_ms: number;
+  attention: {
+    severity: "blocker" | "no_progress" | "warning";
+    basis: "fact" | "claim" | "inference";
+    task?: string;
+    text: string;
+  }[];
+  tasks: {
+    task: string;
+    owner: string;
+    state: TeamWorkState;
+    signals: TeamSignal[];
+    last_activity_ms?: number;
+    commands: number;
+    failed_commands: number;
+  }[];
+}
+
 export interface OrganizationInfo {
   task_id: Uuid;
   workspace_id: Uuid;
@@ -816,6 +860,8 @@ export interface OrganizationInfo {
   turns_since_progress?: number;
   /** The goal keeper's live state (ADR 0046); absent from an older Core. */
   goal_keeper?: GoalKeeperInfo | null;
+  /** The team's supervisory picture (ADR 0054), rebuilt on every call. */
+  team_status?: TeamAssessment | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -1504,7 +1550,7 @@ export interface StuckItem {
   project_id: Uuid;
   task_title: string;
   kind: "workflow" | "team";
-  code: "resume_bounces" | "limit_reached" | "idle_team" | "orphaned_step" | "silent_agent" | "approval_waiting" | "question_waiting";
+  code: "resume_bounces" | "limit_reached" | "idle_team" | "orphaned_step" | "silent_agent" | "long_command" | "repeating_command" | "approval_waiting" | "question_waiting";
   title: string;
   detail: string;
   since_ms: number;

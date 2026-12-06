@@ -1299,3 +1299,405 @@ fn the_objective_file_carries_the_whole_description() {
             .contains("objective.md")
     );
 }
+
+// --- ADR 0054: the team's supervisory picture -------------------------------------
+
+mod team_status {
+    use super::status::{
+        self, Assessment, Basis, Call, CallOutcome, Facts, Severity, Signal, Thresholds, WorkFacts, WorkState,
+    };
+    use super::*;
+
+    const NOW: i64 = 50 * 3_600_000;
+    const MIN: i64 = 60_000;
+
+    fn specialist(key: &str, provider: &str) -> Agent {
+        Agent {
+            key: key.into(),
+            title: key.into(),
+            kind: AgentKind::Specialist,
+            reports_to: Some(LEAD.into()),
+            provider: provider.into(),
+            depth: 2,
+            ..lead()
+        }
+    }
+
+    fn work(key: &str, owner: &str, depends_on: &[&str]) -> OrgTask {
+        OrgTask {
+            key: key.into(),
+            title: key.into(),
+            work: WorkKind::Implementation,
+            parent: Some(ROOT.into()),
+            owner: owner.into(),
+            depends_on: depends_on.iter().map(|d| (*d).to_owned()).collect(),
+            state: TaskState::Ready,
+            ..objective()
+        }
+    }
+
+    /// A lead with a coder (Claude) and an analyst (Codex); docs waits for build.
+    fn team() -> OrgState {
+        let mut s = started();
+        s.agents.push(specialist("coder", "claude_code"));
+        s.agents.push(specialist("analyst", "codex"));
+        s.tasks.push(work("build", "coder", &[]));
+        s.tasks.push(work("audit", "analyst", &[]));
+        s.tasks.push(work("docs", "coder", &["build"]));
+        s
+    }
+
+    fn cmd(command: &str, outcome: CallOutcome, exit: Option<i64>, at: i64) -> Call {
+        Call {
+            key: command.into(),
+            label: command.into(),
+            outcome,
+            exit_code: exit,
+            started_ms: at,
+            ended_ms: (outcome != CallOutcome::Running).then_some(at + MIN / 2),
+            changes_files: false,
+            paths: vec![],
+            shell: true,
+        }
+    }
+
+    fn fail(command: &str, at: i64) -> Call {
+        cmd(command, CallOutcome::Failed, Some(1), at)
+    }
+
+    fn edit(path: &str, at: i64) -> Call {
+        Call {
+            key: format!("Edit {path}"),
+            label: "Edit".into(),
+            changes_files: true,
+            shell: false,
+            paths: vec![path.into()],
+            ..cmd("Edit", CallOutcome::Succeeded, None, at)
+        }
+    }
+
+    fn working(s: &mut OrgState, task: &str, agent: &str) {
+        s.activity = Activity::Working { task: task.into(), agent: agent.into(), interrupting: false };
+        s.tasks.iter_mut().find(|t| t.key == task).unwrap().state = TaskState::Working;
+    }
+
+    fn facts(work: Vec<(&str, WorkFacts)>) -> Facts {
+        Facts {
+            now_ms: NOW,
+            work: work.into_iter().map(|(k, w)| (k.to_owned(), w)).collect(),
+            usage: BTreeMap::new(),
+        }
+    }
+
+    fn live(calls: Vec<Call>, last_activity: i64) -> WorkFacts {
+        WorkFacts {
+            calls,
+            session_alive: true,
+            started_ms: Some(NOW - 60 * MIN),
+            last_activity_ms: Some(last_activity),
+            ..WorkFacts::default()
+        }
+    }
+
+    fn of<'a>(a: &'a Assessment, task: &str) -> &'a status::TaskStatus {
+        a.tasks.iter().find(|t| t.task == task).unwrap()
+    }
+
+    #[test]
+    fn the_same_failing_command_with_nothing_changed_between_is_a_loop() {
+        let calls = vec![
+            fail("pytest -x", NOW - 9 * MIN),
+            fail("pytest -x", NOW - 6 * MIN),
+            fail("pytest -x", NOW - 3 * MIN),
+        ];
+        let Some(Signal::Repeating { command, count, exit_codes, first_ms, .. }) =
+            status::repeating(&calls, 3)
+        else {
+            panic!("three failing runs in a row are a loop")
+        };
+        assert_eq!(
+            (command.as_str(), count, exit_codes, first_ms),
+            ("pytest -x", 3, vec![1, 1, 1], NOW - 9 * MIN)
+        );
+        assert_eq!(status::repeating(&calls[..2], 3), None, "twice is not yet a pattern");
+    }
+
+    #[test]
+    fn repeats_that_are_not_loops() {
+        // A test re-run after each fix: a file changed between the runs.
+        let iterating = vec![
+            fail("pytest -x", NOW - 9 * MIN),
+            edit("src/a.py", NOW - 8 * MIN),
+            fail("pytest -x", NOW - 6 * MIN),
+            edit("src/a.py", NOW - 5 * MIN),
+            fail("pytest -x", NOW - 3 * MIN),
+        ];
+        assert_eq!(status::repeating(&iterating, 3), None);
+        // A command that succeeds every time (polling `git status`).
+        let polling: Vec<Call> = (0..6)
+            .map(|i| cmd("git status", CallOutcome::Succeeded, Some(0), NOW - (10 - i) * MIN))
+            .collect();
+        assert_eq!(status::repeating(&polling, 3), None);
+        // A loop that ended: the command passed after the failures.
+        let mut fixed =
+            vec![fail("make", NOW - 9 * MIN), fail("make", NOW - 8 * MIN), fail("make", NOW - 7 * MIN)];
+        fixed.push(cmd("make", CallOutcome::Succeeded, Some(0), NOW - 6 * MIN));
+        assert_eq!(status::repeating(&fixed, 3), None);
+        // Different commands failing (exploring) are not one loop.
+        let exploring =
+            vec![fail("ls corpus", NOW - 9 * MIN), fail("cat x", NOW - 8 * MIN), fail("rg y", NOW - 7 * MIN)];
+        assert_eq!(status::repeating(&exploring, 3), None);
+        // A fix made with a shell command (the ledger cannot see the file change).
+        let shell_fix = vec![
+            fail("pytest -x", NOW - 9 * MIN),
+            cmd("sed -i s/a/b/ src/a.py", CallOutcome::Succeeded, Some(0), NOW - 8 * MIN),
+            fail("pytest -x", NOW - 6 * MIN),
+            cmd("python fix.py", CallOutcome::Succeeded, Some(0), NOW - 5 * MIN),
+            fail("pytest -x", NOW - 3 * MIN),
+        ];
+        assert_eq!(status::repeating(&shell_fix, 3), None);
+        // Reading files between the runs changes nothing: still a loop.
+        let read = |at| Call {
+            shell: false,
+            label: "Read".into(),
+            key: "Read src/a.py".into(),
+            ..cmd("Read", CallOutcome::Succeeded, None, at)
+        };
+        let reading = vec![
+            fail("pytest -x", NOW - 9 * MIN),
+            read(NOW - 8 * MIN),
+            fail("pytest -x", NOW - 6 * MIN),
+            read(NOW - 5 * MIN),
+            fail("pytest -x", NOW - 3 * MIN),
+        ];
+        assert!(matches!(status::repeating(&reading, 3), Some(Signal::Repeating { count: 3, .. })));
+        // A rejected command is the policy's answer, not a failing run.
+        let refused: Vec<Call> =
+            (0..4).map(|i| cmd("rm -rf x", CallOutcome::Rejected, None, NOW - (9 - i) * MIN)).collect();
+        assert_eq!(status::repeating(&refused, 3), None);
+    }
+
+    #[test]
+    fn a_long_running_command_or_an_approval_wait_is_never_stalled() {
+        let th = Thresholds::default();
+        let mut s = team();
+        working(&mut s, "build", "coder");
+        // A 25-minute test run: no activity since it started, but it runs.
+        let f = facts(vec![(
+            "build",
+            live(
+                vec![cmd("cargo test --workspace", CallOutcome::Running, None, NOW - 25 * MIN)],
+                NOW - 25 * MIN,
+            ),
+        )]);
+        let a = status::assess(&s, &f, &th);
+        assert_eq!(
+            of(&a, "build").state,
+            WorkState::RunningCommand { command: "cargo test --workspace".into(), since_ms: NOW - 25 * MIN }
+        );
+        assert!(a.attention.is_empty(), "{:?}", a.attention);
+        // Past two hours it is named, as a fact, without calling it stalled.
+        let f = facts(vec![(
+            "build",
+            live(vec![cmd("cargo test", CallOutcome::Running, None, NOW - 130 * MIN)], NOW - 130 * MIN),
+        )]);
+        let a = status::assess(&s, &f, &th);
+        assert!(matches!(of(&a, "build").state, WorkState::RunningCommand { .. }));
+        assert_eq!(a.attention.len(), 1);
+        assert_eq!((a.attention[0].severity, a.attention[0].basis), (Severity::Warning, Basis::Fact));
+        assert!(a.attention[0].text.contains("not inactivity"), "{}", a.attention[0].text);
+        // Waiting 30 minutes for an approval.
+        let mut w = live(vec![], NOW - 30 * MIN);
+        w.pending_approval_ms = Some(NOW - 30 * MIN);
+        let a = status::assess(&s, &facts(vec![("build", w)]), &th);
+        assert_eq!(of(&a, "build").state, WorkState::WaitingApproval { since_ms: NOW - 30 * MIN });
+        assert!(a.attention.is_empty());
+    }
+
+    #[test]
+    fn silence_without_a_command_or_an_approval_is_stalled_and_a_dead_process_is_not_active() {
+        let th = Thresholds::default();
+        let mut s = team();
+        working(&mut s, "build", "coder");
+        let a = status::assess(&s, &facts(vec![("build", live(vec![], NOW - 25 * MIN))]), &th);
+        assert_eq!(of(&a, "build").state, WorkState::Stalled { since_ms: NOW - 25 * MIN });
+        assert_eq!((a.attention[0].severity, a.attention[0].basis), (Severity::NoProgress, Basis::Inference));
+        assert!(a.attention[0].text.contains("rule: working and silent"), "{}", a.attention[0].text);
+        // Recent activity: working.
+        let a = status::assess(&s, &facts(vec![("build", live(vec![], NOW - 2 * MIN))]), &th);
+        assert!(matches!(of(&a, "build").state, WorkState::Working { .. }));
+        // The turn was just committed and its session is starting: not gone.
+        let mut starting = WorkFacts { started_ms: Some(NOW - 5_000), ..WorkFacts::default() };
+        let a = status::assess(&s, &facts(vec![("build", starting.clone())]), &th);
+        assert!(matches!(of(&a, "build").state, WorkState::Working { .. }), "{:?}", of(&a, "build").state);
+        assert!(a.attention.is_empty());
+        starting.started_ms = Some(NOW - 2 * MIN);
+        let a = status::assess(&s, &facts(vec![("build", starting)]), &th);
+        assert!(matches!(of(&a, "build").state, WorkState::AgentGone { .. }), "past the grace period");
+        // The process is gone: never shown as working, even with a "running" call.
+        let mut gone =
+            live(vec![cmd("cargo build", CallOutcome::Running, None, NOW - 5 * MIN)], NOW - 5 * MIN);
+        gone.session_alive = false;
+        let a = status::assess(&s, &facts(vec![("build", gone)]), &th);
+        assert!(matches!(of(&a, "build").state, WorkState::AgentGone { .. }));
+        assert_eq!((a.attention[0].severity, a.attention[0].basis), (Severity::Blocker, Basis::Fact));
+    }
+
+    #[test]
+    fn waits_on_dependencies_providers_and_failed_members_are_told_apart() {
+        let th = Thresholds::default();
+        let mut s = team();
+        let a = status::assess(&s, &facts(vec![]), &th);
+        assert_eq!(of(&a, "docs").state, WorkState::WaitingOn { tasks: vec!["build".into()] });
+        assert_eq!(of(&a, "build").state, WorkState::NotStarted);
+        assert!(a.attention.is_empty(), "waiting on unfinished work needs nobody: {:?}", a.attention);
+        // The dependency was cancelled: a dead end, a blocker.
+        s.tasks.iter_mut().find(|t| t.key == "build").unwrap().state = TaskState::Cancelled;
+        let a = status::assess(&s, &facts(vec![]), &th);
+        assert_eq!(of(&a, "docs").state, WorkState::DeadEnd { tasks: vec!["build".into()] });
+        assert_eq!(a.attention[0].severity, Severity::Blocker);
+        // The analyst's provider is out until a known time.
+        s.unavailable.insert(
+            "codex".into(),
+            Outage { reason: "usage limit".into(), since_ms: NOW - MIN, until_ms: Some(NOW + 30 * MIN) },
+        );
+        let a = status::assess(&s, &facts(vec![]), &th);
+        assert_eq!(
+            of(&a, "audit").state,
+            WorkState::WaitingProvider { provider: "codex".into(), until_ms: Some(NOW + 30 * MIN) }
+        );
+        // A member whose turns failed twice in a row: ended, not active, and named.
+        let mut s = team();
+        let audit = s.tasks.iter_mut().find(|t| t.key == "audit").unwrap();
+        audit.state = TaskState::Reported;
+        audit.last_turn = Some(digest::TurnEnd::FailedBeforeReport);
+        let mut w = live(vec![], NOW - 40 * MIN);
+        w.session_alive = false;
+        w.failed_turns_in_row = 2;
+        let a = status::assess(&s, &facts(vec![("audit", w)]), &th);
+        assert_eq!(
+            of(&a, "audit").state,
+            WorkState::Ended { report: digest::ReportState::FailedBeforeReport }
+        );
+        let texts: Vec<&str> = a.attention.iter().map(|x| x.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("2 turns in a row ended without a usable result")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("failed before the member could report")), "{texts:?}");
+        // A member's own blocker is its claim.
+        let mut s = team();
+        let audit = s.tasks.iter_mut().find(|t| t.key == "audit").unwrap();
+        audit.state = TaskState::Reported;
+        audit.last_turn = Some(digest::TurnEnd::Blocker);
+        let a = status::assess(&s, &facts(vec![]), &th);
+        assert_eq!((a.attention[0].severity, a.attention[0].basis), (Severity::Blocker, Basis::Claim));
+    }
+
+    #[test]
+    fn a_loop_overlapping_work_and_a_nearly_spent_budget_are_named_with_their_basis() {
+        let th = Thresholds::default();
+        let mut s = team();
+        s.limits.max_tokens = Some(10_000);
+        s.usage.total_tokens = 8_500;
+        s.usage.turns = 4;
+        s.usage.completed = 4;
+        working(&mut s, "audit", "analyst");
+        let looping = live(
+            vec![
+                fail("npm test", NOW - 9 * MIN),
+                fail("npm test", NOW - 6 * MIN),
+                fail("npm test", NOW - 3 * MIN),
+            ],
+            NOW - 3 * MIN,
+        );
+        let mut built = live(vec![edit("src/app.ts", NOW - 50 * MIN)], NOW - 50 * MIN);
+        built.session_alive = false;
+        let mut also = looping.clone();
+        also.calls.insert(0, edit("src/app.ts", NOW - 10 * MIN));
+        let s2 = s.clone();
+        let a = status::assess(&s2, &facts(vec![("audit", also), ("build", built)]), &th);
+        let audit = of(&a, "audit");
+        assert!(matches!(&audit.signals[0], Signal::Repeating { count: 3, .. }), "{:?}", audit.signals);
+        assert!(audit.signals.iter().any(|x| matches!(x, Signal::Overlap { task, .. } if task == "build")));
+        let looped = a.attention.iter().find(|x| x.text.contains("repeats a failing command")).unwrap();
+        assert_eq!((looped.severity, looped.basis), (Severity::NoProgress, Basis::Inference));
+        assert!(looped.text.contains("`npm test` failed 3 times in a row (exit code 1)"), "{}", looped.text);
+        let overlap: Vec<&status::Attention> =
+            a.attention.iter().filter(|x| x.text.contains("both changed")).collect();
+        assert_eq!(overlap.len(), 1, "named once per pair");
+        assert_eq!(overlap[0].basis, Basis::Inference);
+        let budget = a.attention.iter().find(|x| x.task.is_none()).unwrap();
+        assert_eq!(budget.text, "The token limit is 85% used: 8,500 of 10,000 tokens measured.");
+        // Ordered: no-progress before warnings.
+        let severities: Vec<Severity> = a.attention.iter().map(|x| x.severity).collect();
+        let mut sorted = severities.clone();
+        sorted.sort();
+        assert_eq!(severities, sorted);
+    }
+
+    #[test]
+    fn the_section_labels_every_line_stays_in_budget_and_never_invents_figures() {
+        let th = Thresholds::default();
+        let mut s = team();
+        working(&mut s, "build", "coder");
+        let mut f = facts(vec![(
+            "build",
+            live(
+                vec![
+                    cmd("cargo test", CallOutcome::Running, None, NOW - 25 * MIN),
+                    fail("cargo fmt --check", NOW - 30 * MIN),
+                ],
+                NOW - 25 * MIN,
+            ),
+        )]);
+        let mut codex = crate::usage::Totals::default();
+        codex.add(&crate::usage::Turn {
+            ended: crate::usage::Ended::Completed,
+            tokens: None,
+            cost_usd: None,
+            retry: false,
+        });
+        f.usage.insert("analyst".into(), codex);
+        let audit = s.tasks.iter_mut().find(|t| t.key == "audit").unwrap();
+        audit.state = TaskState::Reported;
+        audit.last_turn = Some(digest::TurnEnd::Reported);
+        let a = status::assess(&s, &f, &th);
+        let scope = s.tasks.iter().map(|t| t.key.clone()).collect();
+        let text = status::render(&a, &s, &scope, &f.usage);
+        assert!(text.contains("## Team status"), "{text}");
+        assert!(text.contains("Needs attention: nothing Switchyard can see."), "{text}");
+        assert!(text.contains("build running `cargo test` since"), "{text}");
+        assert!(text.contains("(2 commands in its last turn, 1 failed)"), "{text}");
+        let mut failed_edit = edit("src/x.rs", NOW - 40 * MIN);
+        failed_edit.outcome = CallOutcome::Failed;
+        let mut g = f.clone();
+        g.work.get_mut("build").unwrap().calls.push(failed_edit);
+        let all = s.tasks.iter().map(|t| t.key.clone()).collect();
+        let text = status::render(&status::assess(&s, &g, &th), &s, &all, &g.usage);
+        assert!(
+            text.contains("(2 commands in its last turn, 1 failed)"),
+            "a failed edit is not a failed command: {text}"
+        );
+        assert!(text.contains("audit reported — its claims are unverified until you check them"), "{text}");
+        assert!(
+            text.contains("analyst (codex): ")
+                && text.contains("tokens unavailable (1 turn(s) reported no counts)"),
+            "{text}"
+        );
+        assert!(text.contains("no turns recorded"), "the coder has no account yet: {text}");
+        assert!(!text.contains('%'), "no percentages without a limit: {text}");
+        assert!(text.len() <= status::STATUS_BUDGET + 64, "{}", text.len());
+        // A long section is cut and says so.
+        let mut big = team();
+        for i in 0..80 {
+            big.agents.push(specialist(&format!("m{i}"), "codex"));
+            big.tasks.push(work(&format!("t{i}"), &format!("m{i}"), &["build"]));
+        }
+        let a = status::assess(&big, &facts(vec![]), &th);
+        let scope = big.tasks.iter().map(|t| t.key.clone()).collect();
+        let text = status::render(&a, &big, &scope, &BTreeMap::new());
+        assert!(text.len() <= status::STATUS_BUDGET + 64, "{}", text.len());
+        assert!(text.contains("more line(s) omitted for length"), "{text}");
+    }
+}

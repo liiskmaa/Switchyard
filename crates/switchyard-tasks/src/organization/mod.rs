@@ -24,6 +24,7 @@ pub mod digest;
 mod directive;
 pub mod goal;
 mod render;
+pub mod status;
 
 use std::collections::{BTreeMap, BTreeSet};
 

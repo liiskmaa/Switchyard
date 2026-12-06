@@ -802,6 +802,7 @@ impl TaskService {
                 .collect();
             reports.files = write_briefing(&w.path, files).await;
         }
+        reports.team = self.team_status_section(&rec, &checkpoint.task).await;
         let prompt = org::render_supervisor(
             &state,
             &checkpoint,
@@ -1084,6 +1085,34 @@ impl TaskService {
     /// own records before every supervision turn: each task's last report
     /// (claims), the command ledger of that turn's session and Git. Nothing is
     /// stored twice, so they are the same after a restart.
+    /// The "Team status" section of a supervision prompt (ADR 0054): the team's
+    /// state as it is now (re-read, so it reflects every turn that ended), limited
+    /// to the supervisor's scope. `None` if Core's records cannot be read; the
+    /// turn goes ahead without it.
+    async fn team_status_section(&self, rec: &OrgRecord, scope_root: &str) -> Option<String> {
+        let svc = self.clone();
+        let task_id = rec.task_id;
+        let root = scope_root.to_owned();
+        let found = self
+            .storage
+            .call(move |c| {
+                let Some(rec) = org_store::find(c, task_id)? else { return Ok(None) };
+                let state = state_of(&rec)?;
+                let facts = svc.team_facts(c, task_id, &state, now_ms())?;
+                let a = org::status::assess(&state, &facts, &org::status::Thresholds::default());
+                let scope = org::scope_tasks(&state, &root).into_iter().collect();
+                Ok(Some(org::status::render(&a, &state, &scope, &facts.usage)))
+            })
+            .await;
+        match found {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(%task_id, error = %e, "could not assess the team for its supervisor");
+                None
+            }
+        }
+    }
+
     async fn reports(&self, rec: &OrgRecord, state: &OrgState, root: &str) -> org::digest::Reports {
         use org::digest::{CommandFact, OUTPUT_TAIL, ReportDigest, report_state};
         use switchyard_events::redact::redact_string;
@@ -1721,6 +1750,7 @@ impl TaskService {
     }
 
     pub async fn organization(&self, task_id: Uuid) -> Result<Option<OrganizationInfo>, ProtocolError> {
+        let svc = self.clone();
         let found = self
             .storage
             .call(move |c| {
@@ -1735,6 +1765,10 @@ impl TaskService {
                 info.usage.tokens = b.total.total_tokens;
                 info.usage.cost_usd = b.total.estimated_cost_usd.unwrap_or(0.0);
                 info.usage.breakdown = Some(b);
+                // ADR 0054: the team's picture, from the same facts the lead gets.
+                let facts = svc.team_facts(c, task_id, &state, now_ms())?;
+                info.team_status =
+                    Some(org::status::assess(&state, &facts, &org::status::Thresholds::default()));
                 Ok(Some((info, state)))
             })
             .await
@@ -1845,6 +1879,7 @@ fn info(
         goal: s.goal.as_ref().and_then(|g| serde_json::to_value(g).ok()),
         turns_since_progress: s.turns_since_progress,
         goal_keeper: None,
+        team_status: None,
         created_at_ms: rec.created_at_ms,
         updated_at_ms: rec.updated_at_ms,
     }

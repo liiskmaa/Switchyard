@@ -123,7 +123,10 @@ fn resumes(
     Ok((out, waiting_since))
 }
 
-fn oldest_pending_approval(c: &Connection, sessions: &[Uuid]) -> Result<Option<i64>, StorageError> {
+pub(super) fn oldest_pending_approval(
+    c: &Connection,
+    sessions: &[Uuid],
+) -> Result<Option<i64>, StorageError> {
     let mut oldest: Option<i64> = None;
     for s in sessions {
         for a in switchyard_storage::approvals::list(
@@ -204,6 +207,8 @@ impl TaskService {
             };
             // The open step: its assignment and session (a team's worker or its checking supervisor).
             let mut open_step = None;
+            // ADR 0054: what the open step's turn runs now and whether it loops.
+            let mut progress: super::status::StepProgress = (None, None);
             let mut open_assignment = None;
             let mut open_session = None;
             let mut sessions_of_task: Vec<Uuid> = Vec::new();
@@ -213,6 +218,7 @@ impl TaskService {
             {
                 open_assignment = Some(a.id);
                 open_session = a.session_id;
+                progress = self.step_progress(c, &a, now)?;
                 let last = match a.session_id {
                     Some(s) => Some(switchyard_storage::sessions::get(c, s)?.last_activity_at_ms),
                     None => None,
@@ -259,6 +265,8 @@ impl TaskService {
                         session_alive: alive,
                         since_ms: since,
                         last_activity_ms: last,
+                        running_command: progress.0.clone(),
+                        repeating: progress.1.clone(),
                     }),
                     oldest_approval_ms: oldest_pending_approval(c, &sessions_of_task)?,
                     resumes,

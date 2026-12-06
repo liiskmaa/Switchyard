@@ -862,6 +862,11 @@ pub struct OrganizationInfo {
     /// now, when next. `None` from a Core that predates it.
     #[serde(default)]
     pub goal_keeper: Option<GoalKeeperInfo>,
+    /// The team's supervisory picture (ADR 0054): each task's work state and
+    /// signals, and what needs attention, each with its basis (fact, claim,
+    /// inference). Rebuilt from Core's records on every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_status: Option<switchyard_tasks::organization::status::Assessment>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

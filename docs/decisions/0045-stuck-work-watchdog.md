@@ -21,7 +21,10 @@ for an hour. The operator asked for one place that notices and deals with it.
      to the project's team settings. Since 2026-12-02 a spent supervision-turn budget no longer
      bounces: Resume grants a fresh batch (`OrgState::supervision_turns_granted`);
    - `orphaned_step`: an open step whose session is gone for over a minute;
-   - `silent_agent`: no agent activity for 20 minutes while working;
+   - `silent_agent`: no agent activity for 20 minutes while working (since ADR 0054: with no
+     command running and no approval pending; a command running over 2 hours is `long_command`,
+     the same failing command repeated with nothing changed is `repeating_command`, neither with a
+     remedy);
    - `approval_waiting` (10 minutes) and `question_waiting` (30 minutes).
 2. **Core looks every 30 s** (`tasks/watchdog.rs`), keeps the current findings in memory
    (`watchdog.list`), and journals every change (`task.stuck_changed`, with what it did).

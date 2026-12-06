@@ -19,6 +19,7 @@ mod goal;
 mod organization;
 mod reactor;
 mod setbacks;
+mod status;
 mod supervisor;
 mod tests;
 mod usage;
