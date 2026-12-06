@@ -1880,7 +1880,8 @@ fn info(
         tasks: s
             .tasks
             .iter()
-            .map(|t| OrgTaskInfo {
+            .map(|t| (t, org::intervene::user_options(s, &t.key)))
+            .map(|(t, (actions, reassign_to))| OrgTaskInfo {
                 key: t.key.clone(),
                 task_id: t.task_id,
                 title: t.title.clone(),
@@ -1896,6 +1897,9 @@ fn info(
                 summary: t.summary.clone(),
                 created_by: t.created_by.clone(),
                 report_state: org::digest::report_state(s, &t.key).code().into(),
+                retries: t.retries,
+                actions,
+                reassign_to,
             })
             .collect(),
         activity,

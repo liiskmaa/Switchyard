@@ -334,6 +334,46 @@ fn precondition(state: &OrgState, kind: Kind, task: &str, to: Option<&str>) -> R
     }
 }
 
+/// One action the user could ask for on a task, and why Core would refuse it
+/// now (`None`: it would be carried out). Shown by the member table (S6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserOption {
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// What the user can ask for on `task` now: each kind with the reason the
+/// same [`precondition`] that guards [`request`] would give, and the members
+/// a reassignment may name. Never a promise: Core checks again when asked.
+pub fn user_options(state: &OrgState, task: &str) -> (Vec<UserOption>, Vec<String>) {
+    let refused = |kind, to| precondition(state, kind, task, to).err();
+    let to: Vec<String> = state
+        .agents
+        .iter()
+        .filter(|a| precondition(state, Kind::Reassign, task, Some(&a.key)).is_ok())
+        .map(|a| a.key.clone())
+        .collect();
+    // With no possible owner: the reason another specialist gives (the task is
+    // being worked on, already final, …), else that there is none.
+    let owner = state.task(task).map(|t| t.owner.as_str());
+    let reassign = to.is_empty().then(|| {
+        state
+            .agents
+            .iter()
+            .find(|a| a.kind == AgentKind::Specialist && Some(a.key.as_str()) != owner)
+            .and_then(|a| precondition(state, Kind::Reassign, task, Some(&a.key)).err())
+            .unwrap_or_else(|| "no other specialist in the team can take it".into())
+    });
+    let options = vec![
+        UserOption { kind: Kind::Interrupt, refused: refused(Kind::Interrupt, None) },
+        UserOption { kind: Kind::Retry, refused: refused(Kind::Retry, None) },
+        UserOption { kind: Kind::Cancel, refused: refused(Kind::Cancel, None) },
+        UserOption { kind: Kind::Reassign, refused: reassign },
+    ];
+    (options, to)
+}
+
 fn title_of_task(state: &OrgState, key: &str) -> String {
     state.task(key).map_or_else(|| key.to_owned(), |t| t.title.clone())
 }

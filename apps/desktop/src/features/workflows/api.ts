@@ -33,6 +33,46 @@ const ORG_EVENTS = [
   "organization.escalated",
   "organization.status_changed",
 ];
+/** Event types of the team's activity stream (S6). */
+export const ACTIVITY_EVENTS = [
+  ...ORG_EVENTS,
+  "organization.agent_added",
+  "organization.observed",
+  "organization.intervention",
+  "organization.goal_checked",
+  "organization.scope_proposed",
+  "organization.directive_rejected",
+  "task.stuck_changed",
+  "task.diagnosed",
+];
+const ACTIVITY_PAGE = 500;
+/** Entries kept: older ones are dropped and the stream says so. */
+const ACTIVITY_KEEP = 2_000;
+/** Pages read per load, so a very long team cannot keep the query busy. */
+const ACTIVITY_PAGES = 20;
+/**
+ * The team's activity, oldest first, read in pages through `events.list` (S6). `complete` is false
+ * when older entries were dropped or not read: the newest `ACTIVITY_KEEP` are kept.
+ */
+export async function organizationActivity(taskId: string): Promise<{ events: EventEnvelope[]; complete: boolean }> {
+  let events: EventEnvelope[] = [];
+  let dropped = false;
+  let after = 0;
+  for (let page = 0; page < ACTIVITY_PAGES; page++) {
+    const batch = (
+      await coreRequest("events.list", { task_id: taskId, after_seq: after, limit: ACTIVITY_PAGE, event_types: ACTIVITY_EVENTS })
+    ).events;
+    events = events.concat(batch);
+    if (events.length > ACTIVITY_KEEP) {
+      events = events.slice(-ACTIVITY_KEEP);
+      dropped = true;
+    }
+    const last = batch[batch.length - 1];
+    if (batch.length < ACTIVITY_PAGE || !last) return { events, complete: !dropped };
+    after = last.seq;
+  }
+  return { events, complete: false };
+}
 export const listStuck = async () => (await coreRequest("watchdog.list", {})).items;
 export const isStuckEvent = (e: EventEnvelope): boolean => e.event_type === "task.stuck_changed";
 export const getDiagnosis = (taskId: string) => coreRequest("diagnosis.get", { task_id: taskId });

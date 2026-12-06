@@ -7,7 +7,7 @@ Adjustments from the approval (they override the text below where it differs):
 
 - **Phase 1 is S2 → S1 → S3.** The redaction boundary comes first: no stored command output or
   agent finding is shown in more places before it exists (ADR 0051). ADR numbers move with the
-  order: S2 = 0051, S1 = 0052, S3 = 0053 (usage attribution and budgets), S4 = 0054, S5 = 0055.
+  order: S2 = 0051, S1 = 0052, S3 = 0053 (usage attribution and budgets), S4 = 0054, S5 = 0055, S6 = 0056.
 - **One session at a time** (`max_concurrent_sessions` = 1) is a deliberate *current* limitation,
   not a requirement. Separate worktrees per member could allow concurrency later.
 - **Stopping a command means interrupting the turn.** Process-tree termination is deferred.
@@ -210,7 +210,7 @@ the confirmed failure from the real run and depends on nothing.
 | S3 | Token breakdown per member and subtask, measured/unavailable, team total fix | G8 | 0053 |
 | S4 | Progress signals + member status projection; watchdog reads it; lead's "Team status" section (**done**, under review; the interrupting checkpoint for a severe signal moved to S5 as an intervention) | G5, G6, G7 | [0054](../decisions/0054-supervisory-intelligence.md) |
 | S5 | Interventions: interrupt the running turn (automatic only for a repeating failing command; proposed for a stall or a long command), retry (lead proposes, user approves), the user's cancel and reassign; each journaled with its status (**done**, under review; status request, ask member and priority deferred) | G9 | [0055](../decisions/0055-supervised-intervention.md) |
-| S6 | Mission Control UI: mission strip, member table, agent drawer, team activity stream | — | — |
+| S6 | Mission Control UI: mission strip, member table, agent drawer, team activity stream (**done**, under review; the activity stream uses `events.list`, `organizations.activity` deferred) | — | [0056](../decisions/0056-mission-control.md) |
 | S7 | Gemini lead coverage + final real multi-agent acceptance mission | G10 | — |
 
 ## 5. Acceptance criteria (per slice; each verified by an executed test)

@@ -8,7 +8,6 @@ import { useCoreQuery } from "../../stores/useCoreQuery";
 import type {
   OrgAgentInfo,
   OrgContextEntry,
-  OrgReportState,
   OrganizationInfo,
   OrgTaskInfo,
   OrgTaskState,
@@ -21,22 +20,10 @@ import { TeamFlow } from "./TeamFlow";
 import { TeamUsage } from "./TeamUsage";
 import { tokensText } from "./usage";
 import { LiveActivity } from "./LiveActivity";
+import { MissionControl } from "./MissionControl";
+import { CONTEXT_LABEL as STATUS_LABEL, REPORT_STATE } from "./mission";
 import { type Team, YOU, buildTeam } from "./team";
 import { type BoardItem, type BoardLane, WorkBoard, openTask, providerModel } from "./WorkBoard";
-
-/** How a member's last turn on a task ended (ADR 0052). */
-const REPORT_STATE: Record<Exclude<OrgReportState, "not_started">, string> = {
-  working: "Working",
-  reported: "Reported",
-  incomplete: "Incomplete report",
-  waiting: "Waiting for an answer",
-  blocked: "Blocked",
-  unusable: "Report block could not be used",
-  no_report: "Finished without a structured report",
-  failed_before_report: "Failed before reporting",
-  interrupted: "Interrupted by Switchyard",
-  cancelled: "Cancelled",
-};
 
 type Tone = "ok" | "warn" | "error" | "accent" | "neutral";
 
@@ -61,13 +48,6 @@ const WORK_LABEL: Record<OrgTaskInfo["work"], string> = {
   review: "Review",
 };
 
-const STATUS_LABEL: Record<OrgContextEntry["status"], string> = {
-  verified: "Verified",
-  claim: "Claim",
-  proposal: "Proposal",
-  decided: "Decided",
-  superseded: "Replaced",
-};
 
 const STATUS_TONE: Record<OrgContextEntry["status"], Tone> = {
   verified: "ok",
@@ -290,6 +270,8 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
     refreshOn: isOrganizationEvent,
   });
   const [busy, setBusy] = useState(false);
+  // A member-table intervention on its way: the panel's other controls wait for it too.
+  const [sending, setSending] = useState(false);
   const [error, setError] = useState<CoreRequestError | null>(null);
   const o = org.data;
   if (!o) return org.error ? <ErrorNotice title="Cannot load the team" message={org.error.message} code={org.error.code} /> : null;
@@ -324,16 +306,16 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
         live ? (
           <span className="org-actions">
             {o.status === "running" ? (
-              <Button variant="ghost" disabled={busy} onClick={() => act(() => pauseWorkflow(taskId))}>
+              <Button variant="ghost" disabled={busy || sending} onClick={() => act(() => pauseWorkflow(taskId))}>
                 Pause
               </Button>
             ) : null}
             {o.status === "paused" ? (
-              <Button disabled={busy} onClick={() => act(() => resumeWorkflow(taskId))}>
+              <Button disabled={busy || sending} onClick={() => act(() => resumeWorkflow(taskId))}>
                 Resume
               </Button>
             ) : null}
-            <Button variant="ghost" disabled={busy} onClick={() => act(() => cancelWorkflow(taskId))}>
+            <Button variant="ghost" disabled={busy || sending} onClick={() => act(() => cancelWorkflow(taskId))}>
               Stop the team
             </Button>
           </span>
@@ -345,13 +327,25 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
         events={events.data ?? []}
         now={detail.workflow?.status === "delivered" ? "Delivered: the approved work is merged." : nowText(o)}
       />
+      <InterventionsCard o={o} busy={busy || sending} act={act} />
+      {error ? <ErrorNotice title="Not done" message={error.message} code={error.code} /> : null}
+      <MissionControl
+        o={o}
+        busy={busy}
+        onSending={setSending}
+        onChanged={() => {
+          org.refresh();
+          onChanged();
+        }}
+      />
       {live ? <LiveActivity workspaceId={o.workspace_id} /> : null}
       <GoalPanel o={o} />
-      <InterventionsCard o={o} busy={busy} act={act} />
       {o.final_summary ? <p className="small">{o.final_summary}</p> : null}
-      {error ? <ErrorNotice title="Not done" message={error.message} code={error.code} /> : null}
 
-      <WorkBoard lanes={orgLanes(o, buildTeam(o, events.data ?? [], Date.now()), detail.task.project_id)} />
+      <details className="small workflow-tech">
+        <summary>Work by role</summary>
+        <WorkBoard lanes={orgLanes(o, buildTeam(o, events.data ?? [], Date.now()), detail.task.project_id)} />
+      </details>
 
       <details className="small workflow-tech">
         <summary>Reporting lines and the whole plan</summary>

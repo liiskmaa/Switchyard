@@ -106,6 +106,11 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   failing command is interrupted automatically; a stall or long command is proposed; a supervisor only proposes a
   retry; the user's request is the authorization. Never let an agent's request authorize, never interrupt for
   duration alone, never delete, approve or change permissions from an intervention.
+- Mission Control (ADR 0056): the team panel's strip, member table, agent drawer and activity stream
+  (`apps/desktop/src/features/workflows/MissionControl.tsx`, pure `mission.ts`, the one-request-at-a-time reducer
+  `action.ts`). Which interventions are possible comes from Core (`OrgTaskInfo.actions`/`reassign_to`, pure
+  `intervene::user_options` over the request's own `precondition`); never repeat Core's rules in React, and show a
+  result only from Core's answer.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.

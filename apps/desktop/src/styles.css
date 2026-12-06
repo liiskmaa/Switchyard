@@ -940,3 +940,54 @@ details.advanced > summary { cursor: pointer; color: var(--muted); font-size: 13
 .start-choice { border: 0; padding: 0; margin: 8px 0; display: grid; gap: 4px; }
 .ws-open { display: grid; gap: 6px; margin: 8px 0; }
 .ws-open select.input { width: auto; }
+
+/* Mission Control (S6): the team's mission strip, member table, drawer and activity stream. */
+.mission { display: flex; flex-direction: column; gap: 10px; margin: 10px 0; }
+.mission-strip { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-raised); }
+.mission-strip > div { min-width: 0; }
+.mission-strip dt { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.mission-strip dd { margin: 2px 0 0; font-size: 12px; color: var(--text-strong); font-variant-numeric: tabular-nums; }
+.mission-objective { flex: 1 1 220px; }
+.mission-objective dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mission-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.mission-table th, .mission-table td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.mission-table thead th { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.mission-table tbody th { font-weight: 500; }
+.mission-row.open { background: var(--panel-raised); }
+.mission-row.stalled > th, .mission-row.blocked > th { box-shadow: inset 2px 0 0 var(--error); }
+.mission-row.working > th { box-shadow: inset 2px 0 0 var(--accent); }
+.mission-member { font-size: 12px; color: var(--text-strong); text-align: left; }
+.mission-sub { display: block; }
+.mission-reason { display: block; margin-top: 2px; max-width: 32ch; }
+.mission-signals { margin: 4px 0 0; padding-left: 14px; color: var(--warn); }
+.mission-command { display: inline-block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; font-family: var(--mono); font-size: 11px; }
+.mission-actions { white-space: nowrap; }
+.mission-action-box { display: flex; flex-direction: column; gap: 6px; white-space: normal; }
+.mission-refused { margin: 0; padding-left: 14px; }
+.mission-confirm { border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: 8px; display: flex; flex-direction: column; gap: 6px; max-width: 60ch; background: var(--panel); }
+.mission-confirm:focus { outline: 1px solid var(--focus); }
+.mission-field { display: flex; flex-direction: column; gap: 3px; }
+.mission-field select.input { width: auto; }
+.mission-stale { color: var(--warn); margin: 0; }
+.mission-result { margin: 0; max-width: 60ch; }
+.mission-record, .mission-event-text, .mission-reason { overflow-wrap: anywhere; }
+.mission-drawer { min-width: 0; border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 10px 12px; background: var(--panel); }
+.mission-drawer-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.mission-drawer-head h3 { margin: 0; }
+.mission-drawer-head .btn { margin-left: auto; }
+.mission-drawer-head h3:focus { outline: none; }
+.mission-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+.mission-tab { border: 1px solid var(--border); background: none; color: var(--muted); border-radius: var(--radius-sm); padding: 2px 8px; font-size: 12px; cursor: pointer; }
+.mission-tab.current { color: var(--text-strong); border-color: var(--accent); }
+.mission-h { margin: 12px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.mission-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
+.mission-claim-title { margin: 6px 0 2px; }
+.mission-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin-bottom: 6px; }
+.mission-filters label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
+.mission-filters select.input { width: auto; }
+.mission-events { list-style: none; margin: 0; padding: 0; }
+.mission-event { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; border-bottom: 1px solid var(--border); }
+.mission-event time { color: var(--faint); font-variant-numeric: tabular-nums; }
+.mission-event-text { flex: 1; min-width: 0; }
+.mission-event.problem .mission-event-text { color: var(--text-strong); }
+.mission .btn:focus-visible, .mission .link:focus-visible, .mission-tab:focus-visible, .mission-member:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }

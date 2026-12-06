@@ -1821,6 +1821,15 @@ async fn the_users_interrupt_reassign_and_cancel_keep_history_and_leave_nothing_
     })
     .await;
     let audit_id = o.tasks.iter().find(|t| t.key == "audit").unwrap().task_id.unwrap();
+    // S6: `organizations.get` offers what a request would do: only the interrupt while it works.
+    let offered = |o: &OrganizationInfo| -> Vec<(Kind, bool)> {
+        let t = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+        t.actions.iter().map(|a| (a.kind, a.refused.is_none())).collect()
+    };
+    assert_eq!(
+        offered(&o),
+        vec![(Kind::Interrupt, true), (Kind::Retry, false), (Kind::Cancel, false), (Kind::Reassign, false)]
+    );
     let call = |kind: Kind, to: Option<&str>| {
         f.client.call::<OrganizationsIntervene>(OrganizationsInterveneParams {
             task_id: task,
@@ -1837,6 +1846,12 @@ async fn the_users_interrupt_reassign_and_cancel_keep_history_and_leave_nothing_
     let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
     assert_eq!(interventions(&o).len(), 1, "{:?}", interventions(&o));
     assert_eq!(interventions(&o)[0].status, Status::Executed);
+    // The turn ended: retry, cancel and a reassignment to the backup are offered, and work.
+    assert_eq!(
+        offered(&o),
+        vec![(Kind::Interrupt, false), (Kind::Retry, true), (Kind::Cancel, true), (Kind::Reassign, true)]
+    );
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().reassign_to, vec!["backup".to_owned()]);
 
     let o = call(Kind::Reassign, Some("backup")).await.unwrap().organization.unwrap();
     let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();

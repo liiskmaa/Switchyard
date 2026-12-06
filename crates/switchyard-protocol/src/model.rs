@@ -785,6 +785,17 @@ pub struct OrgTaskInfo {
     /// `interrupted`, `cancelled`.
     #[serde(default)]
     pub report_state: String,
+    /// Approved retries so far (ADR 0055, at most `MAX_RETRIES_PER_TASK`).
+    #[serde(default)]
+    pub retries: u32,
+    /// What the user can ask for on it now (S6): each intervention kind with
+    /// the reason Core would refuse it. Computed by the same check as
+    /// `organizations.intervene`; Core checks again when asked.
+    #[serde(default)]
+    pub actions: Vec<switchyard_tasks::organization::intervene::UserOption>,
+    /// The members a reassignment may name now.
+    #[serde(default)]
+    pub reassign_to: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

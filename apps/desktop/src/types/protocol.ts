@@ -756,6 +756,18 @@ export interface OrgTaskInfo {
   created_by: string;
   /** How the member's work stands (ADR 0052). */
   report_state: OrgReportState;
+  /** Approved retries so far (ADR 0055); absent from an older Core. */
+  retries?: number;
+  /** S6: what the user can ask for on it now, each with the reason Core would refuse it. */
+  actions?: InterventionOption[];
+  /** S6: the members a reassignment may name now. */
+  reassign_to?: string[];
+}
+
+/** S6: one intervention the user could ask for; `refused` is Core's reason it would not be carried out now. */
+export interface InterventionOption {
+  kind: InterventionKind;
+  refused?: string;
 }
 
 export type OrgReportState =

@@ -2029,6 +2029,53 @@ mod interventions {
         assert!(d.context.iter().any(|c| c.source == "user" && c.text.contains("cancelled")));
     }
 
+    /// S6: the member table's options are exactly what `request` would do now.
+    #[test]
+    fn the_users_options_match_what_a_request_would_do() {
+        use crate::organization::intervene::user_options;
+        let refused = |s: &OrgState, k: Kind| -> Option<String> {
+            user_options(s, "greet").0.into_iter().find(|o| o.kind == k).unwrap().refused
+        };
+        // Working: only interrupt; the others say why.
+        let s = supervise(&started(), LEAD, TWO).state;
+        assert_eq!(refused(&s, Kind::Interrupt), None);
+        for k in [Kind::Retry, Kind::Cancel, Kind::Reassign] {
+            assert!(refused(&s, k).unwrap().contains("being worked on"), "{k:?}");
+            assert!(decide(&s, &req(k, Requester::User, None)).is_err() || k == Kind::Reassign);
+        }
+        assert!(user_options(&s, "greet").1.is_empty());
+        // Being interrupted: not twice.
+        let d = decide(&s, &req(Kind::Interrupt, Requester::User, None)).unwrap();
+        assert!(refused(&d.state, Kind::Interrupt).unwrap().contains("already being interrupted"));
+        // The turn ended and the lead asks the user: retry, cancel, reassign to the backup only.
+        let s = interrupted(&d.state).state;
+        let s =
+            supervise(&s, LEAD, r#"{"summary": "Asking", "escalate": {"to": "user", "question": "Next?"}}"#)
+                .state;
+        assert!(refused(&s, Kind::Interrupt).unwrap().contains("no running turn"));
+        let (options, to) = user_options(&s, "greet");
+        assert_eq!(to, vec!["backup".to_owned()]);
+        let ok: Vec<Kind> = options.iter().filter(|o| o.refused.is_none()).map(|o| o.kind).collect();
+        let state = s.task("greet").unwrap().state;
+        for k in [Kind::Retry, Kind::Cancel] {
+            assert_eq!(
+                ok.contains(&k),
+                decide(&s, &req(k, Requester::User, None)).is_ok(),
+                "{k:?} in state {state:?}"
+            );
+        }
+        // Cancelled: nothing is offered, each with the reason.
+        let s = decide(&s, &req(Kind::Cancel, Requester::User, None)).unwrap().state;
+        let (options, to) = user_options(&s, "greet");
+        assert!(to.is_empty());
+        assert!(
+            options.iter().all(|o| o.refused.as_deref().is_some_and(|r| r.contains("cancelled"))),
+            "{options:?}"
+        );
+        // The objective itself is never offered.
+        assert!(user_options(&s, "objective").0.iter().all(|o| o.refused.is_some()));
+    }
+
     #[test]
     fn a_failed_interrupt_is_recorded_and_can_be_asked_again() {
         let s = supervise(&started(), LEAD, PLAN).state;
