@@ -102,6 +102,11 @@ npm run dev        # builds Core, opens the app; Core starts automatically
 
 Or build a normal Mac app once with `npm run build`; it lands at
 `target/release/bundle/macos/Switchyard.app` (not code-signed, so macOS may ask you to allow it).
+- Build with `CARGO_TARGET_DIR` unset.
+- For a build you give to someone else, follow the [release procedure](pilot/release-procedure.md).
+- An app opened from the Dock or Finder gets a minimal `PATH`, and the Core it starts keeps that
+  `PATH`. If agents or validation commands aren't found, start the app from Terminal:
+  `/path/to/Switchyard.app/Contents/MacOS/switchyard-desktop &`.
 
 ### Try it without touching your real data
 
@@ -118,13 +123,22 @@ If that path is long, also set `SWITCHYARD_SOCKET=/tmp/sy-try.sock` (socket path
 ### Check the AI programs were found
 
 Open **Agents** in the sidebar. It shows which programs were detected, their versions, the version
-Switchyard was verified against, and what each one supports. Verified versions: Claude Code 2.1.322
-(newer ones usually work), Codex 0.166.0 (other Codex versions are refused unless you opt in, see
-[§10](#10-every-configuration-option)).
+Switchyard was verified against, and what each one supports. Verified versions:
+- **Claude Code:** 2.1.322, re-verified with 2.1.337, which is the pilot version. The Agents page
+  shows 2.1.322 as the tested version. Newer versions usually work.
+- **Codex:** 0.166.0. Other Codex versions are refused unless you opt in; see
+  [§10](#10-every-configuration-option).
 
 ---
 
-### Gemini CLI (optional third agent)
+### Gemini CLI (experimental, not supported in the pilot)
+
+> **Not part of the supported configuration.**
+> - Switchyard was last verified with Gemini CLI 0.70.0. Current versions (0.71.1 and later) are
+>   refused unless you opt in, and they are unverified.
+> - Pilot users should not enable Gemini. See the [pilot guide](pilot/README.md#3-supported-providers).
+>
+> The steps below are for development and evaluation only.
 
 Gemini is good at reading a lot at once (very long context) and as an independent reviewer next to
 Claude and Codex. To use it:
@@ -317,8 +331,10 @@ agent at its next turn", never mid-turn), answer escalations, **Pause**, or **St
 Configure teams per project under **Projects → Agent teams** (limits and your skill estimates,
 see [§10](#10-every-configuration-option)).
 
-> Teams are new and so far proven only with scripted test agents. Real models may write poor plans.
-> Start with small objectives and keep an eye on it.
+> Teams are new. Complete team runs through to delivery are proven only with scripted test agents.
+> With real models, the hand-off from a member's report to its lead is verified (a real Claude lead
+> assessing a real Codex analyst). Real models may write poor plans. Start with small objectives
+> and keep an eye on it.
 
 **Keeping a team on the goal.** The lead's first plan is the agreed scope. If it later wants to
 add implementation work that doesn't finish or fix an agreed task, that work waits under **Needs you** ("The lead

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Status: milestone 7" src="https://img.shields.io/badge/status-milestone%207-orange">
+  <img alt="Status: pilot prepared" src="https://img.shields.io/badge/status-pilot%20prepared-orange">
   <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-lightgrey">
   <img alt="Rust 1.99" src="https://img.shields.io/badge/rust-1.99-b7410e">
   <img alt="Tauri 2" src="https://img.shields.io/badge/tauri-2-24c8db">
@@ -24,12 +24,21 @@ an agent and doesn't call model APIs. A long-running Rust process, **Switchyard 
 the agent processes, keeps a durable journal of everything they do, and puts you in control of
 every action that matters. The desktop app is a client: closing it never stops your agents.
 
+> **Pilot status.** A restricted pilot is prepared but not started. Its restrictions:
+> - Intel Macs only. Apple Silicon isn't verified yet.
+> - Supported agents are Claude Code (verified 2.1.337) and Codex (`codex-cli` 0.166.0). The Gemini
+>   adapter is experimental and not supported.
+> - The macOS app is not code-signed and is handed to pilot users directly.
+> - Use repositories without production secrets or confidential client data.
+>
+> See the [pilot guide](docs/pilot/README.md).
+
 ## What works today
 
 - **Native Claude Code sessions,** driven over Claude Code's streaming JSON protocol:
   - live output and tool activity;
   - interrupt, stop and resume;
-  - verified against `claude` 2.1.322.
+  - verified against `claude` 2.1.322, and re-verified with 2.1.337 (the current pilot version).
 - **Native Codex sessions,** driven through Codex's own app-server (JSON-RPC over stdio):
   - live output, commands and patches as tool activity, token usage;
   - interrupt, stop and resume of the same Codex thread;
@@ -101,6 +110,18 @@ every action that matters. The desktop app is a client: closing it never stops y
   - Nothing is pushed or deployed. Every step is journaled and recovers after a restart. See
     [Integrations](docs/architecture/integrations.md).
 
+- **Workflows and agent teams** (milestone 8):
+  - **Engineering workflow:** carries a task through reasoning, coding with tests, Switchyard's own
+    test run, a read-only review and delivery. It stops for you wherever a decision is needed.
+  - **Agent team:** a lead agent plans members, subtasks and scopes. Core checks every plan against
+    your limits; supervisors check members' work against Git.
+  - **Supervision:** a watchdog and an independent goal check report stalls and drift. Mission
+    Control shows who works on what and why, and lets you retry, cancel, reassign or interrupt a
+    member's work. Only actions Core allows are offered.
+  - Full team runs to delivery are verified with scripted test agents. With real models, a real
+    lead reviewing a real analyst's report is verified. See [Workflows](docs/architecture/workflows.md)
+    and [Organizations](docs/architecture/organizations.md).
+
 Not yet: pushing or remote delivery, OS-level sandboxing, Codex sub-agents (denied), and agents
 creating or assigning tasks themselves (they can only propose).
 See the [architecture overview](docs/architecture/overview.md).
@@ -163,6 +184,10 @@ SWITCHYARD_DATA_DIR=/tmp/sy-dev npm run dev
 
 A release bundle with Core embedded as a sidecar is built with `npm run build`; it produces
 `target/release/bundle/macos/Switchyard.app` (not code-signed).
+- Build with `CARGO_TARGET_DIR` unset: the sidecar step copies Core from `target/release`
+  regardless of that variable.
+- For builds you hand to anyone, follow the [release procedure](docs/pilot/release-procedure.md).
+  It builds from a clean export of one commit and records a manifest with the binaries' hashes.
 
 ## Development
 
@@ -226,6 +251,11 @@ docs/                        Architecture, ADRs, protocol specs
 ## Documentation
 
 - **[User guide (start here)](docs/user-guide.md)**: how to use Switchyard, every setting, every use case
+- **[Pilot guide](docs/pilot/README.md)**: the supported configuration, installation, limits and
+  feedback for pilot users
+  - [Release procedure](docs/pilot/release-procedure.md)
+  - [Prerequisites](docs/pilot/prerequisites.md)
+  - [30-day validation plan](docs/pilot/validation-plan.md)
 - [Architecture overview](docs/architecture/overview.md)
 - [Workspaces: lifecycle, isolation, cleanup](docs/architecture/workspaces.md)
 - [Approval policies](docs/architecture/policies.md)
@@ -242,17 +272,23 @@ docs/                        Architecture, ADRs, protocol specs
 
 This is early, milestone-based work. Milestone 1 built the foundation, milestone 2 added native
 Claude Code sessions, milestone 3 added workspace isolation, milestone 4 added approval policies,
-milestone 5 added native Codex sessions, milestone 6 added task orchestration across agents, and
-milestone 7 added change integration into the project's branches.
+milestone 5 added native Codex sessions, milestone 6 added task orchestration across agents,
+milestone 7 added change integration into the project's branches, and milestone 8 added workflows,
+agent teams and mission supervision (ADRs 0033–0056).
 
 What each kind of check covers:
 
 - **Automated tests** (`npm test`): Core, the IPC protocol, storage, the policy engine and
   workspaces, against real Git repositories and deterministic fake Claude and Codex CLIs that speak
   the recorded protocols. The fake CLIs never decide policy; Core does.
-- **Real CLI tests** (opt-in, use model quota): sessions, two concurrent workspaces and policy decisions
-  against `claude` 2.1.322 and `codex-cli` 0.166.0, and a task investigated by Claude, implemented
-  by Codex and reviewed by Claude (`tests/real_tasks.rs`, needs both opt-ins).
+- **Real CLI tests** (opt-in, use model quota):
+  - sessions, two concurrent workspaces and policy decisions against `claude` 2.1.322 and
+    `codex-cli` 0.166.0;
+  - a task investigated by Claude, implemented by Codex and reviewed by Claude
+    (`tests/real_tasks.rs`, needs both opt-ins);
+  - before the pilot (2026-12-07), `real_claude` (`claude` 2.1.337), `real_codex` and
+    `real_reports` passed again (a real Claude lead assessing a real Codex analyst's report).
+  - Gemini's real test last passed on Gemini CLI 0.70.0.
 - **Browser end-to-end tests** (a development harness kept outside the repository): the real React
   UI against a real Core, through a stand-in for the Tauri bridge, with the fake CLIs.
 - **Native app** (macOS, bundled `Switchyard.app`): Core auto-launch and reuse, the native IPC
