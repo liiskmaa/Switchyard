@@ -826,6 +826,31 @@ export interface TeamAssessment {
   }[];
 }
 
+/** ADR 0055: an intervention on a member's work. */
+export type InterventionKind = "interrupt" | "retry" | "cancel" | "reassign";
+export type InterventionStatus = "awaiting_approval" | "approved" | "executed" | "rejected" | "failed" | "withdrawn";
+export interface Intervention {
+  id: number;
+  kind: InterventionKind;
+  /** The team task's key. */
+  task: string;
+  to?: string;
+  requested_by:
+    | { kind: "user" }
+    | { kind: "core"; signal: "repeating" | "stalled" | "long_command" }
+    | { kind: "supervisor"; agent: string };
+  reason: string;
+  evidence: string[];
+  /** What it does and keeps, shown before approval. */
+  consequences: string;
+  condition?: string;
+  status: InterventionStatus;
+  requested_ms: number;
+  decided_ms?: number;
+  decided_by?: string;
+  outcome?: string;
+}
+
 export interface OrganizationInfo {
   task_id: Uuid;
   workspace_id: Uuid;
@@ -862,6 +887,8 @@ export interface OrganizationInfo {
   goal_keeper?: GoalKeeperInfo | null;
   /** The team's supervisory picture (ADR 0054), rebuilt on every call. */
   team_status?: TeamAssessment | null;
+  /** ADR 0055: open interventions and the latest settled ones, oldest first. */
+  interventions?: Intervention[];
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -1479,6 +1506,14 @@ export interface IntegrationMethods {
   "workflows.cancel": { params: { task_id: Uuid; reason?: string }; result: { workflow: WorkflowInfo } };
   "workflows.request_correction": { params: { task_id: Uuid; note?: string }; result: { workflow: WorkflowInfo } };
   "organizations.get": { params: { task_id: Uuid }; result: { organization: OrganizationInfo | null } };
+  "organizations.intervene": {
+    params: { task_id: Uuid; kind: InterventionKind; key: string; to?: string; reason?: string };
+    result: { organization: OrganizationInfo | null };
+  };
+  "organizations.decide_intervention": {
+    params: { task_id: Uuid; id: number; approve: boolean };
+    result: { organization: OrganizationInfo | null };
+  };
   "organizations.decide_scope": {
     params: { task_id: Uuid; key: string; approve: boolean };
     result: { organization: OrganizationInfo | null };

@@ -22,6 +22,24 @@ pub(super) async fn decide_scope(
     Ok(OrganizationsGetResult { organization: state.tasks.decide_scope(p.task_id, p.key, p.approve).await? })
 }
 
+pub(super) async fn intervene(
+    state: &CoreState,
+    p: switchyard_protocol::methods::OrganizationsInterveneParams,
+) -> Result<OrganizationsGetResult, ProtocolError> {
+    Ok(OrganizationsGetResult {
+        organization: state.tasks.intervene(p.task_id, p.kind, p.key, p.to, p.reason).await?,
+    })
+}
+
+pub(super) async fn decide_intervention(
+    state: &CoreState,
+    p: switchyard_protocol::methods::OrganizationsDecideInterventionParams,
+) -> Result<OrganizationsGetResult, ProtocolError> {
+    Ok(OrganizationsGetResult {
+        organization: state.tasks.decide_intervention(p.task_id, p.id, p.approve).await?,
+    })
+}
+
 pub(super) async fn answer(
     state: &CoreState,
     p: OrganizationsAnswerParams,

@@ -338,6 +338,7 @@ pub fn render_supervisor(
  \"assessments\": [{{\"task\": \"key\", \"verdict\": \"accept|correct|reassign|cancel\", \"instructions\": \"...\", \"to\": \"agent key\", \"evidence\": \"...\"}}],\n\
  \"context\": [{{\"kind\": \"decision|finding|risk|progress\", \"text\": \"...\", \"status\": \"claim|proposal|decided\", \"supersedes\": 12}}],\n\
  \"escalate\": {{\"to\": \"supervisor|user\", \"question\": \"...\"}},\n\
+ \"interventions\": [{{\"kind\": \"retry\", \"task\": \"key\", \"reason\": \"...\", \"evidence\": \"...\"}}],\n\
  \"done\": false}}\n\
 ```\n\
 Work kinds: implementation, investigation, documentation, testing, review (owned by a specialist), and \
@@ -349,6 +350,10 @@ task must name in \"continues\" the agreed task it finishes or fixes; one that c
 it waits for the user's approval before anything starts (investigation, documentation, testing and review do not \
 need it). Do not grow the work beyond the objective's acceptance criteria. \
 When the objective's criteria are met, say \"done\": true. \
+To run a task in your scope once more past its correction limit, or on a provider Switchyard marked out, ask the \
+user with an intervention of kind \"retry\": it runs only if the user approves it. Switchyard interrupts a turn \
+that keeps failing the same command with nothing changed, and the user may interrupt, cancel or reassign work; \
+you review interrupted work like any report. \
 The directive does not grant permissions: every tool request still goes through Switchyard's policies, and \
 only the user approves delivery.",
         me = checkpoint.supervisor,

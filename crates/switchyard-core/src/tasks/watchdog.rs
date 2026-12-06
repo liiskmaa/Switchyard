@@ -328,8 +328,11 @@ impl TaskService {
             );
             let found = check(&g.snapshot, now, &self.watchdog_limits);
             let mut applied = None;
-            if let Some(Stuck { remedy, .. }) = &found {
-                applied = self.remedy(&g, remedy).await;
+            if let Some(stuck) = &found {
+                applied = self.remedy(&g, &stuck.remedy).await;
+                if applied.is_none() {
+                    applied = self.watchdog_intervene(&g, stuck, now).await;
+                }
             }
             let item = found.map(|s| StuckItem {
                 task_id: g.task_id,
@@ -445,6 +448,86 @@ impl TaskService {
                 }
             }
         }
+    }
+
+    /// A team member's turn that loops, stalls or runs a very long command
+    /// (ADR 0055): a loop is interrupted (the lead decides next); a stall or a
+    /// long command is only proposed to the user. Once per condition: the
+    /// organization records each one and ignores a repeat.
+    async fn watchdog_intervene(&self, g: &Gathered, stuck: &Stuck, now: i64) -> Option<String> {
+        use switchyard_tasks::organization::intervene::{Kind as IKind, Request, Requester, Signal};
+        use switchyard_tasks::watchdog::Code;
+        if g.snapshot.kind != Kind::Team {
+            return None;
+        }
+        let assignment = g.open_assignment?;
+        let step = g.snapshot.open_step.as_ref()?;
+        let minutes = |since: i64| (now - since).max(0) / 60_000;
+        let (signal, condition, evidence) = match stuck.code {
+            Code::RepeatingCommand => {
+                (Signal::Repeating, format!("repeating:{assignment}"), step.repeating.clone()?)
+            }
+            Code::LongCommand => {
+                let (command, since) = step.running_command.clone()?;
+                (
+                    Signal::LongCommand,
+                    format!("long_command:{assignment}:{since}"),
+                    format!(
+                        "`{command}` has run for {} min; whether it hangs is not known (fact: the command ledger)",
+                        minutes(since)
+                    ),
+                )
+            }
+            Code::SilentAgent => (
+                Signal::Stalled,
+                format!("silent:{assignment}:{}", stuck.since_ms),
+                format!(
+                    "no session activity for {} min, no command running and no approval pending (fact: the \
+                     session and the command ledger)",
+                    minutes(stuck.since_ms)
+                ),
+            ),
+            _ => return None,
+        };
+        let id = g.task_id;
+        let read = || async move {
+            self.storage.call(move |c| org_store::get(c, id)).await.ok().and_then(|rec| {
+                serde_json::from_value::<switchyard_tasks::organization::OrgState>(rec.state).ok()
+            })
+        };
+        let state = read().await?;
+        let switchyard_tasks::organization::Activity::Working { task, .. } = &state.activity else {
+            return None;
+        };
+        let recorded = state.interventions.iter().any(|i| i.condition.as_deref() == Some(condition.as_str()));
+        if !recorded {
+            let request = Request {
+                kind: IKind::Interrupt,
+                task: task.clone(),
+                to: None,
+                reason: stuck.title.clone(),
+                evidence: vec![evidence],
+                condition: Some(condition.clone()),
+                by: Requester::Core { signal },
+            };
+            let input = switchyard_tasks::organization::Input::Intervene { request, now_ms: now };
+            if let Err(err) = self.apply_org(g.task_id, input, None).await {
+                tracing::warn!(?err, task = %g.task_id, "watchdog could not record an intervention");
+                return None;
+            }
+        }
+        // Say only what the organization actually recorded.
+        let state = read().await?;
+        let i = state.interventions.iter().find(|i| i.condition.as_deref() == Some(condition.as_str()))?;
+        Some(match i.status.as_str() {
+            "awaiting_approval" => {
+                "Proposed interrupting the turn: approve or decline it in the team panel.".into()
+            }
+            "approved" | "executed" if signal == Signal::Repeating => {
+                "Interrupted the turn; the lead decides next.".into()
+            }
+            s => format!("Intervention {}: {}.", i.id, s.replace('_', " ")),
+        })
     }
 
     /// Stores the finding and journals a change (`task.stuck_changed`). A

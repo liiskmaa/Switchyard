@@ -16,6 +16,7 @@ import type {
 } from "../../types/protocol";
 import { cancelWorkflow, getOrganization, isOrganizationEvent, organizationEvents, pauseWorkflow, resumeWorkflow } from "./api";
 import { GoalPanel } from "./GoalPanel";
+import { InterventionsCard } from "./InterventionsCard";
 import { TeamFlow } from "./TeamFlow";
 import { TeamUsage } from "./TeamUsage";
 import { tokensText } from "./usage";
@@ -346,6 +347,7 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
       />
       {live ? <LiveActivity workspaceId={o.workspace_id} /> : null}
       <GoalPanel o={o} />
+      <InterventionsCard o={o} busy={busy} act={act} />
       {o.final_summary ? <p className="small">{o.final_summary}</p> : null}
       {error ? <ErrorNotice title="Not done" message={error.message} code={error.code} /> : null}
 

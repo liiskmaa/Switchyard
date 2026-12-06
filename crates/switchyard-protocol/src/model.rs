@@ -867,6 +867,10 @@ pub struct OrganizationInfo {
     /// inference). Rebuilt from Core's records on every call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_status: Option<switchyard_tasks::organization::status::Assessment>,
+    /// Interventions on members' work (ADR 0055): every open one and the
+    /// latest settled ones, oldest first.
+    #[serde(default)]
+    pub interventions: Vec<switchyard_tasks::organization::intervene::Intervention>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

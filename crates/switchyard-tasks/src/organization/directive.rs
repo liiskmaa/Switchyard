@@ -148,6 +148,20 @@ pub struct Escalation {
     pub question: String,
 }
 
+/// A supervisor's request for an intervention the user decides (ADR 0055):
+/// only `retry` (the rest are its own verdicts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterventionRequest {
+    pub kind: super::intervene::Kind,
+    pub task: String,
+    /// Why, in a sentence the user reads before deciding.
+    pub reason: String,
+    /// What the request rests on (Switchyard's facts, files read, …).
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
+
 /// A validated supervisor directive.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Directive {
@@ -162,6 +176,8 @@ pub struct Directive {
     pub context: Vec<ContextNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalate: Option<Escalation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interventions: Vec<InterventionRequest>,
     /// The supervisor's whole scope is finished (every subtask accepted or cancelled).
     #[serde(default)]
     pub done: bool,
@@ -193,7 +209,8 @@ pub enum DirectiveError {
     Invalid(String),
 }
 
-const KNOWN: &[&str] = &["summary", "agents", "tasks", "assessments", "context", "escalate", "done"];
+const KNOWN: &[&str] =
+    &["summary", "agents", "tasks", "assessments", "context", "escalate", "interventions", "done"];
 
 fn invalid(m: impl Into<String>) -> DirectiveError {
     DirectiveError::Invalid(m.into())
@@ -278,6 +295,7 @@ fn validate(d: &Directive) -> Result<(), DirectiveError> {
         ("tasks", d.tasks.len()),
         ("assessments", d.assessments.len()),
         ("context notes", d.context.len()),
+        ("interventions", d.interventions.len()),
     ] {
         if n > MAX_ITEMS {
             return Err(invalid(format!("more than {MAX_ITEMS} {what}")));
@@ -367,6 +385,15 @@ fn validate(d: &Directive) -> Result<(), DirectiveError> {
     }
     if let Some(e) = &d.escalate {
         text("escalation question", &e.question, MAX_TEXT)?;
+    }
+    for i in &d.interventions {
+        if !valid_key(&i.task) {
+            return Err(invalid("an intervention names no valid task"));
+        }
+        text("intervention reason", &i.reason, 2000)?;
+        if let Some(e) = &i.evidence {
+            text("intervention evidence", e, MAX_TEXT)?;
+        }
     }
     Ok(())
 }

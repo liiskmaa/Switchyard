@@ -1557,3 +1557,309 @@ async fn gemini_edits_between_failing_runs_are_not_a_loop() {
     assert!(audit.signals.is_empty(), "{audit:?}");
     assert_eq!((audit.commands, audit.failed_commands), (3, 3), "the two edits are file changes: {audit:?}");
 }
+
+// ADR 0055: supervised intervention.
+
+/// A fixture whose watchdog looks often, with short silence and long-command limits.
+async fn watched() -> Fixture {
+    fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.silent_ms = 60_000;
+        c.watchdog_limits.long_command_ms = 800;
+    })
+    .await
+}
+
+fn interventions(o: &OrganizationInfo) -> &[switchyard_tasks::organization::intervene::Intervention] {
+    &o.interventions
+}
+
+async fn intervention_events(f: &Fixture) -> Vec<(String, String)> {
+    events(f, "organization.intervention")
+        .await
+        .iter()
+        .map(|e| {
+            (
+                e["payload"]["kind"].as_str().unwrap().to_owned(),
+                e["payload"]["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// A member that keeps running the same failing command with nothing changed
+/// is interrupted once, by Switchyard's own bounded rule; the lead reviews the
+/// interrupted work. The tool request still waiting in that turn was asked
+/// through the policy and is never approved by the intervention.
+#[tokio::test]
+async fn a_member_repeating_a_failing_command_is_interrupted_once_and_the_lead_decides() {
+    use switchyard_tasks::organization::intervene::{Requester, Signal, Status};
+    let f = watched().await;
+    let bash = |c: &str| format!("tool:Bash|{}", json!({ "command": c }));
+    let turn =
+        json!({ "tools": [bash("fail 1"), bash("fail 1"), bash("fail 1"), HOLD], "report": audit_report() });
+    let (_, o, p) = one_analyst_on(&f, "claude_code", json!({ "investigate": [turn] })).await;
+    let i = interventions(&o);
+    assert_eq!(i.len(), 1, "{i:?}");
+    assert_eq!(i[0].requested_by, Requester::Core { signal: Signal::Repeating });
+    assert_eq!(i[0].status, Status::Executed, "{:?}", i[0]);
+    assert!(i[0].decided_by.as_deref().unwrap().contains("automatic"), "{:?}", i[0]);
+    assert!(i[0].evidence[0].contains("`fail 1` failed 3 times"), "{:?}", i[0].evidence);
+    assert_eq!(
+        intervention_events(&f).await,
+        vec![("interrupt".into(), "approved".into()), ("interrupt".into(), "executed".into())]
+    );
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().report_state, "interrupted");
+    assert!(p.contains("Switchyard interrupted Analyst's turn"), "the lead is told why:\n{p}");
+    // The held request asked (the policy was not bypassed) and was not approved.
+    let approvals = f
+        .client
+        .call::<switchyard_protocol::methods::ApprovalsList>(
+            switchyard_protocol::methods::ApprovalsListParams {
+                project_id: Some(f.project_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .approvals;
+    assert!(!approvals.is_empty(), "the held tool request asked");
+    assert!(
+        approvals.iter().all(|a| a.status != switchyard_agents::ApprovalStatus::Approved),
+        "{approvals:?}"
+    );
+}
+
+/// A team whose single analyst runs `tools` and reports; the lead then asks the user.
+async fn analyst_team(f: &Fixture, tools: Vec<String>) -> Uuid {
+    no_review_required(f).await;
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let analyst = json!({ "investigate": [{ "tools": tools, "report": audit_report() }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+              "provider": "claude_code" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit; change nothing. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "Assessed.", "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(f, format!("Audit. {}", script(&lead))).await;
+    start(f, task).await;
+    task
+}
+
+async fn decide_intervention(
+    f: &Fixture,
+    task: Uuid,
+    id: u32,
+    approve: bool,
+) -> Result<OrganizationInfo, String> {
+    f.client
+        .call::<switchyard_protocol::methods::OrganizationsDecideIntervention>(
+            switchyard_protocol::methods::OrganizationsDecideInterventionParams {
+                task_id: task,
+                id,
+                approve,
+            },
+        )
+        .await
+        .map(|r| r.organization.unwrap())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// A long command is never interrupted for its duration alone: Switchyard
+/// proposes it with the evidence and what would happen; only the user's
+/// approval interrupts the turn.
+#[tokio::test]
+async fn a_long_command_is_only_proposed_and_the_users_approval_interrupts_it() {
+    use switchyard_tasks::organization::intervene::{Requester, Signal, Status};
+    let f = watched().await;
+    let task = analyst_team(&f, vec![format!("tool:Bash|{}", json!({ "command": "sleep 3000" }))]).await;
+    let (o, _) = wait_org(&f, task, "the proposal", |o, _| !o.interventions.is_empty()).await;
+    let i = &interventions(&o)[0];
+    assert_eq!(
+        (i.status, i.requested_by.clone()),
+        (Status::AwaitingApproval, Requester::Core { signal: Signal::LongCommand })
+    );
+    assert!(i.evidence[0].contains("`sleep 3000` has run for"), "{:?}", i.evidence);
+    assert!(i.consequences.contains("stay in the workspace"), "{}", i.consequences);
+    assert!(o.tasks.iter().any(|t| t.key == "audit" && t.state == "working"), "nothing was interrupted yet");
+    let o = decide_intervention(&f, task, i.id, true).await.unwrap();
+    assert_eq!(interventions(&o)[0].status, Status::Approved);
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let i = &interventions(&o)[0];
+    assert_eq!((i.status, i.decided_by.as_deref()), (Status::Executed, Some("the user")), "{i:?}");
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().report_state, "interrupted");
+    // Deciding again the same way is the same decision; the opposite is refused.
+    assert!(decide_intervention(&f, task, i.id, true).await.is_ok());
+    assert!(decide_intervention(&f, task, i.id, false).await.unwrap_err().contains("already executed"));
+}
+
+/// The race: the member's command finishes and its turn reports while the
+/// proposal waits. The proposal is withdrawn and a late approval does nothing.
+#[tokio::test]
+async fn a_proposal_whose_turn_ends_first_is_withdrawn_and_a_late_approval_does_nothing() {
+    use switchyard_tasks::organization::intervene::Status;
+    let f = watched().await;
+    let task = analyst_team(&f, vec![format!("tool:Bash|{}", json!({ "command": "sleep 1500" }))]).await;
+    wait_org(&f, task, "the proposal", |o, _| !o.interventions.is_empty()).await;
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let i = &interventions(&o)[0];
+    assert_eq!(i.status, Status::Withdrawn, "{i:?}");
+    assert!(i.outcome.as_deref().unwrap().contains("before a decision"), "{i:?}");
+    assert_eq!(
+        o.tasks.iter().find(|t| t.key == "audit").unwrap().report_state,
+        "reported",
+        "the work stands"
+    );
+    let err = decide_intervention(&f, task, i.id, true).await.unwrap_err();
+    assert!(err.contains("already withdrawn"), "{err}");
+}
+
+/// The lead asks for a retry of failed work: it waits for the user, survives a
+/// Core restart, and runs only after the user approves it. The retried turn
+/// still asks for what the policy asks.
+#[tokio::test]
+async fn a_leads_retry_waits_for_the_user_across_a_restart_and_the_policy_still_asks() {
+    use switchyard_tasks::organization::intervene::{Requester, Status};
+    let mut f = fixture().await;
+    no_review_required(&f).await;
+    let analyst = json!({ "investigate": [
+        { "tools": [] }, { "tools": [] },
+        { "tools": [HOLD], "report": audit_report() },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+              "provider": "claude_code" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit; change nothing. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "The analyst failed twice; ask the user for one more attempt.",
+            "interventions": [{ "kind": "retry", "task": "audit", "reason": "both turns ended without a report",
+                "evidence": "Switchyard: two turns, no report block" }] })),
+        directive(json!({ "summary": "Assessed.", "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(&f, format!("Audit. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the retry proposal", |o, _| o.status == "waiting").await;
+    let i = &interventions(&o)[0];
+    assert_eq!(
+        (i.kind.as_str(), i.status, i.requested_by.clone()),
+        ("retry", Status::AwaitingApproval, Requester::Supervisor { agent: "lead".into() })
+    );
+    assert!(o.reason.as_deref().unwrap().contains("wait for your decision"), "{:?}", o.reason);
+    let turns_before = detail(&f, o.tasks.iter().find(|t| t.key == "audit").unwrap().task_id.unwrap())
+        .await
+        .assignments
+        .len();
+
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    let o = org(&f, task).await;
+    assert_eq!(interventions(&o)[0].status, Status::AwaitingApproval, "the proposal survives a restart");
+
+    let o = decide_intervention(&f, task, interventions(&o)[0].id, true).await.unwrap();
+    assert_eq!(interventions(&o)[0].status, Status::Executed);
+    assert_eq!(o.status, "running", "the team waited only for this decision: it continues");
+    let audit_id = o.tasks.iter().find(|t| t.key == "audit").unwrap().task_id.unwrap();
+    // The retried turn runs and its held tool request asks.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let pending = f
+            .client
+            .call::<switchyard_protocol::methods::ApprovalsList>(
+                switchyard_protocol::methods::ApprovalsListParams {
+                    project_id: Some(f.project_id),
+                    status: Some(switchyard_agents::ApprovalStatus::Pending),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .approvals;
+        if !pending.is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the retried turn never asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(detail(&f, audit_id).await.assignments.len(), turns_before + 1, "one more turn");
+}
+
+/// The user's own interventions: a cancel or reassign waits for the running
+/// turn (interrupt it first); a reassign keeps the task's history; a cancel
+/// leaves no active assignment.
+#[tokio::test]
+async fn the_users_interrupt_reassign_and_cancel_keep_history_and_leave_nothing_running() {
+    use switchyard_protocol::methods::{OrganizationsIntervene, OrganizationsInterveneParams};
+    use switchyard_tasks::organization::intervene::{Kind, Status};
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let analyst = json!({ "investigate": [{ "tools": [HOLD], "report": audit_report() }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "Two analysts", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+              "provider": "claude_code" },
+            { "key": "backup", "title": "Backup analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+              "provider": "claude_code" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit; change nothing. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "Interrupted; asking the user.", "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(&f, format!("Audit. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the analyst at work", |o, _| {
+        o.tasks.iter().any(|t| t.key == "audit" && t.state == "working")
+    })
+    .await;
+    let audit_id = o.tasks.iter().find(|t| t.key == "audit").unwrap().task_id.unwrap();
+    let call = |kind: Kind, to: Option<&str>| {
+        f.client.call::<OrganizationsIntervene>(OrganizationsInterveneParams {
+            task_id: task,
+            kind,
+            key: "audit".into(),
+            to: to.map(str::to_owned),
+            reason: Some("checking the controls".into()),
+        })
+    };
+    let err = call(Kind::Cancel, None).await.unwrap_err();
+    assert!(format!("{err:?}").contains("interrupt the turn first"), "{err:?}");
+    call(Kind::Interrupt, None).await.unwrap();
+    call(Kind::Interrupt, None).await.unwrap(); // a double click: one intervention
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    assert_eq!(interventions(&o).len(), 1, "{:?}", interventions(&o));
+    assert_eq!(interventions(&o)[0].status, Status::Executed);
+
+    let o = call(Kind::Reassign, Some("backup")).await.unwrap().organization.unwrap();
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+    assert_eq!((audit.owner.as_str(), audit.task_id), ("backup", Some(audit_id)));
+    let history = detail(&f, audit_id).await.assignments;
+    assert_eq!(history.len(), 1, "the interrupted turn stays in the task's history");
+
+    let o = call(Kind::Cancel, None).await.unwrap().organization.unwrap();
+    assert_eq!(o.tasks.iter().find(|t| t.key == "audit").unwrap().state, "cancelled");
+    let d = detail(&f, audit_id).await;
+    assert!(
+        d.assignments.iter().all(|a| a.status != switchyard_tasks::AssignmentStatus::Active),
+        "{:?}",
+        d.assignments
+    );
+    let kinds: Vec<(String, String)> = intervention_events(&f).await;
+    assert_eq!(
+        kinds,
+        vec![
+            ("interrupt".into(), "approved".into()),
+            ("interrupt".into(), "executed".into()),
+            ("reassign".into(), "executed".into()),
+            ("cancel".into(), "executed".into()),
+        ]
+    );
+}

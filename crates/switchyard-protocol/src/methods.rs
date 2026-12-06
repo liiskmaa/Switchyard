@@ -1339,6 +1339,45 @@ method!(
     OrganizationsGetResult
 );
 
+/// The user's own intervention on a member's work (ADR 0055): their request
+/// is the authorization. `kind`: interrupt|retry|cancel|reassign.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsInterveneParams {
+    pub task_id: Uuid,
+    pub kind: switchyard_tasks::organization::intervene::Kind,
+    /// The organization task's key.
+    pub key: String,
+    /// The new owner's agent key (`reassign`).
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+method!(
+    OrganizationsIntervene,
+    "organizations.intervene",
+    OrganizationsInterveneParams,
+    OrganizationsGetResult
+);
+
+/// The user's decision on a proposed intervention (ADR 0055).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsDecideInterventionParams {
+    pub task_id: Uuid,
+    pub id: u32,
+    pub approve: bool,
+}
+
+method!(
+    OrganizationsDecideIntervention,
+    "organizations.decide_intervention",
+    OrganizationsDecideInterventionParams,
+    OrganizationsGetResult
+);
+
 method!(OrganizationsSettings, "organizations.settings", ProjectIdParams, OrgSettingsInfo);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

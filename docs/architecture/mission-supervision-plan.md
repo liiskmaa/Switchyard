@@ -209,7 +209,7 @@ the confirmed failure from the real run and depends on nothing.
 | S2 | Command ledger + redaction, all three adapters + fakes (**done**, under review) | G3, G4 | [0051](../decisions/0051-redaction-and-command-ledger.md) |
 | S3 | Token breakdown per member and subtask, measured/unavailable, team total fix | G8 | 0053 |
 | S4 | Progress signals + member status projection; watchdog reads it; lead's "Team status" section (**done**, under review; the interrupting checkpoint for a severe signal moved to S5 as an intervention) | G5, G6, G7 | [0054](../decisions/0054-supervisory-intelligence.md) |
-| S5 | Interventions: status request, ask member, cancel, reassign, priority, instruct while running, interrupt the running command (= turn) | G9 | 0055 |
+| S5 | Interventions: interrupt the running turn (automatic only for a repeating failing command; proposed for a stall or a long command), retry (lead proposes, user approves), the user's cancel and reassign; each journaled with its status (**done**, under review; status request, ask member and priority deferred) | G9 | [0055](../decisions/0055-supervised-intervention.md) |
 | S6 | Mission Control UI: mission strip, member table, agent drawer, team activity stream | — | — |
 | S7 | Gemini lead coverage + final real multi-agent acceptance mission | G10 | — |
 

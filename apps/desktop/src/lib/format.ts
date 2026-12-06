@@ -335,6 +335,19 @@ export function describeEvent(event: EventEnvelope): string {
       };
       return `Goal check: ${label[v] ?? v}. ${str(p, "summary") ?? ""}`.trim();
     }
+    case "organization.intervention": {
+      const status: Record<string, string> = {
+        awaiting_approval: "proposed, waits for your approval",
+        approved: "approved",
+        executed: "carried out",
+        rejected: "declined",
+        failed: "failed",
+        withdrawn: "withdrawn",
+      };
+      const s = str(p, "status") ?? "";
+      const outcome = str(p, "outcome");
+      return `Intervention: ${str(p, "kind") ?? ""} ${str(p, "key") ?? ""} (${status[s] ?? s})${outcome ? `: ${outcome}` : ""}`;
+    }
     case "organization.scope_proposed":
       return `The lead proposes new work outside the agreed plan: ${str(p, "title") ?? ""} (waits for your approval)`;
     case "task.diagnosed": {

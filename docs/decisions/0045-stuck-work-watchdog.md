@@ -24,7 +24,8 @@ for an hour. The operator asked for one place that notices and deals with it.
    - `silent_agent`: no agent activity for 20 minutes while working (since ADR 0054: with no
      command running and no approval pending; a command running over 2 hours is `long_command`,
      the same failing command repeated with nothing changed is `repeating_command`, neither with a
-     remedy);
+     remedy; for a team, ADR 0055 interrupts a repeating command's turn and proposes interrupting a
+     long or silent one to the user);
    - `approval_waiting` (10 minutes) and `question_waiting` (30 minutes).
 2. **Core looks every 30 s** (`tasks/watchdog.rs`), keeps the current findings in memory
    (`watchdog.list`), and journals every change (`task.stuck_changed`, with what it did).

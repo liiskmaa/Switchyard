@@ -570,6 +570,23 @@ pub enum DomainEvent {
     /// The lead proposed work outside the agreed scope; it waits for the user (ADR 0046).
     #[serde(rename = "organization.scope_proposed")]
     OrganizationScopeProposed { key: String, title: String },
+    /// An intervention on a member's work was requested or changed status
+    /// (ADR 0055): `kind` interrupt|retry|cancel|reassign, `status`
+    /// awaiting_approval|approved|executed|rejected|failed|withdrawn,
+    /// `requested_by` user|core|agent:<key>.
+    #[serde(rename = "organization.intervention")]
+    OrganizationIntervention {
+        id: u32,
+        kind: String,
+        key: String,
+        status: String,
+        requested_by: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+    },
     #[serde(rename = "organization.escalated")]
     OrganizationEscalated { by: String, to: String, question: String },
     /// A supervisor's directive did not fit the organization or its limits; nothing changed.
@@ -683,6 +700,7 @@ impl DomainEvent {
             Self::OrganizationObserved { .. } => "organization.observed",
             Self::OrganizationEscalated { .. } => "organization.escalated",
             Self::OrganizationScopeProposed { .. } => "organization.scope_proposed",
+            Self::OrganizationIntervention { .. } => "organization.intervention",
             Self::OrganizationGoalChecked { .. } => "organization.goal_checked",
             Self::OrganizationDirectiveRejected { .. } => "organization.directive_rejected",
             Self::OrganizationContextAdded { .. } => "organization.context_added",
@@ -1008,6 +1026,16 @@ mod tests {
             DomainEvent::OrganizationObserved { key: "t".into(), text: "x".into(), interrupted: true },
             DomainEvent::OrganizationGoalChecked { verdict: "on_track".into(), summary: "s".into() },
             DomainEvent::OrganizationScopeProposed { key: "k".into(), title: "t".into() },
+            DomainEvent::OrganizationIntervention {
+                id: 1,
+                kind: "interrupt".into(),
+                key: "k".into(),
+                status: "approved".into(),
+                requested_by: "core".into(),
+                reason: "r".into(),
+                decided_by: Some("the user".into()),
+                outcome: None,
+            },
             DomainEvent::OrganizationEscalated { by: "lead".into(), to: "user".into(), question: "?".into() },
             DomainEvent::OrganizationDirectiveRejected { by: "lead".into(), error: "x".into() },
             DomainEvent::OrganizationContextAdded { from_seq: 1, to_seq: 3 },

@@ -50,6 +50,14 @@ export const getOrganization = async (taskId: string) =>
   (await coreRequest("organizations.get", { task_id: taskId })).organization;
 export const decideScope = (taskId: string, key: string, approve: boolean) =>
   coreRequest("organizations.decide_scope", { task_id: taskId, key, approve });
+export const intervene = (
+  taskId: string,
+  kind: import("../../types/protocol").InterventionKind,
+  key: string,
+  extra: { to?: string; reason?: string } = {},
+) => coreRequest("organizations.intervene", { task_id: taskId, kind, key, ...extra });
+export const decideIntervention = (taskId: string, id: number, approve: boolean) =>
+  coreRequest("organizations.decide_intervention", { task_id: taskId, id, approve });
 export const answerOrganization = (taskId: string, text: string) =>
   coreRequest("organizations.answer", { task_id: taskId, text });
 export const instructOrganization = (taskId: string, text: string) =>

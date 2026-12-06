@@ -39,6 +39,7 @@ fn objective() -> OrgTask {
         corrections: 0,
         attempts: 0,
         turns: 0,
+        retries: 0,
         late: false,
         instructions: vec![],
         current_instructions: vec![],
@@ -79,6 +80,8 @@ fn empty() -> OrgState {
         unavailable: Default::default(),
         resume_at_ms: None,
         auto_resumes: 0,
+        interventions: vec![],
+        intervention_seq: 0,
     }
 }
 
@@ -413,7 +416,7 @@ fn an_observation_interrupts_the_turn_once_and_the_supervisor_decides() {
         observation: Observation::OutsideScope { paths: vec!["README.md".into()] },
     };
     let d = decide(&s, &obs).unwrap();
-    assert_eq!(d.action, Action::Interrupt { task: "greet".into() });
+    assert_eq!(d.action, Action::Interrupt { task: "greet".into(), intervention: None });
     assert!(d.context.iter().any(|c| c.kind == ContextKind::Observation && c.text.contains("README.md")));
     assert_eq!(decide(&d.state, &obs).unwrap().action, Action::None, "interrupted once");
     let d = worked(
@@ -1699,5 +1702,381 @@ mod team_status {
         let text = status::render(&a, &big, &scope, &BTreeMap::new());
         assert!(text.len() <= status::STATUS_BUDGET + 64, "{}", text.len());
         assert!(text.contains("more line(s) omitted for length"), "{text}");
+    }
+}
+
+/// ADR 0055: supervised intervention.
+mod interventions {
+    use super::*;
+    use crate::organization::intervene::{Kind, Request, Requester, Signal, Status};
+
+    const TWO: &str = r#"{"summary": "Two implementers",
+      "agents": [{"key": "impl", "title": "Implementation specialist", "kind": "specialist",
+        "responsibility": "Implement the greeting", "scope": ["src"], "capabilities": ["coding"]},
+        {"key": "backup", "title": "Backup implementer", "kind": "specialist",
+        "responsibility": "Implement when asked", "scope": ["src"], "capabilities": ["coding"]}],
+      "tasks": [{"key": "greet", "title": "Implement the greeting", "work": "implementation", "owner": "impl",
+        "acceptance": ["Greets in Estonian"]}]}"#;
+
+    fn req(kind: Kind, by: Requester, condition: Option<&str>) -> Input {
+        Input::Intervene {
+            request: Request {
+                kind,
+                task: "greet".into(),
+                to: None,
+                reason: "the reason".into(),
+                evidence: vec!["`pytest` failed 3 times with exit code 1".into()],
+                condition: condition.map(str::to_owned),
+                by,
+            },
+            now_ms: T0 + 5,
+        }
+    }
+
+    fn core(signal: Signal) -> Requester {
+        Requester::Core { signal }
+    }
+
+    fn only(s: &OrgState) -> &intervene::Intervention {
+        assert_eq!(s.interventions.len(), 1, "{:?}", s.interventions);
+        &s.interventions[0]
+    }
+
+    fn interrupting(s: &OrgState) -> bool {
+        matches!(s.activity, Activity::Working { interrupting: true, .. })
+    }
+
+    fn interrupted(s: &OrgState) -> Decision {
+        worked(s, "greet", WorkerOutcome::Interrupted { reason: "interrupted".into() }, Evidence::default())
+    }
+
+    #[test]
+    fn a_repeating_failing_command_interrupts_once_by_itself_and_settles_when_the_turn_ends() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let input = req(Kind::Interrupt, core(Signal::Repeating), Some("repeating:a1"));
+        let d = decide(&s, &input).unwrap();
+        assert_eq!(d.action, Action::Interrupt { task: "greet".into(), intervention: Some(1) });
+        let i = only(&d.state);
+        assert_eq!(i.status, Status::Approved);
+        assert!(i.decided_by.as_deref().unwrap().contains("automatic"), "{i:?}");
+        assert!(i.consequences.contains("stay in the workspace"), "{}", i.consequences);
+        assert!(d.changes.contains(&Change::Intervention { id: 1 }));
+        assert!(interrupting(&d.state));
+        // The same condition again (the next watchdog pass): nothing new.
+        let again = decide(&d.state, &input).unwrap();
+        assert_eq!((again.action, again.state.interventions.len()), (Action::None, 1));
+        // The turn ends: executed, and the lead reviews the interrupted work with the reason.
+        let d = interrupted(&d.state);
+        let i = only(&d.state);
+        assert_eq!(i.status, Status::Executed);
+        assert!(i.outcome.as_deref().unwrap().contains("ended"), "{i:?}");
+        let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+        assert!(checkpoint.items.iter().any(
+            |c| matches!(c, CheckpointItem::Observed { text, .. } if text.contains("Switchyard interrupted"))
+        ));
+    }
+
+    #[test]
+    fn a_long_command_or_a_stall_is_only_proposed_and_the_user_decides() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        for signal in [Signal::LongCommand, Signal::Stalled] {
+            let d = decide(&s, &req(Kind::Interrupt, core(signal), Some("long:a1"))).unwrap();
+            assert_eq!(d.action, Action::None, "a long command is never interrupted for its duration alone");
+            assert_eq!(only(&d.state).status, Status::AwaitingApproval);
+            assert!(!interrupting(&d.state));
+            assert!(d.context.iter().any(|c| c.status == ContextStatus::Proposal));
+        }
+        let proposed =
+            decide(&s, &req(Kind::Interrupt, core(Signal::LongCommand), Some("long:a1"))).unwrap().state;
+        // Approved: the turn is interrupted.
+        let d =
+            decide(&proposed, &Input::DecideIntervention { id: 1, approve: true, now_ms: T0 + 9 }).unwrap();
+        assert_eq!(d.action, Action::Interrupt { task: "greet".into(), intervention: Some(1) });
+        assert_eq!(only(&d.state).decided_by.as_deref(), Some("the user"));
+        // Approving twice is the same decision; declining it now is refused.
+        let twice =
+            decide(&d.state, &Input::DecideIntervention { id: 1, approve: true, now_ms: T0 + 10 }).unwrap();
+        assert_eq!(twice.action, Action::None);
+        assert!(
+            decide(&d.state, &Input::DecideIntervention { id: 1, approve: false, now_ms: T0 + 10 }).is_err()
+        );
+        // Declined: nothing happens, and the same condition is not proposed again.
+        let d =
+            decide(&proposed, &Input::DecideIntervention { id: 1, approve: false, now_ms: T0 + 9 }).unwrap();
+        assert_eq!((d.action.clone(), only(&d.state).status), (Action::None, Status::Rejected));
+        let again =
+            decide(&d.state, &req(Kind::Interrupt, core(Signal::LongCommand), Some("long:a1"))).unwrap();
+        assert_eq!(again.state.interventions.len(), 1);
+    }
+
+    #[test]
+    fn a_turn_that_ends_first_withdraws_the_proposal_and_a_late_approval_does_nothing() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s = decide(&s, &req(Kind::Interrupt, core(Signal::Stalled), Some("silent:a1"))).unwrap().state;
+        let d = worked(&s, "greet", delivered("done after all"), Evidence::default());
+        let i = only(&d.state);
+        assert_eq!(i.status, Status::Withdrawn);
+        assert!(i.outcome.as_deref().unwrap().contains("before a decision"), "{i:?}");
+        assert!(d.changes.contains(&Change::Intervention { id: 1 }));
+        let late = decide(&d.state, &Input::DecideIntervention { id: 1, approve: true, now_ms: T0 + 9 });
+        assert!(late.is_err(), "a withdrawn proposal cannot be approved");
+        // An approved interrupt whose turn ended before Core reached it is still settled.
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s = decide(&s, &req(Kind::Interrupt, Requester::User, None)).unwrap().state;
+        let d = worked(&s, "greet", delivered("finished first"), Evidence::default());
+        assert_eq!(only(&d.state).status, Status::Executed);
+        // The user's interrupt of a turn that is not running is refused with the reason.
+        let err = decide(&d.state, &req(Kind::Interrupt, Requester::User, None)).unwrap_err();
+        assert!(err.to_string().contains("no running turn"), "{err}");
+    }
+
+    #[test]
+    fn an_agents_request_is_never_an_authorization() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s =
+            worked(&s, "greet", WorkerOutcome::Failed { reason: "no report".into() }, Evidence::default())
+                .state;
+        let s =
+            worked(&s, "greet", WorkerOutcome::Failed { reason: "again".into() }, Evidence::default()).state;
+        assert_eq!(s.task("greet").unwrap().state, TaskState::Reported);
+        // The lead asks to cancel through an intervention: refused (it has its own verdict).
+        let d = supervise(
+            &s,
+            LEAD,
+            r#"{"summary": "s", "interventions": [{"kind": "cancel", "task": "greet", "reason": "r"}]}"#,
+        );
+        assert!(d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })), "{:?}", d.changes);
+        assert!(d.state.interventions.is_empty());
+        // A retry it asks for waits for the user; nothing runs.
+        let d = supervise(
+            &s,
+            LEAD,
+            r#"{"summary": "Try again", "interventions": [{"kind": "retry", "task": "greet",
+              "reason": "the API was down", "evidence": "two failed turns"}]}"#,
+        );
+        let i = only(&d.state);
+        assert_eq!(
+            (i.status, i.requested_by.clone()),
+            (Status::AwaitingApproval, Requester::Supervisor { agent: LEAD.into() })
+        );
+        assert_eq!(d.state.task("greet").unwrap().state, TaskState::Reported);
+        assert!(!matches!(d.action, Action::Work { .. }));
+        assert_eq!(d.state.status, OrgStatus::Waiting);
+        assert!(
+            d.state.reason.as_deref().unwrap().contains("wait for your decision"),
+            "{:?}",
+            d.state.reason
+        );
+        // Switchyard never cancels or retries by itself.
+        assert!(decide(&s, &req(Kind::Cancel, core(Signal::Repeating), None)).is_err());
+        assert!(decide(&s, &req(Kind::Retry, core(Signal::Stalled), None)).is_err());
+    }
+
+    #[test]
+    fn an_approved_retry_runs_the_task_once_more_and_is_bounded() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s =
+            worked(&s, "greet", WorkerOutcome::Failed { reason: "no report".into() }, Evidence::default())
+                .state;
+        let mut s =
+            worked(&s, "greet", WorkerOutcome::Failed { reason: "again".into() }, Evidence::default()).state;
+        s.unavailable.insert(
+            "claude_code".into(),
+            Outage { reason: "an outage".into(), since_ms: T0, until_ms: None },
+        );
+        let retry = r#"{"summary": "Try again", "interventions": [{"kind": "retry", "task": "greet",
+              "reason": "the API was down"}]}"#;
+        let failed_twice = s.clone();
+        let mut failed_twice_known = s.clone();
+        failed_twice_known.unavailable.clear();
+        let s = supervise(&s, LEAD, retry).state;
+        assert!(only(&s).consequences.contains("is out is cleared"), "{}", only(&s).consequences);
+        let d = decide(&s, &Input::DecideIntervention { id: 1, approve: true, now_ms: T0 + 9 }).unwrap();
+        let i = only(&d.state);
+        assert_eq!(i.status, Status::Executed);
+        assert!(i.outcome.as_deref().unwrap().contains("ready to run again"), "{i:?}");
+        assert!(d.state.unavailable.is_empty(), "the provider's out mark is lifted");
+        // The team waited only for this decision: it continues and runs the task.
+        assert_eq!(d.state.status, OrgStatus::Running);
+        assert!(d.changes.contains(&Change::Resumed));
+        let Action::Work { task, instructions, .. } = &d.action else { panic!("{:?}", d.action) };
+        assert_eq!(task, "greet");
+        assert!(instructions.iter().any(|i| i.contains("approved another attempt")), "{instructions:?}");
+        // At most MAX_RETRIES_PER_TASK per task.
+        let mut s = failed_twice;
+        s.task_mut("greet").unwrap().retries = intervene::MAX_RETRIES_PER_TASK;
+        let d = supervise(&s, LEAD, retry);
+        assert!(d.state.interventions.is_empty());
+        assert!(
+            !d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })),
+            "only the request is dropped"
+        );
+        assert!(
+            d.context.iter().any(|c| c.source == "core"
+                && c.text.contains("did not pass on")
+                && c.text.contains("the limit")),
+            "{:?}",
+            d.context
+        );
+        // A known reset time is not lifted by a retry (ADR 0049 still holds).
+        let mut s = failed_twice_known;
+        s.unavailable.insert(
+            "claude_code".into(),
+            Outage { reason: "a usage limit".into(), since_ms: T0, until_ms: Some(T0 + 3_600_000) },
+        );
+        let s = supervise(&s, LEAD, retry).state;
+        let d = decide(&s, &Input::DecideIntervention { id: 1, approve: true, now_ms: T0 + 9 }).unwrap();
+        assert!(d.state.unavailable.contains_key("claude_code"));
+    }
+
+    /// The reviewer's scenario: a proposed interrupt for a turn that failed and
+    /// was retried at once is withdrawn; it never applies to the new turn.
+    #[test]
+    fn a_new_turn_of_the_same_task_never_inherits_an_interrupt() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let proposed =
+            decide(&s, &req(Kind::Interrupt, core(Signal::LongCommand), Some("long:a1"))).unwrap().state;
+        let d = worked(
+            &proposed,
+            "greet",
+            WorkerOutcome::Failed { reason: "no report".into() },
+            Evidence::default(),
+        );
+        assert!(matches!(d.action, Action::Work { .. }), "retried at once: {:?}", d.action);
+        assert_eq!(only(&d.state).status, Status::Withdrawn);
+        // An approved interrupt whose turn failed first is settled with it
+        // (the reviewer gets the interrupted work); nothing is left open.
+        let approved = decide(&s, &req(Kind::Interrupt, Requester::User, None)).unwrap().state;
+        let d = worked(
+            &approved,
+            "greet",
+            WorkerOutcome::Failed { reason: "no report".into() },
+            Evidence::default(),
+        );
+        assert_eq!(only(&d.state).status, Status::Executed);
+        assert!(matches!(d.action, Action::Supervise { .. }), "{:?}", d.action);
+    }
+
+    /// The user asking for what Switchyard proposed is their approval of it.
+    #[test]
+    fn the_users_own_request_approves_a_matching_proposal() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s = decide(&s, &req(Kind::Interrupt, core(Signal::Stalled), Some("silent:a1"))).unwrap().state;
+        let d = decide(&s, &req(Kind::Interrupt, Requester::User, None)).unwrap();
+        assert_eq!(d.action, Action::Interrupt { task: "greet".into(), intervention: Some(1) });
+        let i = only(&d.state);
+        assert_eq!((i.status, i.decided_by.as_deref()), (Status::Approved, Some("the user")));
+    }
+
+    /// A user's retry of reported work removes its pending review, so the
+    /// supervisor's verdict cannot fail its directive; work the supervisor is
+    /// reviewing right now is refused.
+    #[test]
+    fn an_intervention_on_reported_work_replaces_its_pending_review() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s =
+            worked(&s, "greet", WorkerOutcome::Failed { reason: "no report".into() }, Evidence::default())
+                .state;
+        let reviewing =
+            worked(&s, "greet", WorkerOutcome::Failed { reason: "again".into() }, Evidence::default()).state;
+        let err = decide(&reviewing, &req(Kind::Retry, Requester::User, None)).unwrap_err();
+        assert!(err.to_string().contains("being reviewed"), "{err}");
+        // The review is queued (the lead is not running yet): the retry replaces it.
+        let mut queued = reviewing.clone();
+        let Activity::Supervising { checkpoint } = queued.activity.clone() else { panic!() };
+        queued.activity = Activity::Idle;
+        queued.queue.push(checkpoint);
+        queued.status = OrgStatus::Paused;
+        let d = decide(&queued, &req(Kind::Retry, Requester::User, None)).unwrap();
+        let items: Vec<&CheckpointItem> = d.state.queue.iter().flat_map(|c| &c.items).collect();
+        assert!(!items.iter().any(|i| matches!(i, CheckpointItem::Reported { .. })), "{items:?}");
+        assert!(d.context.iter().any(|c| c.source == "user" && c.text.contains("approved a retry")));
+    }
+
+    #[test]
+    fn the_users_cancel_and_reassign_wait_for_the_turn_and_keep_the_history() {
+        let s = supervise(&started(), LEAD, TWO).state;
+        let mut cancel = req(Kind::Cancel, Requester::User, None);
+        let err = decide(&s, &cancel).unwrap_err();
+        assert!(err.to_string().contains("interrupt the turn first"), "{err}");
+        // Interrupt (twice: one record), then the turn ends.
+        let d = decide(&s, &req(Kind::Interrupt, Requester::User, None)).unwrap();
+        let twice = decide(&d.state, &req(Kind::Interrupt, Requester::User, None)).unwrap();
+        assert_eq!(
+            (twice.action, twice.state.interventions.len()),
+            (Action::None, 1),
+            "a repeat is no new action"
+        );
+        let s = interrupted(&d.state).state;
+        // The lead reviews it and asks the user; then the user acts.
+        let s =
+            supervise(&s, LEAD, r#"{"summary": "Asking", "escalate": {"to": "user", "question": "Next?"}}"#)
+                .state;
+        // Reassign keeps the task (its key, M6 task and history), only its owner changes.
+        let Input::Intervene { request, now_ms } = &mut cancel else { unreachable!() };
+        let mut reassign = request.clone();
+        reassign.kind = Kind::Reassign;
+        reassign.to = Some("backup".into());
+        let before = s.task("greet").unwrap().clone();
+        let d = decide(&s, &Input::Intervene { request: reassign, now_ms: *now_ms }).unwrap();
+        let after = d.state.task("greet").unwrap();
+        assert_eq!((after.owner.as_str(), after.task_id), ("backup", before.task_id));
+        assert_eq!(d.state.interventions.last().unwrap().status, Status::Executed);
+        // Cancel: closed, its M6 task cancelled by Core.
+        let d = decide(&d.state, &cancel).unwrap();
+        assert_eq!(d.state.task("greet").unwrap().state, TaskState::Cancelled);
+        assert!(d.closed_tasks.contains(&("greet".into(), false)));
+        assert!(d.context.iter().any(|c| c.source == "user" && c.text.contains("cancelled")));
+    }
+
+    #[test]
+    fn a_failed_interrupt_is_recorded_and_can_be_asked_again() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s = decide(&s, &req(Kind::Interrupt, Requester::User, None)).unwrap().state;
+        let d =
+            decide(&s, &Input::InterventionFailed { id: 1, error: "the agent did not stop".into() }).unwrap();
+        let i = only(&d.state);
+        assert_eq!(i.status, Status::Failed);
+        assert!(i.outcome.as_deref().unwrap().contains("did not stop"));
+        assert!(!interrupting(&d.state), "the turn still runs and can be interrupted again");
+        let d = decide(&d.state, &req(Kind::Interrupt, Requester::User, None)).unwrap();
+        assert_eq!(d.action, Action::Interrupt { task: "greet".into(), intervention: Some(2) });
+    }
+
+    #[test]
+    fn interventions_survive_a_restart_and_a_stopped_team_withdraws_open_ones() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s =
+            decide(&s, &req(Kind::Interrupt, core(Signal::LongCommand), Some("long:a1:5"))).unwrap().state;
+        let stored = serde_json::to_value(&s).unwrap();
+        let restored: OrgState = serde_json::from_value(stored).unwrap();
+        assert_eq!(restored, s);
+        // A restart interrupts the running turn: the proposal for it is withdrawn.
+        let d = decide(&restored, &Input::Interrupted { reason: "Core restarted".into() }).unwrap();
+        if d_action(&d.state).is_none() {
+            assert_eq!(only(&d.state).status, Status::Withdrawn);
+        }
+        let d = decide(&restored, &Input::Cancel { reason: "stopped".into() }).unwrap();
+        assert_eq!(only(&d.state).status, Status::Withdrawn);
+        // An older state without interventions still loads.
+        let mut old = serde_json::to_value(started()).unwrap();
+        old.as_object_mut().unwrap().remove("interventions");
+        old.as_object_mut().unwrap().remove("intervention_seq");
+        assert!(serde_json::from_value::<OrgState>(old).unwrap().interventions.is_empty());
+    }
+
+    #[test]
+    fn pause_then_resume_restores_the_same_state() {
+        let s = supervise(&started(), LEAD, PLAN).state;
+        let s = decide(&s, &req(Kind::Interrupt, core(Signal::Stalled), Some("silent:a1"))).unwrap().state;
+        let paused = decide(&s, &Input::Pause).unwrap();
+        assert_eq!(paused.state.status, OrgStatus::Paused);
+        assert_eq!(paused.action, Action::None, "pausing stops nothing that runs");
+        let resumed = decide(&paused.state, &Input::Resume { now_ms: T0 + 3 }).unwrap().state;
+        assert_eq!(resumed.status, OrgStatus::Running);
+        assert_eq!(
+            (&resumed.tasks, &resumed.agents, &resumed.activity, &resumed.interventions, &resumed.queue),
+            (&s.tasks, &s.agents, &s.activity, &s.interventions, &s.queue)
+        );
     }
 }

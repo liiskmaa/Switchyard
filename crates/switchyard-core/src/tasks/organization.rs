@@ -501,6 +501,7 @@ impl TaskService {
                 corrections: 0,
                 attempts: 0,
                 turns: 0,
+                retries: 0,
                 late: false,
                 instructions: Vec::new(),
                 current_instructions: Vec::new(),
@@ -538,6 +539,8 @@ impl TaskService {
                 unavailable: Default::default(),
                 resume_at_ms: None,
                 auto_resumes: 0,
+                interventions: Vec::new(),
+                intervention_seq: 0,
             };
             let workflow = WorkflowRecord {
                 task_id,
@@ -687,13 +690,17 @@ impl TaskService {
                         tracing::warn!(%task_id, %task, ?e, "a work turn could not start");
                     }
                 }
-                Action::Interrupt { task } => {
-                    svc.interrupt_work(
-                        task_id,
-                        &task,
-                        "Switchyard interrupted the turn so its supervisor can decide",
-                    )
-                    .await
+                Action::Interrupt { task, intervention } => {
+                    let reason = if intervention.is_some() {
+                        "interrupted by an intervention (ADR 0055) so its supervisor can decide"
+                    } else {
+                        "Switchyard interrupted the turn so its supervisor can decide"
+                    };
+                    if let Err(error) = svc.interrupt_work(task_id, &task, reason).await
+                        && let Some(id) = intervention
+                    {
+                        let _ = svc.apply_org(task_id, Input::InterventionFailed { id, error }, None).await;
+                    }
                 }
                 Action::Stop => {
                     let rec = svc.storage.call(move |c| org_store::get(c, task_id)).await;
@@ -733,7 +740,8 @@ impl TaskService {
         });
     }
 
-    async fn interrupt_work(&self, org_task: Uuid, key: &str, reason: &str) {
+    /// Ends the open assignment of `key`'s turn; `Err` says why it could not.
+    async fn interrupt_work(&self, org_task: Uuid, key: &str, reason: &str) -> Result<(), String> {
         let key = key.to_owned();
         let found = self
             .storage
@@ -746,10 +754,17 @@ impl TaskService {
                 })
             })
             .await;
-        if let Ok(Some(a)) = found
-            && let Err(e) = self.cancel_assignment(a.id, Some(reason.into()), ACTOR.into()).await
-        {
-            tracing::warn!(%org_task, ?e, "cannot interrupt a work turn");
+        match found {
+            // No open assignment: the turn has ended; its end settles the organization.
+            Ok(None) => Ok(()),
+            Ok(Some(a)) => match self.cancel_assignment(a.id, Some(reason.into()), ACTOR.into()).await {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    tracing::warn!(%org_task, ?e, "cannot interrupt a work turn");
+                    Err(e.message)
+                }
+            },
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -1722,6 +1737,43 @@ impl TaskService {
         self.organization(task_id).await
     }
 
+    /// The user's own intervention (ADR 0055): their request authorizes it.
+    pub async fn intervene(
+        &self,
+        task_id: Uuid,
+        kind: org::intervene::Kind,
+        key: String,
+        to: Option<String>,
+        reason: Option<String>,
+    ) -> Result<Option<OrganizationInfo>, ProtocolError> {
+        let reason = reason.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+        if reason.as_ref().is_some_and(|r| r.chars().count() > 2000) {
+            return Err(invalid_params("the reason must be at most 2000 characters"));
+        }
+        let request = org::intervene::Request {
+            kind,
+            task: key,
+            to,
+            reason: reason.unwrap_or_else(|| "the user's decision".into()),
+            evidence: Vec::new(),
+            condition: None,
+            by: org::intervene::Requester::User,
+        };
+        self.org_operator(task_id, Input::Intervene { request, now_ms: now_ms() }).await?;
+        self.organization(task_id).await
+    }
+
+    /// The user approves or declines a proposed intervention (ADR 0055).
+    pub async fn decide_intervention(
+        &self,
+        task_id: Uuid,
+        id: u32,
+        approve: bool,
+    ) -> Result<Option<OrganizationInfo>, ProtocolError> {
+        self.org_operator(task_id, Input::DecideIntervention { id, approve, now_ms: now_ms() }).await?;
+        self.organization(task_id).await
+    }
+
     pub async fn answer_organization(
         &self,
         task_id: Uuid,
@@ -1880,6 +1932,7 @@ fn info(
         turns_since_progress: s.turns_since_progress,
         goal_keeper: None,
         team_status: None,
+        interventions: s.interventions.clone(),
         created_at_ms: rec.created_at_ms,
         updated_at_ms: rec.updated_at_ms,
     }
@@ -2167,6 +2220,23 @@ fn decide_in_tx(
             },
             Change::Resumed => {
                 DomainEvent::OrganizationStatusChanged { status: "running".into(), reason: None }
+            }
+            Change::Intervention { id } => {
+                let Some(i) = d.state.interventions.iter().find(|i| i.id == *id) else { continue };
+                DomainEvent::OrganizationIntervention {
+                    id: i.id,
+                    kind: i.kind.as_str().into(),
+                    key: i.task.clone(),
+                    status: i.status.as_str().into(),
+                    requested_by: match &i.requested_by {
+                        org::intervene::Requester::User => "user".into(),
+                        org::intervene::Requester::Core { .. } => "core".into(),
+                        org::intervene::Requester::Supervisor { agent } => format!("agent:{agent}"),
+                    },
+                    reason: i.reason.clone(),
+                    decided_by: i.decided_by.clone(),
+                    outcome: i.outcome.clone(),
+                }
             }
             Change::Done { summary } => DomainEvent::OrganizationStatusChanged {
                 status: "done".into(),

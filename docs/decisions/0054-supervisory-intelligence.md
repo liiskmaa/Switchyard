@@ -129,7 +129,8 @@ while they run.
   - The existing ADR 0036 observation, three failed tool operations without an exit code, still
     interrupts as before.
   - Turning a severe signal into an interrupting checkpoint, as the plan sketched, is an
-    intervention, and it is left to S5 (ADR 0055).
+    intervention, and it is left to S5 (ADR 0055, which interrupts only a repeating command by
+    itself and proposes the rest).
 - **Cost:** each supervision turn, `organizations.get` and watchdog pass reads the ledger of each
   task's latest turn and the S3 breakdown. These are indexed reads per session, fine for the team
   sizes in use. They share ADR 0053's follow-up: a per-session cache up to a known seq.

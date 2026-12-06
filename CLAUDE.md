@@ -99,6 +99,13 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   watchdog). The lead's "Team status" section, `organizations.get` `team_status`, watchdog `long_command` and
   `repeating_command`; a running command or a pending approval is never silent or stalled. Never estimate progress;
   never intervene from it (interventions are S5).
+- Supervised intervention (ADR 0055): pure `crates/switchyard-tasks/src/organization/intervene.rs` (`authority`, `request`,
+  `decide`, `settle`; kinds interrupt/retry/cancel/reassign; statuses awaiting_approval/approved/executed/rejected/
+  failed/withdrawn in `OrgState.interventions`), Core `organizations.intervene`/`decide_intervention`, watchdog
+  `watchdog_intervene`, `organization.intervention`, UI `features/workflows/InterventionsCard.tsx`. Only a repeating
+  failing command is interrupted automatically; a stall or long command is proposed; a supervisor only proposes a
+  retry; the user's request is the authorization. Never let an agent's request authorize, never interrupt for
+  duration alone, never delete, approve or change permissions from an intervention.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.

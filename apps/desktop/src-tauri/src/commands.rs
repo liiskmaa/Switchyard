@@ -29,8 +29,8 @@ use switchyard_protocol::methods::{
     IntegrationsSetSettings, IntegrationsSettings, IntegrationsUpdateFromTarget, IntegrationsValidate,
 };
 use switchyard_protocol::methods::{
-    OrganizationsAnswer, OrganizationsDecideScope, OrganizationsGet, OrganizationsInstruct,
-    OrganizationsSetSettings, OrganizationsSettings,
+    OrganizationsAnswer, OrganizationsDecideIntervention, OrganizationsDecideScope, OrganizationsGet,
+    OrganizationsInstruct, OrganizationsIntervene, OrganizationsSetSettings, OrganizationsSettings,
 };
 use switchyard_protocol::methods::{ShutdownParams, SystemShutdown};
 use switchyard_protocol::methods::{
@@ -129,6 +129,8 @@ const ALLOWED_METHODS: &[&str] = &[
     WatchdogList::NAME,
     DiagnosisGet::NAME,
     OrganizationsDecideScope::NAME,
+    OrganizationsIntervene::NAME,
+    OrganizationsDecideIntervention::NAME,
     WorkflowsSetStepThrough::NAME,
     WorkflowsPreviewNext::NAME,
     SupervisorGet::NAME,

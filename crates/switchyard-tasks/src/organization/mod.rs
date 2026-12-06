@@ -23,6 +23,7 @@
 pub mod digest;
 mod directive;
 pub mod goal;
+pub mod intervene;
 mod render;
 pub mod status;
 
@@ -318,6 +319,9 @@ pub struct OrgTask {
     /// Work turns started on this task (the loop guard, ADR 0046).
     #[serde(default)]
     pub turns: u32,
+    /// Retries the user approved (ADR 0055), at most `intervene::MAX_RETRIES_PER_TASK`.
+    #[serde(default)]
+    pub retries: u32,
     /// A coordination area added after the plan was agreed: its own breakdown
     /// is not agreed scope (its implementation work needs `continues` or the
     /// user's approval).
@@ -545,6 +549,12 @@ pub struct OrgState {
     /// Continuations after such a wait in a row, without a turn that ran.
     #[serde(default)]
     pub auto_resumes: u32,
+    /// Interventions (ADR 0055): every open one and the latest settled ones.
+    #[serde(default)]
+    pub interventions: Vec<intervene::Intervention>,
+    /// The last intervention id given.
+    #[serde(default)]
+    pub intervention_seq: u32,
 }
 
 /// A provider that could not run a turn (a usage limit, an outage).
@@ -558,6 +568,9 @@ pub struct Outage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<i64>,
 }
+
+/// The start of the wait reason while only proposed interventions wait (ADR 0055).
+const INTERVENTIONS_WAIT: &str = "Proposed interventions wait for your decision";
 
 /// How long a provider counts as out after its turns failed before starting.
 pub const OUTAGE_MS: i64 = 60 * 60 * 1000;
@@ -704,6 +717,23 @@ pub enum Input {
         text: String,
         now_ms: i64,
     },
+    /// The user or Switchyard asks for an intervention (ADR 0055); whether it
+    /// waits for the user's approval is `intervene::authority`'s.
+    Intervene {
+        request: intervene::Request,
+        now_ms: i64,
+    },
+    /// The user approves or declines a proposed intervention.
+    DecideIntervention {
+        id: u32,
+        approve: bool,
+        now_ms: i64,
+    },
+    /// Core could not carry out an approved intervention.
+    InterventionFailed {
+        id: u32,
+        error: String,
+    },
 }
 
 /// What Core must do after committing the decision.
@@ -721,9 +751,11 @@ pub enum Action {
         agent: String,
         instructions: Vec<String>,
     },
-    /// Interrupt the running work turn at once (an observation).
+    /// Interrupt the running work turn at once (an observation, or an
+    /// intervention: Core reports a failure to carry it out).
     Interrupt {
         task: String,
+        intervention: Option<u32>,
     },
     /// Stop whatever runs (the organization was cancelled).
     Stop,
@@ -776,6 +808,10 @@ pub enum Change {
     },
     Paused,
     Resumed,
+    /// An intervention was requested or changed status (ADR 0055).
+    Intervention {
+        id: u32,
+    },
     Done {
         summary: String,
     },
@@ -800,6 +836,9 @@ pub struct Decision {
 pub enum OrgError {
     #[error("the organization is {0}")]
     NotAllowed(&'static str),
+    /// An intervention that cannot be made, with the reason (ADR 0055).
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// `path` lies in `scope` (an entry is a directory or file; `.` is everything).
@@ -976,6 +1015,17 @@ fn ctx(
 /// Decides what happens next. Inputs that do not match what is running
 /// (replays, stale events) change nothing.
 pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
+    let mut d = decide_inner(state, input)?;
+    let ended = match input {
+        Input::Worked { outcome, .. } => Some(outcome.summary().trim().to_owned()),
+        Input::Interrupted { reason } | Input::Cancel { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    intervene::settle(&mut d, ended.as_deref());
+    Ok(d)
+}
+
+fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
     let mut d = Decision {
         state: state.clone(),
         action: Action::None,
@@ -1066,7 +1116,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 d.state.unavailable.remove(&p);
             }
             let applied = match directive {
-                Ok(dir) => apply_directive(&mut d, &checkpoint, dir, selections, new_ids),
+                Ok(dir) => apply_directive(&mut d, &checkpoint, dir, selections, new_ids, *now_ms),
                 Err(e) => Err(e.clone()),
             };
             d.state.supervision_failures = 0;
@@ -1196,7 +1246,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 let home = d.state.task(task).and_then(|t| t.parent.clone()).unwrap_or_default();
                 d.state.enqueue(&r, &home, CheckpointItem::Observed { task: task.clone(), text });
             }
-            d.action = Action::Interrupt { task: task.clone() };
+            d.action = Action::Interrupt { task: task.clone(), intervention: None };
         }
         Input::TaskClosed { task, status, now_ms } => {
             let Some(t) = state.task(task).cloned() else { return Ok(d) };
@@ -1486,6 +1536,27 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             }
             schedule(&mut d, *now_ms);
         }
+        Input::Intervene { request, now_ms } => {
+            if finished {
+                return Err(OrgError::NotAllowed("finished"));
+            }
+            intervene::request(&mut d, request, *now_ms).map_err(OrgError::Refused)?;
+            schedule(&mut d, *now_ms);
+        }
+        Input::DecideIntervention { id, approve, now_ms } => {
+            intervene::decide(&mut d, *id, *approve, *now_ms).map_err(OrgError::Refused)?;
+            // A team that waited only for this decision continues (like a scope decision).
+            if d.state.status == OrgStatus::Waiting
+                && d.state.question_from.is_none()
+                && d.state.reason.as_deref().is_some_and(|r| r.starts_with(INTERVENTIONS_WAIT))
+            {
+                d.state.status = OrgStatus::Running;
+                d.state.reason = None;
+                d.changes.push(Change::Resumed);
+            }
+            schedule(&mut d, *now_ms);
+        }
+        Input::InterventionFailed { id, error } => intervene::failed(&mut d, *id, error),
         Input::Answer { text, now_ms } => {
             let Some(from) = state.question_from.clone() else {
                 return Err(OrgError::NotAllowed("not waiting for an answer"));
@@ -1753,10 +1824,11 @@ fn apply_directive(
     dir: &Directive,
     selections: &BTreeMap<String, Result<Selected, String>>,
     new_ids: &BTreeMap<String, Uuid>,
+    now_ms: i64,
 ) -> Result<(), String> {
     let me = checkpoint.supervisor.clone();
     let before = (d.state.clone(), d.context.len(), d.changes.len(), d.closed_tasks.len());
-    let r = apply_directive_inner(d, checkpoint, &me, dir, selections, new_ids);
+    let r = apply_directive_inner(d, checkpoint, &me, dir, selections, new_ids, now_ms);
     if r.is_err() {
         d.state = before.0;
         d.context.truncate(before.1);
@@ -1812,6 +1884,7 @@ fn apply_directive_inner(
     dir: &Directive,
     selections: &BTreeMap<String, Result<Selected, String>>,
     new_ids: &BTreeMap<String, Uuid>,
+    now_ms: i64,
 ) -> Result<(), String> {
     let limits = d.state.limits.clone();
     let src = format!("agent:{me}");
@@ -1975,6 +2048,7 @@ fn apply_directive_inner(
             corrections: 0,
             attempts: 0,
             turns: 0,
+            retries: 0,
             late,
             instructions: Vec::new(),
             current_instructions: Vec::new(),
@@ -2162,6 +2236,32 @@ fn apply_directive_inner(
             by: me.into(),
             text: a.instructions.clone(),
         });
+    }
+    // Interventions the supervisor asks the user for (ADR 0055): proposals only.
+    for r in &dir.interventions {
+        if d.state.reviewer_of(&r.task).as_deref() != Some(me) {
+            return Err(format!("intervention on {}: it is not in your scope", r.task));
+        }
+        let req = intervene::Request {
+            kind: r.kind,
+            task: r.task.clone(),
+            to: None,
+            reason: r.reason.clone(),
+            evidence: r.evidence.iter().cloned().collect(),
+            condition: None,
+            by: intervene::Requester::Supervisor { agent: me.to_owned() },
+        };
+        intervene::may_request(req.kind, &req.by).map_err(|e| format!("intervention on {}: {e}", r.task))?;
+        // One that cannot be carried out now is noted, not the whole directive rejected.
+        if let Err(e) = intervene::request(d, &req, now_ms) {
+            d.context.push(ctx(
+                ContextKind::Observation,
+                ContextStatus::Verified,
+                format!("Switchyard did not pass on the request to {} {}: {e}", r.kind.as_str(), r.task),
+                Some(&r.task),
+                "core",
+            ));
+        }
     }
     // Context notes.
     for n in &dir.context {
@@ -2535,6 +2635,27 @@ fn schedule(d: &mut Decision, now_ms: i64) {
         .filter(|t| t.state == TaskState::Proposed)
         .map(|t| format!("\u{201c}{}\u{201d}", t.title))
         .collect();
+    // (A proposed interrupt belongs to a turn that has ended by now: it is withdrawn.)
+    let awaiting: Vec<String> = intervene::awaiting(&d.state)
+        .iter()
+        .filter(|i| i.kind != intervene::Kind::Interrupt)
+        .map(|i| {
+            format!(
+                "{} \u{201c}{}\u{201d}",
+                i.kind.as_str(),
+                d.state.task(&i.task).map_or(i.task.as_str(), |t| t.title.as_str())
+            )
+        })
+        .collect();
+    if !root_done && !awaiting.is_empty() {
+        return wait(
+            d,
+            format!(
+                "{INTERVENTIONS_WAIT}: {}. Approve or decline them in the team panel's Interventions section.",
+                awaiting.join(", ")
+            ),
+        );
+    }
     if !root_done && !proposed.is_empty() {
         return wait(
             d,
