@@ -294,7 +294,7 @@ pub struct ReportDigest {
 }
 
 /// The digests Core built for one supervision turn, by task key.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reports {
     pub digests: std::collections::BTreeMap<String, ReportDigest>,
     /// Whether Core wrote each digest's [`report_file`] for this turn.
@@ -302,6 +302,9 @@ pub struct Reports {
     /// The "Team status" section (ADR 0054, [`super::status::render`]), when
     /// Core assessed the team for this turn.
     pub team: Option<String>,
+    /// The mission's usage from the journal, read for this turn (ADR 0057): the
+    /// budget section's figures. `None`: the summary uses the team's stored total.
+    pub usage: Option<crate::usage::Breakdown>,
 }
 
 /// Bytes of a supervision prompt given to newly reported work, shared by the

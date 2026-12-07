@@ -1264,7 +1264,14 @@ async fn three_genuine_tool_failures_still_interrupt_the_turn() {
     let a = &member(&b, "analyst").totals;
     assert_eq!((a.turns, a.interrupted, a.turns_without_tokens, a.total_tokens), (1, 1, 1, 0), "{a:?}");
     assert_eq!(a.token_coverage(), switchyard_tasks::usage::Coverage::Unavailable);
-    assert!(p.contains("(1 turn reported no token counts, so this is a lower bound)"), "{p}");
+    assert!(
+        p.contains("- Tokens: at least 120 measured (1 turn reported no counts) of 10,000,000 (0%)"),
+        "{p}"
+    );
+    assert!(
+        p.contains("analyst token counts unavailable, no cost reported (1 turn)"),
+        "unavailable, not 0: {p}"
+    );
 }
 
 // ADR 0053: usage attribution and the team's budget.
@@ -1394,14 +1401,39 @@ async fn usage_is_attributed_to_members_tasks_and_models_and_adds_up() {
         vec![(1, 0), (0, 1)]
     );
 
-    // The lead gets one line, not the history.
+    // The lead gets a compact budget section (ADR 0057), not the history.
+    // Rendered before the lead's third turn: two lead turns, one analyst turn,
+    // two checker turns, under the default budget.
     let p = supervision_prompts(task).last().cloned().unwrap();
-    let line = p.lines().find(|l| l.starts_with("Usage so far:")).unwrap();
-    // Rendered before the lead's third turn: two lead turns, one analyst turn, two checker turns.
-    assert_eq!(line, "Usage so far: 520 tokens measured in 5 finished agent turns.");
+    let budget = &p[p.find("## Budget\n").unwrap_or_else(|| panic!("{p}"))..];
+    let budget = &budget[..budget[3..].find("\n## ").map_or(budget.len(), |i| i + 3)];
+    let line = |prefix: &str| {
+        budget
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{prefix}: {budget}"))
+            .to_owned()
+    };
+    assert_eq!(
+        line("- Tokens:"),
+        "- Tokens: 520 measured of 10,000,000 (0%), 9,999,480 left. Of these: 140 uncached input, 280 cached input \
+         (context read again), 100 output."
+    );
+    let cost = line("- Cost:");
+    assert!(cost.contains("of $25.00 (0%), an API-price estimate of Claude's turns"), "{cost}");
     assert!(
-        !p.contains("cached_input_tokens") && !p.contains("analyst: 120"),
-        "no per-member history in the prompt"
+        cost.ends_with("1 turn (Codex and Gemini report no cost) is not in it, so it is a lower bound."),
+        "{cost}"
+    );
+    let members = line("- By member:");
+    assert!(members.contains("analyst 120 tokens, no cost reported (1 turn)"), "{members}");
+    assert!(members.contains("checker 200 tokens, $"), "{members}");
+    assert!(budget.contains("do not ask members for usage"), "{budget}");
+    assert!(!budget.contains("Warning") && !budget.contains("Spent"), "{budget}");
+    assert!(budget.len() < 1_000, "compact: {budget}");
+    assert!(
+        !p.contains("Usage so far:") && !p.contains("cached_input_tokens"),
+        "no raw history in the prompt"
     );
 }
 
@@ -1456,6 +1488,108 @@ async fn a_failed_lead_turn_counts_against_the_token_budget() {
     assert_eq!(detail(&f, audit.task_id.unwrap()).await.assignments.len(), 0, "{audit:?}");
 }
 
+// --- ADR 0057: default budgets ------------------------------------------------------
+
+/// ADR 0057 acceptance. A new team gets the default cost budget besides the
+/// project's token budget; at 80% the user (journal) and the lead (its budget
+/// section) are warned once; at 100% new work stops. Neither a project settings
+/// change, Resume, nor a Core restart lifts or resets the budget, and a raise on
+/// a stale revision is refused. Only the user's explicit raise continues the
+/// team, from where it stopped.
+#[tokio::test]
+async fn the_budget_warns_stops_and_continues_only_on_the_users_explicit_raise() {
+    use switchyard_protocol::methods::{OrganizationsSetBudget, OrganizationsSetBudgetParams};
+    let mut f = fixture().await;
+    no_review_required(&f).await;
+    let settings = |max_tokens: u64| OrganizationsSetSettingsParams {
+        project_id: f.project_id,
+        limits: Some(json!({ "max_tokens": max_tokens })),
+        estimates: None,
+        overrides: None,
+    };
+    f.client.call::<OrganizationsSetSettings>(settings(250)).await.unwrap();
+    let analyst = json!({ "investigate": [{ "report": audit_report() }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "codex" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "Audit accepted; one more look.", "assessments": [{ "task": "audit", "verdict": "accept" }],
+            "tasks": [{ "key": "recheck", "title": "Recheck", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "continues": "audit", "description": format!("Recheck. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "Both assessed.", "assessments": [{ "task": "recheck", "verdict": "accept" }],
+            "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(&f, format!("Budgeted. {}", script(&lead))).await;
+    start_led_by(&f, task, "claude_code").await;
+
+    // Lead 100 + analyst 120 = 220 of 250 (88%): warned; the lead's next turn
+    // (100) spends it, and the recheck it planned does not start.
+    let spent = |o: &OrganizationInfo| o.status == "waiting" && o.usage.budget_spent;
+    let (o, _) = wait_org(&f, task, "the spent budget", |o, _| spent(o)).await;
+    assert_eq!(
+        (o.limits["max_tokens"].as_u64(), o.limits["max_cost_usd"].as_f64()),
+        (Some(250), Some(25.0)),
+        "the project's token budget, and the default cost budget: {}",
+        o.limits
+    );
+    assert_eq!((o.usage.tokens, o.usage.tokens_percent, o.usage.budget_revision), (320, Some(128), 0));
+    assert!(o.reason.as_deref().unwrap().contains("Raise this team's budget to continue."), "{:?}", o.reason);
+    let warnings = events(&f, "organization.budget_warning").await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0]["payload"]["text"],
+        "The team has used 88% of its token budget. At 100% it stops until you raise the budget."
+    );
+    let p = supervision_prompts(task).last().cloned().unwrap();
+    assert!(p.contains("- Tokens: 220 measured of 250 (88%), 30 left."), "{p}");
+    assert!(p.contains("- Warning: 80% or more of a budget is used."), "{p}");
+    let recheck = o.tasks.iter().find(|t| t.key == "recheck").unwrap();
+    assert_eq!(detail(&f, recheck.task_id.unwrap()).await.assignments.len(), 0, "no new work at 100%");
+
+    // No silent raise or reset: the project's settings, Resume, a restart.
+    f.client.call::<OrganizationsSetSettings>(settings(1_000_000)).await.unwrap();
+    f.client.call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task }).await.ok();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    let o = org(&f, task).await;
+    assert!(spent(&o), "{} {:?}", o.status, o.reason);
+    assert_eq!((o.limits["max_tokens"].as_u64(), o.usage.budget_revision), (Some(250), 0));
+    assert_eq!(detail(&f, recheck.task_id.unwrap()).await.assignments.len(), 0);
+
+    // A raise must name the revision the user saw.
+    let raise = |max_tokens: u64, expected_revision: u32| OrganizationsSetBudgetParams {
+        task_id: task,
+        max_cost_usd: None,
+        max_tokens: Some(max_tokens),
+        expected_revision,
+    };
+    let stale = f.client.call::<OrganizationsSetBudget>(raise(5_000, 1)).await.unwrap_err();
+    assert!(stale.to_string().contains("budget changed since you looked at it"), "{stale}");
+    assert!(f.client.call::<OrganizationsSetBudget>(raise(0, 0)).await.is_err(), "a budget is positive");
+    assert!(events(&f, "organization.budget_changed").await.is_empty());
+
+    let o = f.client.call::<OrganizationsSetBudget>(raise(5_000, 0)).await.unwrap().organization.unwrap();
+    assert_eq!((o.limits["max_tokens"].as_u64(), o.usage.budget_revision), (Some(5_000), 1));
+    assert!(!o.usage.budget_spent && o.status == "running", "{} {:?}", o.status, o.reason);
+    let changed = events(&f, "organization.budget_changed").await;
+    assert_eq!(changed.len(), 1);
+    assert_eq!(
+        changed[0]["payload"],
+        json!({ "before": { "max_cost_usd": 25.0, "max_tokens": 250 },
+                "after": { "max_cost_usd": 25.0, "max_tokens": 5_000 }, "revision": 1, "by": "user" })
+    );
+    // The team continues from where it stopped: the recheck runs, then the lead.
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    assert_eq!(o.usage.tokens, journal_sum(&f).await.0);
+    let p = supervision_prompts(task).last().cloned().unwrap();
+    assert!(p.contains("- Tokens: 440 measured of 5,000 (8%), 4,560 left."), "{p}");
+    assert!(!p.contains("- Spent") && !p.contains("- Warning"), "{p}");
+    assert_eq!(events(&f, "organization.budget_warning").await.len(), 1, "no warning under the new budget");
+}
+
 /// A turn whose CLI died mid-turn has no recorded end: it is one turn without
 /// usage (unavailable, not 0), the retry after it is counted as a retry, and
 /// the total is a lower bound.
@@ -1504,7 +1638,11 @@ async fn the_lead_sees_a_repeating_failing_command_with_its_evidence_across_a_re
         member.contains("120 tokens measured in 1 turn(s)"),
         "the analyst's own usage (ADR 0053): {member}"
     );
-    assert!(!p[team..].contains('%'), "no invented percentages");
+    // No invented progress percentages in the team status (the budget section's
+    // percentages are measured usage, ADR 0057).
+    let section = &p[team..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    assert!(!section.contains('%'), "no invented percentages: {section}");
 
     let ts = o.team_status.clone().expect("organizations.get carries the team status");
     let audit = ts.tasks.iter().find(|t| t.task == "audit").unwrap();

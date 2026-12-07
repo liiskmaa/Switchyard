@@ -194,3 +194,25 @@ describe("turn failures (ADR 0049)", () => {
     expect(describeEvent(e)).toBe("Turn ended with an error (provider overloaded: API Error: 529)");
   });
 });
+
+describe("budget events (ADR 0057)", () => {
+  it("names the warning and both sides of a change", () => {
+    expect(
+      describeEvent(
+        event(1, "organization.budget_warning", {
+          text: "The team has used 88% of its token budget. At 100% it stops until you raise the budget.",
+        }),
+      ),
+    ).toBe("Budget: The team has used 88% of its token budget. At 100% it stops until you raise the budget.");
+    expect(
+      describeEvent(
+        event(2, "organization.budget_changed", {
+          before: { max_cost_usd: 25, max_tokens: 250 },
+          after: { max_cost_usd: 25, max_tokens: 5000 },
+          revision: 1,
+          by: "user",
+        }),
+      ),
+    ).toBe("You changed the team's budget from 250 tokens, $25.00 estimated to 5,000 tokens, $25.00 estimated");
+  });
+});

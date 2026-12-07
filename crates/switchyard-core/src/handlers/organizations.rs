@@ -31,6 +31,18 @@ pub(super) async fn intervene(
     })
 }
 
+pub(super) async fn set_budget(
+    state: &CoreState,
+    p: switchyard_protocol::methods::OrganizationsSetBudgetParams,
+) -> Result<OrganizationsGetResult, ProtocolError> {
+    Ok(OrganizationsGetResult {
+        organization: state
+            .tasks
+            .set_budget(p.task_id, p.max_cost_usd, p.max_tokens, p.expected_revision)
+            .await?,
+    })
+}
+
 pub(super) async fn decide_intervention(
     state: &CoreState,
     p: switchyard_protocol::methods::OrganizationsDecideInterventionParams,

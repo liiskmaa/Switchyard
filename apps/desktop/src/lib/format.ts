@@ -390,6 +390,19 @@ export function describeEvent(event: EventEnvelope): string {
       return `Switchyard noticed: ${str(p, "text") ?? "?"}`;
     case "organization.escalated":
       return `${str(p, "by") ?? "?"} asks ${str(p, "to") === "user" ? "you" : "its supervisor"}: ${str(p, "question") ?? "?"}`;
+    case "organization.budget_warning":
+      return `Budget: ${str(p, "text") ?? "most of the team's budget is used"}`;
+    case "organization.budget_changed": {
+      const side = (v: unknown) => {
+        const b = (v ?? {}) as { max_tokens?: unknown; max_cost_usd?: unknown };
+        const parts = [
+          typeof b.max_tokens === "number" ? `${b.max_tokens.toLocaleString()} tokens` : null,
+          typeof b.max_cost_usd === "number" ? `$${b.max_cost_usd.toFixed(2)} estimated` : null,
+        ].filter(Boolean);
+        return parts.length ? parts.join(", ") : "no budget";
+      };
+      return `You changed the team's budget from ${side(p.before)} to ${side(p.after)}`;
+    }
     case "organization.directive_rejected":
       return `${str(p, "by") ?? "?"}'s plan was not accepted: ${str(p, "error") ?? "?"}`;
     case "organization.context_added":

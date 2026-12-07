@@ -321,9 +321,21 @@ pub fn render_supervisor(
         l.max_depth,
         l.max_corrections,
     ));
-    // ADR 0053: one line of usage and budget, never the history behind it.
-    p.push_str(&crate::usage::budget_line(&state.usage, l.max_tokens, l.max_cost_usd));
+    // ADR 0057: a compact budget section (mission, members, what is left), never
+    // the turns behind it.
+    let (total, members) = match &reports.usage {
+        Some(b) => (&b.total, b.members.as_slice()),
+        None => (&state.usage, &[][..]),
+    };
     p.push('\n');
+    p.push_str(&crate::usage::budget_summary(
+        total,
+        members,
+        l.max_tokens,
+        l.max_cost_usd,
+        super::BUDGET_WARN_PERCENT,
+        state.spent_budget().is_some(),
+    ));
     p.push_str(&format!(
         "\n## How to answer\nYou may read the workspace to check the work; do not change files (this session \
          is read-only) and do not start sub-agents yourself. End your final message with exactly one block \

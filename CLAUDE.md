@@ -111,6 +111,12 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   `action.ts`). Which interventions are possible comes from Core (`OrgTaskInfo.actions`/`reassign_to`, pure
   `intervene::user_options` over the request's own `precondition`); never repeat Core's rules in React, and show a
   result only from Core's answer.
+- Default team budgets (ADR 0057): `Limits::with_default_budget` at start (`DEFAULT_MAX_COST_USD` $25 estimated,
+  `DEFAULT_MAX_TOKENS` 10M measured, unless the project sets them); `budget_watch` journals `organization.budget_warning`
+  once per `budget_revision` at 80%; at 100% `schedule()` waits. Only `organizations.set_budget` (`Input::SetBudget`,
+  compare-and-swap on `expected_revision`, `organization.budget_changed`) changes a team's budget; `SetLimits` keeps it.
+  The lead's "## Budget" section is `usage::budget_summary` from `Reports.usage`, rebuilt before every turn. UI
+  `features/workflows/BudgetCard.tsx`. Never raise, reset or remove a budget automatically or from an agent's output.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.

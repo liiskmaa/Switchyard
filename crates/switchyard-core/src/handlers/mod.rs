@@ -278,6 +278,10 @@ pub(crate) async fn dispatch(conn: &Connection, method: &str, params: Value) -> 
             })
             .await
         }
+        methods::OrganizationsSetBudget::NAME => {
+            typed::<methods::OrganizationsSetBudget, _, _>(params, |p| organizations::set_budget(state, p))
+                .await
+        }
         methods::OrganizationsIntervene::NAME => {
             typed::<methods::OrganizationsIntervene, _, _>(params, |p| organizations::intervene(state, p))
                 .await

@@ -366,38 +366,142 @@ pub(crate) fn thousands(n: u64) -> String {
     out
 }
 
-/// The one line a supervisor gets about usage and its budget: no history,
-/// no per-turn detail.
-pub fn budget_line(t: &Totals, max_tokens: Option<u64>, max_cost_usd: Option<f64>) -> String {
-    let mut s = format!(
-        "Usage so far: {} tokens measured in {} finished agent turns",
-        thousands(t.total_tokens),
-        t.ended()
+/// Members named one by one in [`budget_summary`]; the rest are summed.
+const SUMMARY_MEMBERS: usize = 6;
+
+/// The supervisor's budget section (ADR 0057): the mission's consumption against
+/// its budget, what is measured and what is an estimate, consumption by member,
+/// what is left, and whether the team waits for the user's approval. A few lines,
+/// never the turns behind them.
+pub fn budget_summary(
+    total: &Totals,
+    members: &[UsageRow],
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    warn_percent: u64,
+    spent: bool,
+) -> String {
+    let mut s = String::from(
+        "## Budget\nSwitchyard enforces this team's budget; you cannot raise it. These are the whole mission's figures \
+         from Switchyard's records: use them, and do not ask members for usage.\n",
     );
-    if t.turns_without_tokens > 0 {
-        let n = t.turns_without_tokens;
-        s.push_str(&format!(
-            " ({n} {} no token counts, so this is a lower bound)",
-            if n == 1 { "turn reported" } else { "turns reported" }
-        ));
-    }
-    s.push('.');
-    if let Some(m) = max_tokens {
-        s.push_str(&format!(
-            " Token limit {}: {} left.",
-            thousands(m),
-            thousands(m.saturating_sub(t.total_tokens))
-        ));
-    }
-    if let Some(m) = max_cost_usd {
-        match t.estimated_cost_usd {
-            Some(c) => s.push_str(&format!(
-                " Cost limit ${m:.2}, counted on API-price estimates where the CLI reports one: ${c:.2} so far."
-            )),
-            None => s.push_str(&format!(
-                " Cost limit ${m:.2}: no turn reported a cost estimate, so it cannot be checked yet."
-            )),
+    let pct = |used: f64, max: f64| (used * 100.0 / max).floor() as u64;
+    let mut warn = false;
+    // Tokens: measured for every provider that reports them.
+    let lower = total.turns_without_tokens > 0;
+    let tokens = match total.token_coverage() {
+        Coverage::None => "no agent turn has finished yet".to_owned(),
+        Coverage::Unavailable => "no finished turn reported token counts".to_owned(),
+        _ => format!(
+            "{}{} measured{}",
+            if lower { "at least " } else { "" },
+            thousands(total.total_tokens),
+            if lower {
+                {
+                    let n = total.turns_without_tokens;
+                    format!(" ({n} {} no counts)", if n == 1 { "turn reported" } else { "turns reported" })
+                }
+            } else {
+                String::new()
+            }
+        ),
+    };
+    let measured = matches!(total.token_coverage(), Coverage::Partial | Coverage::Measured);
+    match max_tokens {
+        Some(m) if m > 0 && !measured => {
+            s.push_str(&format!("- Tokens: {tokens}; budget {}.", thousands(m)));
         }
+        Some(m) if m > 0 => {
+            let p = pct(total.total_tokens as f64, m as f64);
+            warn |= p >= warn_percent;
+            s.push_str(&format!(
+                "- Tokens: {tokens} of {} ({p}%), {} left.",
+                thousands(m),
+                thousands(m.saturating_sub(total.total_tokens))
+            ));
+        }
+        _ => s.push_str(&format!("- Tokens: {tokens}; no token budget.")),
+    }
+    if total.total_tokens > 0 {
+        s.push_str(&format!(
+            " Of these: {} uncached input, {} cached input (context read again), {} output.",
+            thousands(total.input_tokens.saturating_sub(total.cached_input_tokens)),
+            thousands(total.cached_input_tokens),
+            thousands(total.output_tokens)
+        ));
+    }
+    s.push('\n');
+    // Cost: an estimate, and only for providers that report one.
+    let no_cost = if total.turns_without_cost > 0 {
+        let n = total.turns_without_cost;
+        format!(
+            " {n} {} (Codex and Gemini report no cost) {} not in it, so it is a lower bound.",
+            if n == 1 { "turn" } else { "turns" },
+            if n == 1 { "is" } else { "are" }
+        )
+    } else {
+        String::new()
+    };
+    match (max_cost_usd, total.estimated_cost_usd) {
+        (Some(m), Some(c)) if m > 0.0 => {
+            let p = pct(c, m);
+            warn |= p >= warn_percent;
+            s.push_str(&format!(
+                "- Cost: ${c:.2} of ${m:.2} ({p}%), an API-price estimate of Claude's turns, ${:.2} left.{no_cost}\n",
+                (m - c).max(0.0)
+            ));
+        }
+        (Some(m), None) => s.push_str(&format!(
+            "- Cost: budget ${m:.2}; no finished turn reported a cost estimate yet, so the token budget is the \
+             one that applies.\n"
+        )),
+        (None, Some(c)) => s.push_str(&format!("- Cost: ${c:.2} (API-price estimate); no cost budget.{no_cost}\n")),
+        _ => {}
+    }
+    // By member, largest first.
+    let mut rows: Vec<&UsageRow> = members.iter().filter(|r| r.totals.turns > 0).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.totals.total_tokens));
+    if !rows.is_empty() {
+        let name = |r: &UsageRow| r.agent.clone().unwrap_or_else(|| r.roles.join("/"));
+        let one = |r: &UsageRow| {
+            let t = &r.totals;
+            let cost = match t.estimated_cost_usd {
+                Some(c) => format!("${c:.2}"),
+                None => "no cost reported".to_owned(),
+            };
+            let tokens = if t.turns_without_tokens >= t.turns {
+                "token counts unavailable".to_owned()
+            } else {
+                format!(
+                    "{}{} tokens",
+                    if t.turns_without_tokens > 0 { "≥" } else { "" },
+                    thousands(t.total_tokens)
+                )
+            };
+            format!(
+                "{} {tokens}, {cost} ({} {})",
+                name(r),
+                t.turns,
+                if t.turns == 1 { "turn" } else { "turns" }
+            )
+        };
+        let mut parts: Vec<String> = rows.iter().take(SUMMARY_MEMBERS).map(|r| one(r)).collect();
+        if rows.len() > SUMMARY_MEMBERS {
+            let rest: u64 = rows.iter().skip(SUMMARY_MEMBERS).map(|r| r.totals.total_tokens).sum();
+            parts.push(format!("{} others {} tokens", rows.len() - SUMMARY_MEMBERS, thousands(rest)));
+        }
+        s.push_str(&format!("- By member: {}.\n", parts.join("; ")));
+    }
+    if spent {
+        s.push_str(
+            "- Spent: the budget is used up. No new work starts until the user raises it; a raise is the user's \
+             decision alone.\n",
+        );
+    } else if warn {
+        s.push_str(&format!(
+            "- Warning: {warn_percent}% or more of a budget is used. Delegate only what the objective still needs, \
+             narrow the scope, or finish with the accepted work. At 100% the team stops until the user raises it.\n"
+        ));
     }
     s
 }
@@ -530,39 +634,100 @@ mod tests {
         assert_eq!(b.models.len(), 2);
     }
 
-    #[test]
-    fn the_supervisors_line_is_short_and_says_what_is_a_lower_bound() {
+    fn row(agent: &str, provider: &str, tokens: Option<u64>, cost: Option<f64>, turns: u32) -> UsageRow {
         let mut t = Totals::default();
-        t.add(&Turn {
-            ended: Ended::Completed,
-            tokens: Some(Tokens { total_tokens: 123_456, ..Tokens::default() }),
-            cost_usd: Some(1.234),
-            retry: false,
-        });
-        t.add(&Turn { ended: Ended::Failed, tokens: None, cost_usd: None, retry: false });
-        let line = budget_line(&t, Some(500_000), Some(5.0));
-        assert_eq!(
-            line,
-            "Usage so far: 123,456 tokens measured in 2 finished agent turns (1 turn reported no token counts, so this \
-             is a lower bound). Token limit 500,000: 376,544 left. Cost limit $5.00, counted on API-price \
-             estimates where the CLI reports one: $1.23 so far."
-        );
-        assert!(line.len() < 400);
-        // Codex or Gemini only: no estimate is not $0.
-        let mut codex = Totals::default();
-        codex.add(&Turn {
-            ended: Ended::Completed,
-            tokens: Some(Tokens::default()),
-            cost_usd: None,
-            retry: false,
-        });
-        let line = budget_line(&codex, None, Some(5.0));
+        for _ in 0..turns {
+            t.add(&Turn {
+                ended: Ended::Completed,
+                tokens: tokens.map(|n| Tokens {
+                    input_tokens: n / turns as u64 * 9 / 10,
+                    cached_input_tokens: n / turns as u64 / 2,
+                    output_tokens: n / turns as u64 / 10,
+                    total_tokens: n / turns as u64,
+                }),
+                cost_usd: cost.map(|c| c / turns as f64),
+                retry: false,
+            });
+        }
+        UsageRow {
+            agent: Some(agent.into()),
+            roles: vec![],
+            provider: provider.into(),
+            model: None,
+            tasks: vec![],
+            sessions: 1,
+            totals: t,
+        }
+    }
+
+    fn sum(rows: &[UsageRow]) -> Totals {
+        let mut t = Totals::default();
+        for r in rows {
+            t.merge(&r.totals);
+        }
+        t
+    }
+
+    /// ADR 0057: a mixed team. Tokens count everyone, split into uncached,
+    /// cached and output; the cost is Claude's estimate only and says so.
+    #[test]
+    fn the_budget_summary_counts_a_mixed_team_and_names_what_is_estimated() {
+        let rows = vec![
+            row("lead", "claude", Some(2_000_000), Some(4.0), 2),
+            row("coder", "codex", Some(3_000_000), None, 3),
+        ];
+        let s = budget_summary(&sum(&rows), &rows, Some(10_000_000), Some(25.0), 80, false);
+        assert!(s.starts_with("## Budget\n"), "{s}");
+        assert!(s.contains("- Tokens: 5,000,000 measured of 10,000,000 (50%), 5,000,000 left."), "{s}");
+        assert!(s.contains("Of these: 2,000,000 uncached input, 2,500,000 cached input (context read again), 500,000 output."), "{s}");
+        assert!(s.contains("- Cost: $4.00 of $25.00 (16%), an API-price estimate of Claude's turns, $21.00 left. 3 turns (Codex and Gemini report no cost) are not in it, so it is a lower bound."), "{s}");
+        assert!(s.contains("- By member: coder 3,000,000 tokens, no cost reported (3 turns); lead 2,000,000 tokens, $4.00 (2 turns)."), "{s}");
+        assert!(s.contains("do not ask members for usage"));
+        assert!(!s.contains("Warning") && !s.contains("Spent"), "{s}");
+        assert!(s.len() < 1_200, "compact: {}", s.len());
+    }
+
+    #[test]
+    fn the_budget_summary_warns_at_the_threshold_and_says_when_it_is_spent() {
+        let rows = vec![row("lead", "claude", Some(800), Some(1.0), 1)];
+        let s = budget_summary(&sum(&rows), &rows, Some(1_000), Some(25.0), 80, false);
+        assert!(s.contains("(80%), 200 left."), "{s}");
+        assert!(s.contains("- Warning: 80% or more of a budget is used."), "{s}");
+        // The cost alone can warn.
+        let s = budget_summary(&sum(&rows), &rows, Some(1_000_000), Some(1.2), 80, false);
+        assert!(s.contains("- Cost: $1.00 of $1.20 (83%)") && s.contains("- Warning:"), "{s}");
+        let s = budget_summary(&sum(&rows), &rows, Some(800), Some(25.0), 80, true);
+        assert!(s.contains("(100%), 0 left.") && s.contains("- Spent: the budget is used up."), "{s}");
+        assert!(!s.contains("- Warning"), "{s}");
+    }
+
+    /// Missing figures are named, never shown as 0 or as a percentage.
+    #[test]
+    fn the_budget_summary_names_unavailable_and_partial_usage() {
+        let none = budget_summary(&Totals::default(), &[], Some(1_000), Some(5.0), 80, false);
+        assert!(none.contains("- Tokens: no agent turn has finished yet; budget 1,000."), "{none}");
+        assert!(none.contains("no finished turn reported a cost estimate yet"), "{none}");
+        let gemini = vec![row("coder", "gemini", None, None, 2)];
+        let s = budget_summary(&sum(&gemini), &gemini, Some(1_000), Some(5.0), 80, false);
+        assert!(s.contains("- Tokens: no finished turn reported token counts; budget 1,000."), "{s}");
+        assert!(!s.contains("(0%)") && !s.contains("$0.00"), "{s}");
+        let mut mixed = vec![row("lead", "claude", Some(500), Some(0.5), 1)];
+        mixed.extend(gemini);
+        let s = budget_summary(&sum(&mixed), &mixed, Some(1_000), None, 80, false);
         assert!(
-            line.ends_with(
-                "Cost limit $5.00: no turn reported a cost estimate, so it cannot be checked yet."
-            ),
-            "{line}"
+            s.contains("- Tokens: at least 500 measured (2 turns reported no counts) of 1,000 (50%)"),
+            "{s}"
         );
-        assert!(!line.contains("$0"));
+        assert!(s.contains("coder token counts unavailable, no cost reported (2 turns)"), "{s}");
+    }
+
+    #[test]
+    fn the_budget_summary_lists_the_largest_members_and_sums_the_rest() {
+        let rows: Vec<UsageRow> =
+            (1..=9).map(|i| row(&format!("m{i}"), "claude", Some(i * 100), Some(0.1), 1)).collect();
+        let s = budget_summary(&sum(&rows), &rows, None, None, 80, false);
+        assert!(s.contains("- By member: m9 900 tokens"), "{s}");
+        assert!(s.contains("; 3 others 600 tokens."), "{s}");
+        assert!(s.contains("no token budget"), "{s}");
     }
 }

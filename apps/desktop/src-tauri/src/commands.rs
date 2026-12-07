@@ -30,7 +30,8 @@ use switchyard_protocol::methods::{
 };
 use switchyard_protocol::methods::{
     OrganizationsAnswer, OrganizationsDecideIntervention, OrganizationsDecideScope, OrganizationsGet,
-    OrganizationsInstruct, OrganizationsIntervene, OrganizationsSetSettings, OrganizationsSettings,
+    OrganizationsInstruct, OrganizationsIntervene, OrganizationsSetBudget, OrganizationsSetSettings,
+    OrganizationsSettings,
 };
 use switchyard_protocol::methods::{ShutdownParams, SystemShutdown};
 use switchyard_protocol::methods::{
@@ -130,6 +131,7 @@ const ALLOWED_METHODS: &[&str] = &[
     DiagnosisGet::NAME,
     OrganizationsDecideScope::NAME,
     OrganizationsIntervene::NAME,
+    OrganizationsSetBudget::NAME,
     OrganizationsDecideIntervention::NAME,
     WorkflowsSetStepThrough::NAME,
     WorkflowsPreviewNext::NAME,

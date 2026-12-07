@@ -20,8 +20,11 @@ function modelText(r: UsageRow): string {
 function Figures({ t }: { t: UsageTotals }) {
   return (
     <>
-      <span title={`${t.input_tokens.toLocaleString()} input tokens, ${t.cached_input_tokens.toLocaleString()} of them from cache`}>
-        {tokensText(t, t.input_tokens)} ({tokensText(t, t.cached_input_tokens)} cached)
+      <span title="Input tokens the provider processed fresh">
+        {tokensText(t, Math.max(0, t.input_tokens - t.cached_input_tokens))}
+      </span>
+      <span title="Input tokens read again from the provider's cache (the conversation so far)">
+        {tokensText(t, t.cached_input_tokens)}
       </span>
       <span>{tokensText(t, t.output_tokens)}</span>
       <span className="usage-total">{tokensText(t)}</span>
@@ -48,7 +51,7 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
         </p>
       ) : null}
       <ul className="usage-budget">
-        {budgetLines(o.limits, t).map((l) => (
+        {budgetLines(o.limits, t, o.usage).map((l) => (
           <li key={l.label} className={l.lowerBound ? "muted" : undefined}>
             {l.label}
           </li>
@@ -59,7 +62,8 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
           <span>Member</span>
           <span>Provider · model</span>
           <span>Turns</span>
-          <span>Input</span>
+          <span>Uncached in</span>
+          <span>Cached in</span>
           <span>Output</span>
           <span>Total</span>
           <span>Est. cost</span>
@@ -80,7 +84,8 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
           <span>Provider · model</span>
           <span />
           <span>Turns</span>
-          <span>Input</span>
+          <span>Uncached in</span>
+          <span>Cached in</span>
           <span>Output</span>
           <span>Total</span>
           <span>Est. cost</span>
@@ -95,8 +100,9 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
         ))}
       </div>
       <p className="muted small">
-        Tokens are what each CLI reported per turn. Est. cost is Claude's price of a turn at API rates; Codex and Gemini
-        report none. It is not what a subscription login pays, and no provider reports actual billing.
+        Tokens are measured: what each CLI reported per turn. Cached input is context the provider read again from its
+        cache. Est. cost is an estimate: Claude's price of a turn at API rates; Codex and Gemini report none. It is not
+        what a subscription login pays, and no provider reports actual billing.
       </p>
     </div>
   );

@@ -587,6 +587,18 @@ pub enum DomainEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<String>,
     },
+    /// The user changed a team's budget (ADR 0057): `before`/`after` are
+    /// `{max_cost_usd, max_tokens}`; `revision` is the new budget revision.
+    #[serde(rename = "organization.budget_changed")]
+    OrganizationBudgetChanged {
+        before: serde_json::Value,
+        after: serde_json::Value,
+        revision: u32,
+        by: String,
+    },
+    /// The team reached the warning share of its budget (ADR 0057).
+    #[serde(rename = "organization.budget_warning")]
+    OrganizationBudgetWarning { text: String },
     #[serde(rename = "organization.escalated")]
     OrganizationEscalated { by: String, to: String, question: String },
     /// A supervisor's directive did not fit the organization or its limits; nothing changed.
@@ -701,6 +713,8 @@ impl DomainEvent {
             Self::OrganizationEscalated { .. } => "organization.escalated",
             Self::OrganizationScopeProposed { .. } => "organization.scope_proposed",
             Self::OrganizationIntervention { .. } => "organization.intervention",
+            Self::OrganizationBudgetChanged { .. } => "organization.budget_changed",
+            Self::OrganizationBudgetWarning { .. } => "organization.budget_warning",
             Self::OrganizationGoalChecked { .. } => "organization.goal_checked",
             Self::OrganizationDirectiveRejected { .. } => "organization.directive_rejected",
             Self::OrganizationContextAdded { .. } => "organization.context_added",

@@ -617,8 +617,25 @@ commands inside the workspace run without asking; see
 | Supervision turns | 30 | total supervisor turns |
 | Minutes before it pauses | 240 | wall-clock budget, then it waits for you |
 
-Also fixed for now: 1 session at a time per team, 1 automatic retry of a failed turn; cost and
-token limits are off.
+Also fixed for now: 1 session at a time per team, 1 automatic retry of a failed turn.
+
+**Budget for new teams:**
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Token budget per team | 10,000,000 | measured tokens, every provider that reports them (cache reads included) |
+| Cost budget per team | $25 | estimated at API prices, Claude's turns only (Codex and Gemini report no cost) |
+
+**How the budget works:**
+- Every new team gets one. Leave a field empty for the default; you can't turn budgets off.
+- At 80% of either budget, you and the team's lead are warned once.
+- At 100%, no new work starts and the team waits for you. **Resume** doesn't lift it.
+- To continue, open the task's **Budget** card and choose **Change budget…**: only that team
+  changes, and the change is recorded.
+- Changing these settings affects teams started later. It never raises or resets a running team's
+  budget.
+- Usage arrives when a turn ends, so a single long turn can go past the budget before the team
+  stops.
 
 **Your estimates**: for each provider and skill (reasoning, coding, research, review,
 documentation, testing, long context) pick *Not set*, *Basic*, *Good*, *Strong* or *Never use for

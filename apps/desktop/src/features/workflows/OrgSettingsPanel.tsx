@@ -15,6 +15,11 @@ const LEVEL_LABEL: Record<SkillLevel, string> = {
   strong: "Strong",
   unsupported: "Never use for this",
 };
+/** Applied to a new team when the project sets no budget (ADR 0057; Core's `DEFAULT_MAX_*`). */
+const BUDGETS: { key: "max_tokens" | "max_cost_usd"; label: string; placeholder: string; step: string }[] = [
+  { key: "max_tokens", label: "Token budget per team (measured)", placeholder: "10000000 (default)", step: "1" },
+  { key: "max_cost_usd", label: "Cost budget per team, $ (estimated, Claude only)", placeholder: "25 (default)", step: "0.01" },
+];
 const LIMITS: { key: keyof OrgLimits; label: string }[] = [
   { key: "max_agents", label: "Agents per task" },
   { key: "max_depth", label: "Levels of supervision" },
@@ -69,6 +74,30 @@ export function OrgSettingsPanel({ project }: { project: Project }) {
               min={1}
               value={String(l[key] ?? "")}
               onChange={(e) => setLimits({ ...(limits ?? {}), [key]: Number(e.target.value) })}
+            />
+          </label>
+        ))}
+      </div>
+      <h3 className="policy-section">Budget for new teams</h3>
+      <p className="small muted">
+        Every new team gets a budget: at 80% the lead and you are warned, at 100% the team stops until you raise its
+        budget on the team&apos;s page. Leave a field empty for the default. A change here applies to teams started
+        later; it never raises or resets a running team&apos;s budget.
+      </p>
+      <div className="org-limits">
+        {BUDGETS.map(({ key, label, placeholder, step }) => (
+          <label key={key} className="field">
+            <span className="small">{label}</span>
+            <input
+              className="input"
+              type="number"
+              min={0}
+              step={step}
+              placeholder={placeholder}
+              value={l[key] == null ? "" : String(l[key])}
+              onChange={(e) =>
+                setLimits({ ...(limits ?? {}), [key]: e.target.value === "" ? null : Number(e.target.value) })
+              }
             />
           </label>
         ))}

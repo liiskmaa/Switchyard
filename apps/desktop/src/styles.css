@@ -450,7 +450,7 @@ button { font: inherit; color: inherit; }
 .usage-table { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
 .usage-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(0, 1.1fr) minmax(0, 0.6fr) minmax(0, 0.6fr) minmax(0, 0.7fr);
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(0, 0.7fr) minmax(0, 0.7fr) minmax(0, 0.6fr) minmax(0, 0.6fr) minmax(0, 0.7fr);
   gap: 10px;
   align-items: center;
   padding: 6px 10px;
@@ -461,6 +461,13 @@ button { font: inherit; color: inherit; }
 .usage-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-head { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
 .usage-total { font-weight: 600; }
+.budget-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.budget-card p { margin: 0; }
+.budget-card-warning { border-color: rgb(215 164 60 / 0.45); background: var(--warn-soft); }
+.budget-card-spent { border-color: rgb(215 164 60 / 0.6); background: var(--warn-soft); }
+.budget-raise { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.budget-raise label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.budget-raise input { width: 140px; }
 
 /* Workspaces ---------------------------------------------------------------- */
 .notice-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid rgb(215 164 60 / 0.25); }

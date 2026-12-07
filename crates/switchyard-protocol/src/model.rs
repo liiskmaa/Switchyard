@@ -827,6 +827,18 @@ pub struct OrgUsage {
     /// (ADR 0053). Absent from older Cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakdown: Option<switchyard_tasks::usage::Breakdown>,
+    /// The budget's revision, named by `organizations.set_budget` (ADR 0057).
+    #[serde(default)]
+    pub budget_revision: u32,
+    /// The budget is used up: no new work starts until the user raises it.
+    #[serde(default)]
+    pub budget_spent: bool,
+    /// Whole percent of the token budget used (measured tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_percent: Option<u64>,
+    /// Whole percent of the cost budget used (Claude's API-price estimates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_percent: Option<u64>,
 }
 
 /// One entry of the shared engineering context.

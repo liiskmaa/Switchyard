@@ -241,7 +241,26 @@ impl Default for Limits {
     }
 }
 
+/// The default mission budget (ADR 0057), from the journal of every team run before
+/// it: completed missions used at most $18.17 and 2.64M tokens, runaway ones 10.8M
+/// to 86M tokens and up to $71. A team started without a budget of its own gets
+/// these. Cost bounds Claude's turns (the only provider that reports a cost estimate);
+/// tokens bound every provider.
+pub const DEFAULT_MAX_COST_USD: f64 = 25.0;
+pub const DEFAULT_MAX_TOKENS: u64 = 10_000_000;
+/// At this share of either budget the lead and the user are warned once.
+pub const BUDGET_WARN_PERCENT: u64 = 80;
+
 impl Limits {
+    /// The limits a new team starts with: a missing budget becomes the default,
+    /// so no team runs without one (ADR 0057).
+    #[must_use]
+    pub fn with_default_budget(mut self) -> Self {
+        self.max_cost_usd.get_or_insert(DEFAULT_MAX_COST_USD);
+        self.max_tokens.get_or_insert(DEFAULT_MAX_TOKENS);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let range = |name: &str, v: u32, lo: u32, hi: u32| {
             if (lo..=hi).contains(&v) { Ok(()) } else { Err(format!("{name} must be between {lo} and {hi}")) }
@@ -496,6 +515,13 @@ pub struct OrgState {
     /// The whole account behind `tokens` and `cost_usd`.
     #[serde(default)]
     pub usage: crate::usage::Totals,
+    /// Changes of this team's budget by the user (ADR 0057): a change names the
+    /// revision it replaces, so a stale request cannot raise it.
+    #[serde(default)]
+    pub budget_revision: u32,
+    /// The budget revision the 80% warning was given for (once per revision).
+    #[serde(default)]
+    pub budget_warned: Option<u32>,
     /// Every supervisor session the team ran, with its supervisor's key (the
     /// usage attribution; `sessions` keeps only the current one per supervisor).
     #[serde(default)]
@@ -671,7 +697,19 @@ pub enum Input {
         now_ms: i64,
     },
     /// Limits changed (the user raised them in the project settings).
+    /// The project's limits changed. A running team takes the new limits but
+    /// keeps its own budget: only `SetBudget` changes that (ADR 0057).
     SetLimits(Limits),
+    /// The user changes this team's budget (ADR 0057). `None` keeps a value;
+    /// a budget is never removed. Refused unless `expected_revision` is the
+    /// current one. A team waiting at its spent budget continues when the new
+    /// budget is no longer spent.
+    SetBudget {
+        max_cost_usd: Option<f64>,
+        max_tokens: Option<u64>,
+        expected_revision: u32,
+        now_ms: i64,
+    },
     /// Delivery sent the finished objective back (a failed validation, a
     /// blocker): the lead supervisor continues with the user's note.
     Reopen {
@@ -766,7 +804,7 @@ pub enum Action {
 }
 
 /// A journal-worthy change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Created,
     AgentAdded {
@@ -811,6 +849,16 @@ pub enum Change {
     /// An intervention was requested or changed status (ADR 0055).
     Intervention {
         id: u32,
+    },
+    /// The user changed the team's budget (ADR 0057).
+    BudgetChanged {
+        before: Budget,
+        after: Budget,
+        revision: u32,
+    },
+    /// The team reached the warning share of its budget (ADR 0057).
+    BudgetWarning {
+        text: String,
     },
     Done {
         summary: String,
@@ -863,6 +911,24 @@ impl OrgState {
         self.spent_budget().or_else(|| self.spent_turns())
     }
 
+    /// The team's current budget (ADR 0057).
+    pub fn budget(&self) -> Budget {
+        Budget { max_cost_usd: self.limits.max_cost_usd, max_tokens: self.limits.max_tokens }
+    }
+
+    /// The share of each budget used, on what was measured (a lower bound when
+    /// some turns reported nothing). Cost: Claude's API-price estimates only.
+    pub fn budget_use(&self) -> BudgetUse {
+        let l = &self.limits;
+        BudgetUse {
+            tokens_percent: l.max_tokens.filter(|m| *m > 0).map(|m| self.tokens.saturating_mul(100) / m),
+            cost_percent: match (l.max_cost_usd, self.usage.estimated_cost_usd) {
+                (Some(m), Some(c)) if m > 0.0 => Some((c * 100.0 / m).floor() as u64),
+                _ => None,
+            },
+        }
+    }
+
     /// The measured usage of the team's sessions (ADR 0053). Called by Core
     /// before every decision, so a decision that could start work sees every
     /// turn that ended before it, failed and interrupted ones included.
@@ -875,7 +941,7 @@ impl OrgState {
     /// Limits are enforced on what was measured: turns without token counts or
     /// cost estimates are not counted as anything, so the figure is a lower
     /// bound, and the reason says so.
-    fn spent_budget(&self) -> Option<String> {
+    pub fn spent_budget(&self) -> Option<String> {
         let l = &self.limits;
         if l.max_cost_usd.is_some_and(|m| self.cost_usd >= m) {
             let gap = match self.usage.turns_without_cost {
@@ -886,8 +952,8 @@ impl OrgState {
                 ),
             };
             return Some(format!(
-                "the organization reached its cost limit (${:.2} estimated at API prices{gap}). Raise it in the \
-                 project settings to continue.",
+                "the organization reached its cost limit (${:.2} estimated at API prices{gap}). Raise this team's budget \
+                 to continue.",
                 self.cost_usd
             ));
         }
@@ -900,8 +966,8 @@ impl OrgState {
                 ),
             };
             return Some(format!(
-                "the organization reached its token limit ({} tokens measured{gap}). Raise it in the project \
-                 settings to continue.",
+                "the organization reached its token limit ({} tokens measured{gap}). Raise this team's budget to \
+                 continue.",
                 self.tokens
             ));
         }
@@ -1022,6 +1088,7 @@ pub fn decide(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
         _ => None,
     };
     intervene::settle(&mut d, ended.as_deref());
+    budget_watch(&mut d);
     Ok(d)
 }
 
@@ -1100,6 +1167,7 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             schedule(&mut d, *now_ms);
         }
         Input::Instruct { .. } if finished => return Err(OrgError::NotAllowed("the team has finished")),
+        Input::SetBudget { .. } if finished => return Err(OrgError::NotAllowed("the team has finished")),
         _ if finished => return Ok(d),
         Input::Supervised { agent, directive, selections, new_ids, now_ms } => {
             let Activity::Supervising { checkpoint } = &state.activity else { return Ok(d) };
@@ -1586,9 +1654,97 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             d.state.activity = Activity::Idle;
             d.state.queue.clear();
         }
-        Input::SetLimits(l) => d.state.limits = l.clone(),
+        Input::SetLimits(l) => {
+            // A project-wide change never raises, lowers or removes a running
+            // team's budget (ADR 0057).
+            let (cost, tokens) = (d.state.limits.max_cost_usd, d.state.limits.max_tokens);
+            d.state.limits = l.clone();
+            d.state.limits.max_cost_usd = cost;
+            d.state.limits.max_tokens = tokens;
+        }
+        Input::SetBudget { max_cost_usd, max_tokens, expected_revision, now_ms } => {
+            if *expected_revision != state.budget_revision {
+                return Err(OrgError::Refused(format!(
+                    "the budget changed since you looked at it (revision {} now, not {expected_revision}); \
+                     review the current budget and try again",
+                    state.budget_revision
+                )));
+            }
+            if max_cost_usd.is_none() && max_tokens.is_none() {
+                return Err(OrgError::Refused("name a new cost or token budget".into()));
+            }
+            if max_cost_usd.is_some_and(|c| !(c > 0.0 && c.is_finite())) {
+                return Err(OrgError::Refused("the cost budget must be a positive amount".into()));
+            }
+            if *max_tokens == Some(0) {
+                return Err(OrgError::Refused("the token budget must be positive".into()));
+            }
+            let before = state.budget();
+            let was_spent = state.spent_budget().is_some();
+            if let Some(c) = max_cost_usd {
+                d.state.limits.max_cost_usd = Some(*c);
+            }
+            if let Some(t) = max_tokens {
+                d.state.limits.max_tokens = Some(*t);
+            }
+            d.state.budget_revision += 1;
+            d.changes.push(Change::BudgetChanged {
+                before,
+                after: d.state.budget(),
+                revision: d.state.budget_revision,
+            });
+            // The user's new budget is the authorization to continue a team that
+            // stopped at the old one; any other spent limit still holds it.
+            if was_spent && state.status == OrgStatus::Waiting && d.state.spent_budget().is_none() {
+                d.state.status = OrgStatus::Running;
+                d.state.reason = None;
+                d.changes.push(Change::Resumed);
+                schedule(&mut d, *now_ms);
+            }
+        }
     }
     Ok(d)
+}
+
+/// The team's budget: what limits its cost and tokens (ADR 0057).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Budget {
+    pub max_cost_usd: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+
+/// How much of each budget is used, in whole percent of what was measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BudgetUse {
+    pub tokens_percent: Option<u64>,
+    pub cost_percent: Option<u64>,
+}
+
+impl BudgetUse {
+    pub fn highest(&self) -> Option<u64> {
+        self.tokens_percent.max(self.cost_percent)
+    }
+}
+
+/// Warns once per budget revision when a running team reaches
+/// [`BUDGET_WARN_PERCENT`] of either budget; the lead sees it in its budget
+/// summary, the user in the journal and the team's status.
+fn budget_watch(d: &mut Decision) {
+    if matches!(d.state.status, OrgStatus::Done | OrgStatus::Cancelled)
+        || d.state.budget_warned == Some(d.state.budget_revision)
+        || d.state.spent_budget().is_some()
+    {
+        return;
+    }
+    let used = d.state.budget_use();
+    let Some(p) = used.highest().filter(|p| *p >= BUDGET_WARN_PERCENT) else { return };
+    d.state.budget_warned = Some(d.state.budget_revision);
+    let what = if used.tokens_percent == Some(p) { "token" } else { "cost" };
+    d.changes.push(Change::BudgetWarning {
+        text: format!(
+            "The team has used {p}% of its {what} budget. At 100% it stops until you raise the budget."
+        ),
+    });
 }
 
 /// The user decided to continue: one more attempt at a task the loop guard

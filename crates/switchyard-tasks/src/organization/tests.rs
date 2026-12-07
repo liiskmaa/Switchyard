@@ -64,6 +64,8 @@ fn empty() -> OrgState {
         cost_usd: 0.0,
         tokens: 0,
         usage: Default::default(),
+        budget_revision: 0,
+        budget_warned: None,
         supervisor_sessions: Default::default(),
         question_from: None,
         final_summary: None,
@@ -2126,4 +2128,160 @@ mod interventions {
             (&s.tasks, &s.agents, &s.activity, &s.interventions, &s.queue)
         );
     }
+}
+
+fn measured(tokens: u64, cost: Option<f64>) -> crate::usage::Totals {
+    use crate::usage::{Ended, Tokens, Totals, Turn};
+    let mut t = Totals::default();
+    t.add(&Turn {
+        ended: Ended::Completed,
+        tokens: Some(Tokens { total_tokens: tokens, ..Tokens::default() }),
+        cost_usd: cost,
+        retry: false,
+    });
+    t
+}
+
+/// A planned team, idle, with the given budget and measured usage.
+fn budgeted(max_tokens: u64, used: u64) -> OrgState {
+    let mut s = supervise(&started(), LEAD, PLAN).state;
+    s.activity = Activity::Idle;
+    s.queue.clear();
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    s.limits.max_tokens = Some(max_tokens);
+    s.limits.max_cost_usd = Some(25.0);
+    s.set_usage(measured(used, Some(1.0)));
+    s
+}
+
+fn set_budget(s: &OrgState, tokens: Option<u64>, cost: Option<f64>, rev: u32) -> Result<Decision, OrgError> {
+    decide(
+        s,
+        &Input::SetBudget { max_cost_usd: cost, max_tokens: tokens, expected_revision: rev, now_ms: T0 + 9 },
+    )
+}
+
+/// ADR 0057: a new team gets the default budget unless the project set one.
+#[test]
+fn new_teams_get_the_default_budget_and_keep_a_projects_own() {
+    let l = Limits::default().with_default_budget();
+    assert_eq!((l.max_cost_usd, l.max_tokens), (Some(DEFAULT_MAX_COST_USD), Some(DEFAULT_MAX_TOKENS)));
+    assert_eq!((DEFAULT_MAX_COST_USD, DEFAULT_MAX_TOKENS, BUDGET_WARN_PERCENT), (25.0, 10_000_000, 80));
+    let own = Limits { max_tokens: Some(150), ..Limits::default() }.with_default_budget();
+    assert_eq!((own.max_cost_usd, own.max_tokens), (Some(25.0), Some(150)));
+}
+
+/// At 80% the lead and the user are warned once per budget revision; at 100%
+/// no new work starts, and Resume does not lift it.
+#[test]
+fn the_budget_warns_once_at_80_percent_and_stops_new_work_at_100() {
+    let s = budgeted(1_000, 790);
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap();
+    assert!(!d.changes.iter().any(|c| matches!(c, Change::BudgetWarning { .. })), "79%");
+    let mut s = d.state;
+    s.set_usage(measured(800, Some(1.0)));
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 6 }).unwrap();
+    let warnings: Vec<_> = d
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::BudgetWarning { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        vec![
+            "The team has used 80% of its token budget. At 100% it stops until you raise the budget."
+                .to_owned()
+        ]
+    );
+    assert_eq!(d.state.budget_warned, Some(0));
+    let again = decide(&d.state, &Input::Tick { now_ms: T0 + 7 }).unwrap();
+    assert!(!again.changes.iter().any(|c| matches!(c, Change::BudgetWarning { .. })), "once per revision");
+
+    let mut s = again.state;
+    s.activity = Activity::Idle;
+    s.enqueue(LEAD, ROOT, CheckpointItem::Plan);
+    s.set_usage(measured(1_000, Some(1.0)));
+    let d = decide(&s, &Input::Tick { now_ms: T0 + 8 }).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    assert_eq!(d.action, Action::None, "no turn starts at a spent budget");
+    assert!(d.state.reason.as_deref().unwrap().contains("Raise this team's budget to continue."));
+    // Resume is not a raise.
+    let r = decide(&d.state, &Input::Resume { now_ms: T0 + 9 }).unwrap();
+    assert_eq!(r.state.status, OrgStatus::Waiting, "{:?}", r.state.reason);
+    assert_eq!(r.state.limits.max_tokens, Some(1_000));
+}
+
+/// Only the user's explicit raise, against the revision they saw, changes a
+/// team's budget; the team then continues.
+#[test]
+fn only_an_explicit_raise_on_the_current_revision_changes_the_budget() {
+    let mut s = budgeted(1_000, 1_000);
+    s = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap().state;
+    assert_eq!(s.status, OrgStatus::Waiting);
+
+    let stale = set_budget(&s, Some(5_000), None, 1).unwrap_err();
+    assert!(matches!(&stale, OrgError::Refused(m) if m.contains("revision 0 now, not 1")), "{stale:?}");
+    assert!(matches!(set_budget(&s, None, None, 0), Err(OrgError::Refused(_))));
+    assert!(matches!(set_budget(&s, Some(0), None, 0), Err(OrgError::Refused(_))));
+    assert!(matches!(set_budget(&s, None, Some(-1.0), 0), Err(OrgError::Refused(_))));
+    assert!(matches!(set_budget(&s, None, Some(f64::NAN), 0), Err(OrgError::Refused(_))));
+
+    // A raise that is still spent records the change and keeps waiting.
+    let d = set_budget(&s, Some(1_000), Some(30.0), 0).unwrap();
+    assert_eq!(d.state.status, OrgStatus::Waiting);
+    assert_eq!(d.state.budget_revision, 1);
+
+    let d = set_budget(&d.state, Some(5_000), None, 1).unwrap();
+    assert_eq!(
+        d.changes[0],
+        Change::BudgetChanged {
+            before: Budget { max_cost_usd: Some(30.0), max_tokens: Some(1_000) },
+            after: Budget { max_cost_usd: Some(30.0), max_tokens: Some(5_000) },
+            revision: 2,
+        }
+    );
+    assert!(d.changes.contains(&Change::Resumed));
+    assert_eq!((d.state.status, d.state.reason.clone()), (OrgStatus::Running, None));
+    assert!(matches!(d.action, Action::Supervise { .. }), "the lead's turn starts: {:?}", d.action);
+    // 20% of the new budget: no warning, and a later 80% warns for the new revision.
+    let mut s = d.state;
+    s.activity = Activity::Idle;
+    s.set_usage(measured(4_000, Some(1.0)));
+    let w = decide(&s, &Input::Tick { now_ms: T0 + 10 }).unwrap();
+    assert_eq!(w.state.budget_warned, Some(2));
+
+    let mut done = w.state;
+    done.status = OrgStatus::Cancelled;
+    assert!(matches!(set_budget(&done, Some(9_000), None, 2), Err(OrgError::NotAllowed(_))));
+}
+
+/// No silent reset: a project settings change reaches a running team's other
+/// limits but never its budget, and a project without a budget removes none.
+#[test]
+fn project_limit_changes_never_touch_a_running_teams_budget() {
+    let s = budgeted(1_000, 1_000);
+    let s = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap().state;
+    let project = Limits { max_tokens: Some(50_000), max_cost_usd: None, max_agents: 9, ..Limits::default() };
+    let d = decide(&s, &Input::SetLimits(project)).unwrap();
+    assert_eq!(d.state.limits.max_agents, 9);
+    assert_eq!(d.state.budget(), Budget { max_cost_usd: Some(25.0), max_tokens: Some(1_000) });
+    assert_eq!((d.state.budget_revision, d.state.status), (0, OrgStatus::Waiting));
+    assert!(d.changes.is_empty(), "{:?}", d.changes);
+}
+
+/// An agent cannot change a budget: budget fields in a directive are not
+/// part of it, and the lead is told they were ignored.
+#[test]
+fn a_directive_cannot_change_the_budget() {
+    let s = budgeted(1_000, 100);
+    let json = r#"{"summary": "Need more room", "max_tokens": 99999999, "budget": {"max_cost_usd": 500}}"#;
+    let dir = directive(json);
+    assert_eq!(dir.unexpected_fields, vec!["budget", "max_tokens"]);
+    let d = supervise(&s, LEAD, json);
+    assert_eq!(d.state.budget(), s.budget());
+    assert_eq!(d.state.budget_revision, 0);
+    assert!(!d.changes.iter().any(|c| matches!(c, Change::BudgetChanged { .. })));
 }

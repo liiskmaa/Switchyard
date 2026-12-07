@@ -458,7 +458,8 @@ impl TaskService {
         };
         let workspace_id = workspace.id;
         let base_commit = workspace.base_commit.clone();
-        let limits = settings.limits.clone();
+        // ADR 0057: no team starts without a budget.
+        let limits = settings.limits.clone().with_default_budget();
         let task_id = task.id;
         let lock = self.workflow_lock(task_id);
         let _guard = lock.lock().await;
@@ -524,6 +525,8 @@ impl TaskService {
                 tokens: 0,
                 usage: Default::default(),
                 supervisor_sessions: Default::default(),
+                budget_revision: 0,
+                budget_warned: None,
                 question_from: None,
                 final_summary: None,
                 sessions: BTreeMap::new(),
@@ -771,13 +774,16 @@ impl TaskService {
     // --- supervision ---------------------------------------------------------------
 
     async fn run_supervision(&self, task_id: Uuid, checkpoint: Checkpoint) -> Result<(), ProtocolError> {
-        let (rec, state, entries) = self
+        let (rec, state, entries, usage) = self
             .storage
             .call(move |c| {
                 let rec = org_store::get(c, task_id)?;
-                let state = state_of(&rec)?;
+                let mut state = state_of(&rec)?;
                 let entries = entries_of(c, task_id)?;
-                Ok((rec, state, entries))
+                // ADR 0057: the budget section shows what the journal has now.
+                let usage = super::usage::breakdown(c, task_id)?;
+                state.set_usage(usage.total.clone());
+                Ok((rec, state, entries, usage))
             })
             .await
             .map_err(errors::storage)?;
@@ -818,6 +824,7 @@ impl TaskService {
             reports.files = write_briefing(&w.path, files).await;
         }
         reports.team = self.team_status_section(&rec, &checkpoint.task).await;
+        reports.usage = Some(usage);
         let prompt = org::render_supervisor(
             &state,
             &checkpoint,
@@ -1763,6 +1770,23 @@ impl TaskService {
         self.organization(task_id).await
     }
 
+    /// The user changes one team's budget (ADR 0057): the request is the
+    /// authorization, bound to the budget revision the user saw.
+    pub async fn set_budget(
+        &self,
+        task_id: Uuid,
+        max_cost_usd: Option<f64>,
+        max_tokens: Option<u64>,
+        expected_revision: u32,
+    ) -> Result<Option<OrganizationInfo>, ProtocolError> {
+        self.org_operator(
+            task_id,
+            Input::SetBudget { max_cost_usd, max_tokens, expected_revision, now_ms: now_ms() },
+        )
+        .await?;
+        self.organization(task_id).await
+    }
+
     /// The user approves or declines a proposed intervention (ADR 0055).
     pub async fn decide_intervention(
         &self,
@@ -1807,15 +1831,15 @@ impl TaskService {
             .storage
             .call(move |c| {
                 let Some(rec) = org_store::find(c, task_id)? else { return Ok(None) };
-                let state = state_of(&rec)?;
+                let mut state = state_of(&rec)?;
                 let entries = org::current(&entries_of(c, task_id)?);
                 let created: BTreeMap<i64, i64> =
                     org_store::context(c, task_id)?.into_iter().map(|r| (r.seq, r.created_at_ms)).collect();
-                let mut info = info(&rec, &state, &entries, &created);
-                // The current account, not the one of the last decision.
+                // The current account, not the one of the last decision: the
+                // budget figures and the status below use it too (ADR 0057).
                 let b = super::usage::breakdown(c, task_id)?;
-                info.usage.tokens = b.total.total_tokens;
-                info.usage.cost_usd = b.total.estimated_cost_usd.unwrap_or(0.0);
+                state.set_usage(b.total.clone());
+                let mut info = info(&rec, &state, &entries, &created);
                 info.usage.breakdown = Some(b);
                 // ADR 0054: the team's picture, from the same facts the lead gets.
                 let facts = svc.team_facts(c, task_id, &state, now_ms())?;
@@ -1915,6 +1939,10 @@ fn info(
             cost_usd: s.cost_usd,
             tokens: s.tokens,
             breakdown: None,
+            budget_revision: s.budget_revision,
+            budget_spent: s.spent_budget().is_some(),
+            tokens_percent: s.budget_use().tokens_percent,
+            cost_percent: s.budget_use().cost_percent,
         },
         question: s.question_from.as_ref().and_then(|_| s.reason.clone()),
         question_from: s.question_from.clone(),
@@ -2250,6 +2278,13 @@ fn decide_in_tx(
                 status: "cancelled".into(),
                 reason: Some(reason.clone()),
             },
+            Change::BudgetChanged { before, after, revision } => DomainEvent::OrganizationBudgetChanged {
+                before: serde_json::to_value(before).map_err(corrupt)?,
+                after: serde_json::to_value(after).map_err(corrupt)?,
+                revision: *revision,
+                by: "user".into(),
+            },
+            Change::BudgetWarning { text } => DomainEvent::OrganizationBudgetWarning { text: text.clone() },
             Change::Created | Change::AgentAdded { .. } | Change::TaskDelegated { .. } => continue,
         };
         drafts.push(draft(event, &ctx)?);

@@ -1362,6 +1362,27 @@ method!(
     OrganizationsGetResult
 );
 
+/// The user changes one team's budget (ADR 0057). A field left out keeps its
+/// value; a budget is never removed. Refused unless `expected_revision` is the
+/// budget revision `organizations.get` showed (`usage.budget_revision`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationsSetBudgetParams {
+    pub task_id: Uuid,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    pub expected_revision: u32,
+}
+
+method!(
+    OrganizationsSetBudget,
+    "organizations.set_budget",
+    OrganizationsSetBudgetParams,
+    OrganizationsGetResult
+);
+
 /// The user's decision on a proposed intervention (ADR 0055).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

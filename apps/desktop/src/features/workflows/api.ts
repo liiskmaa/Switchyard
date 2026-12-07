@@ -42,6 +42,8 @@ export const ACTIVITY_EVENTS = [
   "organization.goal_checked",
   "organization.scope_proposed",
   "organization.directive_rejected",
+  "organization.budget_warning",
+  "organization.budget_changed",
   "task.stuck_changed",
   "task.diagnosed",
 ];
@@ -98,6 +100,12 @@ export const intervene = (
 ) => coreRequest("organizations.intervene", { task_id: taskId, kind, key, ...extra });
 export const decideIntervention = (taskId: string, id: number, approve: boolean) =>
   coreRequest("organizations.decide_intervention", { task_id: taskId, id, approve });
+/** The user's explicit budget change (ADR 0057), bound to the revision they saw. */
+export const setBudget = (
+  taskId: string,
+  change: { max_tokens?: number; max_cost_usd?: number },
+  expectedRevision: number,
+) => coreRequest("organizations.set_budget", { task_id: taskId, ...change, expected_revision: expectedRevision });
 export const answerOrganization = (taskId: string, text: string) =>
   coreRequest("organizations.answer", { task_id: taskId, text });
 export const instructOrganization = (taskId: string, text: string) =>

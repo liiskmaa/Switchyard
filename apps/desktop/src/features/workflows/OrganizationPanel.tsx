@@ -17,6 +17,7 @@ import { cancelWorkflow, getOrganization, isOrganizationEvent, organizationEvent
 import { GoalPanel } from "./GoalPanel";
 import { InterventionsCard } from "./InterventionsCard";
 import { TeamFlow } from "./TeamFlow";
+import { BudgetCard } from "./BudgetCard";
 import { TeamUsage } from "./TeamUsage";
 import { tokensText } from "./usage";
 import { LiveActivity } from "./LiveActivity";
@@ -385,6 +386,13 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
         <summary>Findings, risks and progress ({facts.length})</summary>
         <ContextList entries={facts} empty="Nothing recorded." />
       </details>
+      <BudgetCard
+        o={o}
+        onChanged={() => {
+          org.refresh();
+          onChanged();
+        }}
+      />
       <details className="small workflow-tech">
         <summary>
           Usage

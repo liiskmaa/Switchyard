@@ -886,6 +886,14 @@ export interface OrganizationInfo {
     tokens: number;
     /** Every turn of the team's sessions, by member and by provider and model (ADR 0053). */
     breakdown?: UsageBreakdown | null;
+    /** The budget's revision; `organizations.set_budget` must name it (ADR 0057). */
+    budget_revision?: number;
+    /** The budget is used up: no new work starts until the user raises it. */
+    budget_spent?: boolean;
+    /** Whole percent of the token budget used (measured tokens). */
+    tokens_percent?: number | null;
+    /** Whole percent of the cost budget used (Claude's API-price estimates). */
+    cost_percent?: number | null;
   };
   question: string | null;
   question_from: string | null;
@@ -1524,6 +1532,10 @@ export interface IntegrationMethods {
   };
   "organizations.decide_intervention": {
     params: { task_id: Uuid; id: number; approve: boolean };
+    result: { organization: OrganizationInfo | null };
+  };
+  "organizations.set_budget": {
+    params: { task_id: Uuid; max_cost_usd?: number; max_tokens?: number; expected_revision: number };
     result: { organization: OrganizationInfo | null };
   };
   "organizations.decide_scope": {
