@@ -320,7 +320,7 @@ async fn investigate_implement_review_loop_across_providers() {
     let a = d.assignments.iter().find(|a| a.id == inv).unwrap();
     assert_eq!(a.status, AssignmentStatus::Reported);
     let ctx = a.context.as_ref().unwrap();
-    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(8), Some("investigate")));
+    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(10), Some("investigate")));
     assert!(ctx.get("project_instructions").is_none(), "the test repository has no CLAUDE.md or AGENTS.md");
     assert!(d.messages.iter().any(|m| m.kind == MessageKind::Findings && m.sender == "agent"));
     assert_eq!(d.findings.len(), 1);
@@ -857,4 +857,58 @@ async fn every_end_of_a_review_checks_the_workspace() {
             .count(),
         2
     );
+}
+
+/// ADR 0058 (A3), outside any team: a task with several dependencies whose
+/// reports together are far larger than the bound gets a hand-off of at most
+/// 32 KiB in its prompt, shared between them, with every cut stated.
+#[tokio::test]
+async fn a_tasks_dependency_handoff_is_bounded_in_total() {
+    let f = fixture().await;
+    let mut deps = Vec::new();
+    for n in 0..3 {
+        let report = json!({
+            "type": "findings",
+            "summary": format!("Dependency {n}: {}", "what was found ".repeat(100)),
+            "blockers": [format!("blocker of dependency {n}")],
+            "open_questions": [format!("question of dependency {n}?")],
+            "findings": (0..40).map(|i| json!({ "severity": "info", "title": format!("finding {n}.{i}"),
+                "path": format!("src/dep{n}/module_{i}.rs"), "line": i + 1,
+                "evidence": format!("src/dep{n}/module_{i}.rs:{} {}", i + 1, "evidence words ".repeat(40)) }))
+                .collect::<Vec<_>>(),
+        });
+        let t = create(&f, &format!("Investigate part {n}"), json!({ "investigate": { "report": report } }))
+            .await;
+        assign(&f, t.id, Role::Investigate, "claude_code").await;
+        wait_status(&f, t.id, TaskStatus::AwaitingReview).await;
+        f.client.call::<TasksComplete>(TaskDecisionParams { task_id: t.id, note: None }).await.unwrap();
+        deps.push(t.id);
+    }
+    let mut p = create_params(
+        &f,
+        "Build on all three",
+        &script(json!({ "investigate": { "report": { "type": "findings", "summary": "ok" } } })),
+    );
+    p.depends_on = deps.clone();
+    let dependent = f.client.call::<TasksCreate>(p).await.unwrap().task;
+    assert_eq!(dependent.status, TaskStatus::Ready);
+    let a = assign(&f, dependent.id, Role::Investigate, "claude_code").await;
+    let d = wait_status(&f, dependent.id, TaskStatus::AwaitingReview).await;
+    let ctx = d.assignments.iter().find(|x| x.id == a).unwrap().context.clone().unwrap();
+    let ctx: switchyard_tasks::TaskContext = serde_json::from_value(ctx).unwrap();
+    assert_eq!(ctx.dependencies.len(), 3);
+    assert_eq!(ctx.dependencies_omitted, 0);
+    let mut without = ctx.clone();
+    without.dependencies.clear();
+    let growth = switchyard_tasks::render(&ctx).len() - switchyard_tasks::render(&without).len();
+    assert!(growth <= switchyard_tasks::handoff::MAX_HANDOFF_BYTES, "the hand-off adds {growth} bytes");
+    for (dep, id) in ctx.dependencies.iter().zip(&deps) {
+        assert_eq!(dep.task_id, *id, "in dependency order, identity first");
+        let r = dep.report.as_ref().unwrap();
+        assert!(dep.report_shortened, "each one was cut, and says so");
+        assert!(r["blockers"][0].as_str().unwrap().starts_with("blocker of dependency"));
+        let kept = r["findings"].as_array().map_or(0, Vec::len);
+        assert_eq!(kept + dep.omitted.get("report.findings").copied().unwrap_or(0), 40, "{:?}", dep.omitted);
+        assert!(kept > 0, "each dependency got a share: {:?}", dep.omitted);
+    }
 }

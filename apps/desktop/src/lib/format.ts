@@ -390,6 +390,8 @@ export function describeEvent(event: EventEnvelope): string {
       return `Switchyard noticed: ${str(p, "text") ?? "?"}`;
     case "organization.escalated":
       return `${str(p, "by") ?? "?"} asks ${str(p, "to") === "user" ? "you" : "its supervisor"}: ${str(p, "question") ?? "?"}`;
+    case "organization.pause_completed":
+      return "The team is paused: every interrupted session has stopped";
     case "organization.budget_warning":
       return `Budget: ${str(p, "text") ?? "most of the team's budget is used"}`;
     case "organization.budget_changed": {

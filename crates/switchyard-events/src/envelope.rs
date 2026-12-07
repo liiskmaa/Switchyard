@@ -100,6 +100,12 @@ pub enum DomainEvent {
         /// `output_tokens`, `reasoning_output_tokens`, `total_tokens`), when reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<serde_json::Value>,
+        /// The turn's model requests as observed (ADR 0058): `{requests,
+        /// max_context_tokens, input_tokens, cached_input_tokens,
+        /// cache_write_tokens?}`; input side only. Absent when the provider
+        /// reports usage only at the end, and from events journaled before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requests: Option<serde_json::Value>,
         result: Option<String>,
         /// Why a failed turn failed, as the provider reported it (ADR 0049).
         /// Absent for turns that did not fail and from events journaled before it existed.
@@ -599,6 +605,10 @@ pub enum DomainEvent {
     /// The team reached the warning share of its budget (ADR 0057).
     #[serde(rename = "organization.budget_warning")]
     OrganizationBudgetWarning { text: String },
+    /// Every session a team's pause halted has exited: the team is fully
+    /// paused, no longer pausing (ADR 0058).
+    #[serde(rename = "organization.pause_completed")]
+    OrganizationPauseCompleted { stopped: u32 },
     #[serde(rename = "organization.escalated")]
     OrganizationEscalated { by: String, to: String, question: String },
     /// A supervisor's directive did not fit the organization or its limits; nothing changed.
@@ -715,6 +725,7 @@ impl DomainEvent {
             Self::OrganizationIntervention { .. } => "organization.intervention",
             Self::OrganizationBudgetChanged { .. } => "organization.budget_changed",
             Self::OrganizationBudgetWarning { .. } => "organization.budget_warning",
+            Self::OrganizationPauseCompleted { .. } => "organization.pause_completed",
             Self::OrganizationGoalChecked { .. } => "organization.goal_checked",
             Self::OrganizationDirectiveRejected { .. } => "organization.directive_rejected",
             Self::OrganizationContextAdded { .. } => "organization.context_added",

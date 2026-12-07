@@ -260,6 +260,7 @@ fn session_events(events: &[switchyard_events::EventEnvelope]) -> Vec<SessionEve
                 interrupted: e.payload.get("interrupted").and_then(Value::as_bool).unwrap_or(false),
                 tokens: Tokens::from_usage(e.payload.get("usage")),
                 cost_usd: e.payload.get("turn_cost_usd").and_then(Value::as_f64),
+                requests: acct::Requests::from_value(e.payload.get("requests")),
             },
         })
         .collect()

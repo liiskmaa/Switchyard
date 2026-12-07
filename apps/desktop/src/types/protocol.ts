@@ -639,7 +639,8 @@ export interface WorkflowSettingsInfo {
   warnings: string[];
 }
 
-export type WorkflowStatus = "pending" | "running" | "waiting" | "paused" | "completed" | "delivered" | "cancelled" | "failed";
+/** `pausing` (ADR 0058): a team stored as paused whose halted sessions are still being stopped. */
+export type WorkflowStatus = "pending" | "running" | "waiting" | "pausing" | "paused" | "completed" | "delivered" | "cancelled" | "failed";
 
 /** Where delivery stands (M8.2), derived from the task's integration. */
 export type DeliveryPhase =
@@ -707,7 +708,8 @@ export interface WorkflowInfo {
 
 // --- agent organizations (M8.3) ---------------------------------------------------
 
-export type OrgStatus = "running" | "waiting" | "paused" | "done" | "cancelled";
+/** `pausing` (ADR 0058): stored as paused; sessions the pause halted are still being stopped. */
+export type OrgStatus = "running" | "waiting" | "pausing" | "paused" | "done" | "cancelled";
 export type OrgTaskState =
   | "planning"
   | "delegated"
@@ -911,6 +913,8 @@ export interface OrganizationInfo {
   interventions?: Intervention[];
   created_at_ms: number;
   updated_at_ms: number;
+  /** Sessions a pause is still stopping (ADR 0058); 0 or absent once they are gone. */
+  interrupting?: number;
 }
 
 /** The independent goal check of a team, as it stands now. */
@@ -1131,6 +1135,19 @@ export interface UsageTotals {
   /** Claude's API-price estimate; null when no turn reported one. Never a billed amount. */
   estimated_cost_usd?: number | null;
   turns_without_cost: number;
+  /** ADR 0058: cache writes (part of input_tokens), over the turns that reported them; null when none did. */
+  cache_write_tokens?: number | null;
+  turns_without_cache_write?: number;
+  /** Reasoning tokens as reported; informational, never part of total_tokens. */
+  reasoning_tokens?: number | null;
+  turns_without_reasoning?: number;
+  /** Model requests over the turns whose requests were observed. */
+  requests?: number | null;
+  turns_without_requests?: number;
+  /** The largest context one request read. */
+  max_context_tokens?: number | null;
+  /** Interrupted turns counted by their input side only: the sums are lower bounds. */
+  turns_partial?: number;
 }
 
 /** One member (or role, when no member is recorded), or one provider and model. */

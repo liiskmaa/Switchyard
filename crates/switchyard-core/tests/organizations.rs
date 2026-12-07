@@ -874,6 +874,20 @@ async fn the_lead_receives_a_members_complete_investigation_report() {
         })
         .await
         .unwrap();
+    // ADR 0058: an investigation's test run needs the operator's explicit
+    // authorization even in auto mode; here an exact-command rule gives it.
+    f.client
+        .call::<PoliciesCreate>(PoliciesCreateParams {
+            project_id: f.project_id,
+            workspace_id: None,
+            category: OperationCategory::Shell,
+            decision: PolicyDecision::Allow,
+            conditions: PolicyConditions { path_prefix: None, command: Some("cargo test -p parse".into()) },
+            description: "the operator allows this investigation's test run".into(),
+            enabled: None,
+        })
+        .await
+        .unwrap();
     let report = json!({
         "type": "findings",
         "summary": "The parser has three problems; one claimed test failed.",
@@ -1416,8 +1430,10 @@ async fn usage_is_attributed_to_members_tasks_and_models_and_adds_up() {
     };
     assert_eq!(
         line("- Tokens:"),
-        "- Tokens: 520 measured of 10,000,000 (0%), 9,999,480 left. Of these: 140 uncached input, 280 cached input \
-         (context read again), 100 output."
+        // ADR 0058: the fake Claude reports cache writes, the fake Codex does not, so
+        // the rest of the input may still hold some: it is not called uncached.
+        "- Tokens: 520 measured of 10,000,000 (0%), 9,999,480 left. Of these: 100 other input (may include cache \
+         writes), 40 cache writes, 280 cached input (context read again), 100 output."
     );
     let cost = line("- Cost:");
     assert!(cost.contains("of $25.00 (0%), an API-price estimate of Claude's turns"), "{cost}");
@@ -2015,4 +2031,569 @@ async fn the_users_interrupt_reassign_and_cancel_keep_history_and_leave_nothing_
             ("cancel".into(), "executed".into()),
         ]
     );
+}
+
+// --- ADR 0058: pause means stop ------------------------------------------------------
+
+async fn pause(f: &Fixture, task: Uuid) {
+    f.client
+        .call::<switchyard_protocol::methods::WorkflowsPause>(TaskIdParams { task_id: task })
+        .await
+        .unwrap();
+}
+
+async fn resume(f: &Fixture, task: Uuid) {
+    f.client
+        .call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task })
+        .await
+        .unwrap();
+}
+
+async fn wait_event(f: &Fixture, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(e) = events(f, "").await.into_iter().find(|e| pred(e)) {
+            return e;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Pause interrupts a member's running turn at once (not when it ends): the
+/// permission request the member makes after Core acknowledged the pause is
+/// denied without evaluation, the tool never runs, the turn ends as
+/// interrupted, nothing new starts, and on Resume the lead (not a rerun) gets
+/// an account of the interrupted work.
+#[tokio::test]
+async fn pause_interrupts_a_running_member_and_resume_hands_the_turn_to_the_lead() {
+    let f = fixture().await;
+    let task = analyst_team(
+        &f,
+        vec![
+            format!("tool:Bash|{}", json!({ "command": "sleep 1500" })),
+            format!("tool:Write|{}", json!({ "file_path": "$CWD/src/after-pause.txt" })),
+        ],
+    )
+    .await;
+    wait_event(&f, "the member's command", |e| {
+        e["type"] == "agent.tool_started" && e["payload"]["tool_name"] == "Bash"
+    })
+    .await;
+    pause(&f, task).await;
+    // Acknowledged at once, not when the turn ends: pausing while the process is stopped.
+    let o = org(&f, task).await;
+    assert_eq!(o.status, "pausing");
+    assert!(o.reason.as_deref().unwrap().contains("interrupted"), "{:?}", o.reason);
+    let (o, _) =
+        wait_org(&f, task, "the interrupted turn", |o, _| o.interrupting == 0 && o.activity.kind == "idle")
+            .await;
+    assert_eq!(o.status, "paused", "an interruption never turns a pause into a wait");
+    let audit = o.tasks.iter().find(|t| t.key == "audit").unwrap();
+    assert_eq!(audit.report_state, "interrupted", "{audit:?}");
+    // The boundary: the Write was asked after the acknowledgement; it was denied unevaluated.
+    let warning = wait_event(&f, "the denial", |e| {
+        e["type"] == "agent.warning"
+            && e["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Denied Write without evaluation"))
+    })
+    .await;
+    assert!(warning["payload"]["message"].as_str().unwrap().contains("paused"));
+    assert!(!workspace_of(&f, &o).join("src/after-pause.txt").exists(), "the tool never ran");
+    let ended = events(&f, "task.assignment_ended").await;
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["payload"]["outcome"], "paused by the user");
+    // Nothing new starts while paused.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let o = org(&f, task).await;
+    assert_eq!((o.status.as_str(), o.activity.kind.as_str()), ("paused", "idle"));
+    assert_eq!(supervision_prompts(task).len(), 1, "no supervision turn while paused");
+    assert_eq!(detail(&f, audit.task_id.unwrap()).await.assignments.len(), 1);
+    // Resume: the lead decides; the interrupted work is not run again by itself.
+    resume(&f, task).await;
+    wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let prompts = supervision_prompts(task);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("paused by the user"), "the lead sees why the turn ended");
+    assert_eq!(detail(&f, audit.task_id.unwrap()).await.assignments.len(), 1, "no automatic rerun");
+}
+
+/// Pause interrupts the lead's supervision turn too, and a restart keeps the
+/// team paused; Resume asks the lead again.
+#[tokio::test]
+async fn pause_interrupts_the_lead_and_a_restart_keeps_the_team_paused() {
+    let mut f = fixture().await;
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let mut slow =
+        directive(json!({ "summary": "Escalate", "escalate": { "to": "user", "question": "Never asked?" } }));
+    slow["tools"] = json!([format!("tool:Bash|{}", json!({ "command": "sleep 20000" }))]);
+    let lead = json!({ "supervise": [
+        slow,
+        directive(json!({ "summary": "Asked after resuming", "escalate": { "to": "user", "question": "Which language?" } })),
+    ]});
+    let task = create_task(&f, format!("Pause the lead. {}", script(&lead))).await;
+    start_led_by(&f, task, "claude_code").await;
+    wait_event(&f, "the lead's command", |e| {
+        e["type"] == "agent.tool_started" && e["payload"]["tool_name"] == "Bash"
+    })
+    .await;
+    pause(&f, task).await;
+    assert_eq!(org(&f, task).await.status, "pausing", "the lead's process is still being stopped");
+    let (o, _) =
+        wait_org(&f, task, "the lead stopped", |o, _| o.interrupting == 0 && o.activity.kind == "idle").await;
+    assert_eq!(o.status, "paused");
+    assert!(o.question.is_none(), "the interrupted turn decided nothing");
+    // The lead's process is gone well before its 20 s command would have ended.
+    let exited = events(&f, "agent.exited").await;
+    assert_eq!(exited.len(), 1, "{exited:?}");
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let o = org(&f, task).await;
+    assert_eq!(o.status, "paused", "a restart keeps the pause: {:?}", o.reason);
+    assert_eq!(supervision_prompts(task).len(), 1, "nothing started after the restart");
+    resume(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the lead asked again", |o, _| o.question.is_some()).await;
+    assert!(
+        o.question.as_deref().unwrap().contains("Which language?"),
+        "the next step, not the interrupted one"
+    );
+}
+
+/// Pausing a team that is waiting (for a provider's reset) keeps it paused:
+/// the timed wait no longer resumes it, and pausing twice is harmless.
+#[tokio::test]
+async fn a_waiting_team_can_be_paused_and_pausing_twice_changes_nothing() {
+    let f = fixture().await;
+    let lead = json!({ "supervise": [
+        { "api_error": { "error": "rate_limit", "status": 429, "text": "limit", "resets_in_ms": 1500 } },
+        directive(json!({ "summary": "Escalate", "escalate": { "to": "user", "question": "Go on?" } })),
+    ]});
+    let task = create_task(&f, format!("Wait then pause. {}", script(&lead))).await;
+    // Only the fake Claude plays API errors.
+    start_led_by(&f, task, "claude_code").await;
+    wait_org(&f, task, "the wait for the reset", |o, _| o.status == "waiting").await;
+    pause(&f, task).await;
+    pause(&f, task).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let o = org(&f, task).await;
+    assert_eq!(o.status, "paused", "the reset passed but the pause holds: {:?}", o.reason);
+    assert_eq!(events(&f, "workflow.paused").await.len(), 1, "one pause, journaled once");
+    resume(&f, task).await;
+    wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+}
+
+/// ADR 0058 (A3), the plan-doc case: a member whose task depends on an
+/// investigation gets that investigation's structured report (findings with
+/// evidence, tests, questions, blockers), the files its session opened with
+/// the lines read, its report file and the assignment it came from, and is
+/// told to build on that evidence, instead of a 2,000-character summary.
+#[tokio::test]
+async fn a_dependent_member_gets_the_dependencys_structured_report_and_files() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let diagnose = json!({ "investigate": [{
+        "tools": [format!("tool:Read|{}", json!({ "file_path": "$CWD/README.md", "offset": 1, "limit": 40 }))],
+        "report": audit_report() }] });
+    let plan = json!({ "investigate": [{ "report": { "type": "findings", "summary": "Planned." } }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "Diagnose, then plan", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" },
+            { "key": "planner", "title": "Planner", "kind": "specialist", "responsibility": "r", "scope": ["docs"], "provider": "claude_code" }],
+            "tasks": [
+                { "key": "diagnose", "title": "Diagnose", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                  "description": format!("Find the cause; change nothing. {}", script(&diagnose)) },
+                { "key": "plan", "title": "Plan the fix", "work": "investigation", "owner": "planner", "scope": ["docs"],
+                  "depends_on": ["diagnose"], "description": format!("Plan from the diagnosis. {}", script(&plan)) }] })),
+        directive(json!({ "summary": "Diagnosis assessed.", "assessments": [{ "task": "diagnose", "verdict": "accept" }] })),
+        directive(json!({ "summary": "Plan assessed.", "assessments": [{ "task": "plan", "verdict": "accept" }],
+            "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(&f, format!("Diagnose and plan. {}", script(&lead))).await;
+    start_led_by(&f, task, "claude_code").await;
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let id = |key: &str| o.tasks.iter().find(|t| t.key == key).unwrap().task_id.unwrap();
+    let dir = std::env::temp_dir().join("switchyard-fake-report");
+    let prompt = std::fs::read_to_string(dir.join(format!("{}-investigate-0.prompt", id("plan")))).unwrap();
+    let diagnose_assignment = detail(&f, id("diagnose")).await.assignments[0].id;
+    // The structured report, whole (it fits), as a claim.
+    for part in [
+        "\"report\": {",
+        "\"title\": \"Wrong order\"",
+        "\"evidence\": \"the test fails with",
+        "\"tests_run\"",
+        "Is exit 3 intended?",
+        "corpus/ is missing",
+    ] {
+        assert!(prompt.contains(part), "the hand-off has {part}: {prompt}");
+    }
+    assert!(!prompt.contains("\"report_shortened\""), "it fit whole");
+    assert!(!prompt.contains("\"result_summary\""), "the summary is not given twice");
+    // Core's facts: the files the session opened with the lines read, the report file, the assignment.
+    assert!(prompt.contains("\"README.md:1-40\""), "{prompt}");
+    assert!(prompt.contains(&format!("\"assignment_id\": \"{diagnose_assignment}\"")));
+    assert!(prompt.contains("\"report_file\": \".switchyard/report-diagnose.md\""), "{prompt}");
+    assert!(prompt.contains("Build on this evidence"));
+    assert!(prompt.contains("SWITCHYARD TASK CONTEXT v10"));
+    // The task without dependencies gets none of it.
+    let first =
+        std::fs::read_to_string(dir.join(format!("{}-investigate-0.prompt", id("diagnose")))).unwrap();
+    assert!(!first.contains("Build on this evidence") && !first.contains("\"report\": {"));
+}
+
+/// ADR 0058 (A4): in auto mode a team investigation cannot validate silently:
+/// its `cargo test` waits for the user (with the reason), reading still runs,
+/// and the user's approval is the explicit authorization that runs it.
+#[tokio::test]
+async fn an_investigation_asks_before_running_tests_and_runs_them_once_approved() {
+    use switchyard_protocol::methods::{
+        ApprovalDecision, ApprovalsDecide, ApprovalsDecideParams, ApprovalsList, ApprovalsListParams,
+    };
+    let f = fixture().await;
+    let task = analyst_team(
+        &f,
+        vec![
+            format!("tool:Bash|{}", json!({ "command": "rg -n panic src" })),
+            format!("tool:Bash|{}", json!({ "command": "cargo test -p scan" })),
+        ],
+    )
+    .await;
+    let asked =
+        wait_event(&f, "the question about cargo test", |e| e["type"] == "agent.permission_requested").await;
+    assert_eq!(asked["payload"]["input"]["command"], "cargo test -p scan");
+    assert!(asked["payload"]["explanation"].as_str().unwrap().contains("investigation"), "{asked}");
+    // The search before it ran without asking (auto mode).
+    let started: Vec<Value> = events(&f, "agent.tool_started").await;
+    assert!(started.iter().any(|e| e["payload"]["input"]["command"] == "rg -n panic src"));
+    let pending = f
+        .client
+        .call::<ApprovalsList>(ApprovalsListParams {
+            status: Some(switchyard_protocol::model::ApprovalStatus::Pending),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .approvals;
+    assert_eq!(pending.len(), 1);
+    f.client
+        .call::<ApprovalsDecide>(ApprovalsDecideParams {
+            approval_id: pending[0].id,
+            decision: ApprovalDecision::Approve,
+            note: None,
+        })
+        .await
+        .unwrap();
+    wait_event(&f, "the approved test run", |e| {
+        e["type"] == "agent.tool_completed" && e["payload"]["tool_use_id"] == "toolu_fake_2"
+    })
+    .await;
+    wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+}
+
+// --- ADR 0058 acceptance fixes: every registered session, the delivery race, pausing ------
+
+/// Every journaled event with its session (the `events` helper drops it).
+async fn session_events(f: &Fixture, event_type: &str) -> Vec<(Option<Uuid>, Value)> {
+    f.client
+        .call::<EventsList>(EventsListParams { limit: Some(1000), ..Default::default() })
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.event_type == event_type)
+        .map(|e| (e.context.session_id, e.payload))
+        .collect()
+}
+
+/// The session that asked to run `command`, once it asked.
+async fn asking_session(f: &Fixture, command: &str) -> Uuid {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some((Some(s), _)) = session_events(f, "agent.permission_requested")
+            .await
+            .into_iter()
+            .find(|(_, p)| p["input"].to_string().contains(command))
+        {
+            return s;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let all = f
+                .client
+                .call::<EventsList>(EventsListParams { limit: Some(1000), ..Default::default() })
+                .await
+                .unwrap()
+                .events;
+            let seen: Vec<String> = all
+                .iter()
+                .filter(|e| e.event_type.starts_with("agent.") && e.event_type != "agent.message")
+                .map(|e| format!("{} {:?} {}", e.event_type, e.context.session_id, e.payload))
+                .collect();
+            panic!("timed out waiting for a request to run {command}: {seen:#?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What a halted side session shows: its pending request was cancelled and
+/// denied by the pause, its next request was denied without evaluation, and
+/// its process is gone; the team ends fully paused.
+async fn assert_side_session_halted(f: &Fixture, task: Uuid, side: Uuid) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let denied = session_events(f, "agent.warning").await.into_iter().any(|(s, p)| {
+            s == Some(side) && p["message"].as_str().is_some_and(|m| m.contains("without evaluation"))
+        });
+        if denied {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the side session's next request was not denied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let resolved = session_events(f, "agent.permission_resolved").await;
+    assert!(
+        resolved.iter().any(|(s, p)| *s == Some(side) && p["status"] == "cancelled"),
+        "the pause cancelled the side session's pending request: {resolved:?}"
+    );
+    assert!(
+        !resolved.iter().any(|(s, p)| *s == Some(side) && p["status"] == "approved"),
+        "nothing of the side session was approved: {resolved:?}"
+    );
+    let (o, _) = wait_org(f, task, "fully paused", |o, _| o.status == "paused" && o.interrupting == 0).await;
+    assert_eq!(o.status, "paused");
+    let exited = session_events(f, "agent.exited").await;
+    assert!(exited.iter().any(|(s, _)| *s == Some(side)), "the side session's process is gone");
+    wait_event(f, "fully paused, journaled", |e| e["type"] == "organization.pause_completed").await;
+    assert_eq!(events(f, "organization.pause_completed").await.len(), 1);
+}
+
+/// Pause halts a goal check that is running for the team (a side session the
+/// gate registered): before this fix its gate snapshot was discarded, so the
+/// check ran on and its requests were evaluated as usual.
+#[tokio::test]
+async fn pause_halts_a_running_goal_check() {
+    let f = fixture_with(|c| c.watchdog_interval = Duration::from_millis(100)).await;
+    let worker = json!({ "implement": [{ "tool": "write:src/greet.txt", "report": implementation("Greeting", &["src/greet.txt"]) }] });
+    let verdict = json!({ "verdict": "drifting", "summary": "Never seen.", "criteria": [], "off_goal": [] });
+    let lead = json!({
+        "supervise": [
+            directive(json!({ "summary": "One specialist", "agents": [
+                { "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "r", "scope": ["src"], "provider": "claude_code" }],
+                "tasks": [{ "key": "code", "title": "Code", "work": "implementation", "owner": "impl",
+                    "description": format!("Do it. {}", script(&worker)) }] })),
+            directive(json!({ "summary": "ok", "assessments": [{ "task": "code", "verdict": "accept" }] })),
+            // The lead's next turn waits on an approval: the team runs while the check runs.
+            { "tool": "cmd:echo hold", "text": "```switchyard-org\n{\"summary\": \"Finished. Outstanding: none.\", \"done\": true}\n```" },
+        ],
+        // The referee (the fake Gemini here) asks to run a command (a review session: it asks), then another.
+        "goal": { "tools": [
+            "cmd:echo goal-first",
+            "cmd:echo goal-after-pause",
+        ], "text": format!("Checked.\n\n```switchyard-goal\n{verdict}\n```") },
+    });
+    let task = create_task(&f, format!("Greet. {}", script(&lead))).await;
+    start(&f, task).await;
+    let side = asking_session(&f, "echo goal-first").await;
+    pause(&f, task).await;
+    assert_side_session_halted(&f, task, side).await;
+    assert!(events(&f, "organization.goal_checked").await.is_empty(), "the halted check decided nothing");
+    assert!(
+        !session_events(&f, "agent.permission_requested")
+            .await
+            .iter()
+            .any(|(_, p)| p["input"].to_string().contains("echo goal-after-pause")),
+        "the request after the pause was never evaluated"
+    );
+}
+
+/// Pause halts a diagnosis that is running for the team (a side session).
+#[tokio::test]
+async fn pause_halts_a_running_diagnosis() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 0;
+    })
+    .await;
+    one_agent_allowed(&f).await;
+    no_review_required(&f).await;
+    let d = json!({ "cause": "agent", "summary": "Never seen.", "evidence": [], "remedy": "resume" });
+    let mut lead =
+        refused_lead(&d, vec![directive(json!({ "summary": "Nothing is needed.", "done": true }))]);
+    lead["diagnose"]["tools"] = json!(["cmd:echo diagnosis-first", "cmd:echo diagnosis-after-pause",]);
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let side = asking_session(&f, "echo diagnosis-first").await;
+    let o = org(&f, task).await;
+    assert!(o.question.is_none(), "a team waiting without a question can be paused: {o:?}");
+    pause(&f, task).await;
+    assert_side_session_halted(&f, task, side).await;
+    assert!(events(&f, "task.diagnosed").await.is_empty(), "the halted diagnosis decided nothing");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(org(&f, task).await.status, "paused", "no remedy resumed the paused team");
+}
+
+/// The delivery race (ADR 0058): a permission request was evaluated and
+/// allowed, then the pause marked the session stopping, then the allow was
+/// about to be delivered. It is never delivered as an allow: the tool never
+/// runs.
+#[tokio::test]
+async fn an_allow_evaluated_before_a_pause_is_not_delivered_after_it() {
+    let f = fixture_with(|c| {
+        c.permission_delivery_test_pause = Duration::from_millis(1500);
+        // The member's process stays (stopping, still attached) while the allow is delivered.
+        c.agent_stop_grace = Duration::from_secs(10);
+    })
+    .await;
+    no_review_required(&f).await;
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let analyst = json!({
+        "investigate": [{ "tools": [format!("tool:Write|{}", json!({ "file_path": "$CWD/src/raced.txt" }))],
+            "report": audit_report() }],
+        "linger_ms": 5000,
+    });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+              "provider": "claude_code" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "Assessed.", "escalate": { "to": "user", "question": "Next?" } })),
+    ]});
+    let task = create_task(&f, format!("Race. {}", script(&lead))).await;
+    start(&f, task).await;
+    // 1. The request was evaluated: an allow is committed (in-scope write, auto mode).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let session = loop {
+        let allowed = f
+            .client
+            .call::<switchyard_protocol::methods::PoliciesEvaluations>(
+                switchyard_protocol::methods::PoliciesEvaluationsParams {
+                    project_id: Some(f.project_id),
+                    decision: Some(PolicyDecision::Allow),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .evaluations
+            .into_iter()
+            .find(|e| e.tool_name == "Write");
+        if let Some(e) = allowed {
+            break e.session_id;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the write was not evaluated");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // 2. The pause marks the session stopping while that allow waits to be delivered.
+    pause(&f, task).await;
+    let o = org(&f, task).await;
+    assert_eq!(o.status, "pausing", "the session is stopping, its process still attached");
+    // 3. The delivery comes after the acknowledgement, to a session marked stopping: withheld.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let warning = loop {
+        let found = session_events(&f, "agent.warning").await.into_iter().find(|(s, p)| {
+            *s == Some(session) && p["message"].as_str().is_some_and(|m| m.starts_with("Withheld the allow"))
+        });
+        if let Some((_, p)) = found {
+            break p["message"].as_str().unwrap().to_owned();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the allow's delivery was not settled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (o, _) = wait_org(&f, task, "fully paused", |o, _| o.status == "paused" && o.interrupting == 0).await;
+    assert!(!workspace_of(&f, &o).join("src/raced.txt").exists(), "the tool never ran: {warning}");
+}
+
+/// Pausing versus paused (ADR 0058): the acknowledgement comes while the
+/// member's process is still being stopped, and every view says `pausing`;
+/// Resume is refused until it is gone; then the team is `paused`, which is
+/// journaled once, and Resume works. A restart while pausing leaves the team
+/// paused (the processes ended with the old Core).
+#[tokio::test]
+async fn a_pause_is_pausing_until_its_processes_exit_and_survives_a_restart() {
+    let mut f = fixture().await;
+    let task = analyst_team(&f, vec![format!("tool:Bash|{}", json!({ "command": "sleep 20000" }))]).await;
+    wait_event(&f, "the member's command", |e| {
+        e["type"] == "agent.tool_started" && e["payload"]["tool_name"] == "Bash"
+    })
+    .await;
+    pause(&f, task).await;
+    // The member's process runs a blocking command: interrupt, a 3 s wait, then the stop's grace.
+    let o = org(&f, task).await;
+    assert_eq!((o.status.as_str(), o.interrupting), ("pausing", 1), "acknowledged while still stopping");
+    let w = f
+        .client
+        .call::<switchyard_protocol::methods::WorkflowsGet>(TaskIdParams { task_id: task })
+        .await
+        .unwrap()
+        .workflow
+        .unwrap();
+    assert_eq!(w.status, "pausing", "workflows.get agrees");
+    assert_eq!(detail(&f, task).await.workflow.unwrap().status, "pausing", "tasks.get agrees");
+    let refused = f
+        .client
+        .call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task })
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("still pausing"), "{refused}");
+    assert!(events(&f, "organization.pause_completed").await.is_empty(), "not fully paused yet");
+    let (o, d) = wait_org(&f, task, "fully paused", |o, _| o.status == "paused").await;
+    assert_eq!(o.interrupting, 0);
+    assert_eq!(d.workflow.unwrap().status, "paused");
+    wait_event(&f, "fully paused, journaled", |e| e["type"] == "organization.pause_completed").await;
+    assert_eq!(events(&f, "organization.pause_completed").await.len(), 1);
+
+    // A second team paused while pausing, then Core restarts.
+    let task2 = {
+        let analyst = json!({ "investigate": [{ "tools": [format!("tool:Bash|{}", json!({ "command": "sleep 20000" }))], "report": audit_report() }] });
+        let lead = json!({ "supervise": [
+            directive(json!({ "summary": "One analyst", "agents": [
+                { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+                  "provider": "claude_code" }],
+                "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                    "description": format!("Audit again; change nothing. {}", script(&analyst)) }] })),
+            directive(json!({ "summary": "Assessed.", "escalate": { "to": "user", "question": "Next?" } })),
+        ]});
+        let t = create_task(&f, format!("Audit two. {}", script(&lead))).await;
+        start(&f, t).await;
+        t
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while session_events(&f, "agent.tool_started")
+        .await
+        .iter()
+        .filter(|(_, p)| p["tool_name"] == "Bash")
+        .count()
+        < 2
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the second member's command did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pause(&f, task2).await;
+    assert_eq!(org(&f, task2).await.status, "pausing");
+    f.core.restart().await;
+    let (client, _rx) = f.core.connect().await;
+    f.client = client;
+    let o = org(&f, task2).await;
+    assert_eq!((o.status.as_str(), o.interrupting), ("paused", 0), "the old Core's processes are gone");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(org(&f, task2).await.status, "paused", "the restart keeps the pause");
+    resume(&f, task).await;
+    resume(&f, task2).await;
+    wait_org(&f, task2, "the lead decides after the restart", |o, _| o.status != "paused").await;
 }

@@ -59,6 +59,12 @@ pub struct CoreConfig {
     /// production; not configurable from the environment.
     #[doc(hidden)]
     pub cleanup_test_pause: Duration,
+    /// Test hook: delay between an automatic or operator `allow` being
+    /// committed and its delivery to the agent, to exercise a team pause in
+    /// that window (ADR 0058). Zero in production; not configurable from the
+    /// environment.
+    #[doc(hidden)]
+    pub permission_delivery_test_pause: Duration,
 }
 
 impl CoreConfig {
@@ -87,6 +93,7 @@ impl CoreConfig {
             file_debounce: Duration::from_millis(500),
             operation_shutdown_grace: Duration::from_secs(60),
             cleanup_test_pause: Duration::ZERO,
+            permission_delivery_test_pause: Duration::ZERO,
         }
     }
 

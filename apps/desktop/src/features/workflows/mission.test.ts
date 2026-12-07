@@ -27,6 +27,13 @@ describe("mission strip (S6)", () => {
     expect(s.question).toBe(false);
   });
 
+  it("tells a pause that is still stopping sessions from a finished pause (ADR 0058)", () => {
+    // Core reports `pausing` until every halted session has exited.
+    expect(missionStrip(org({ status: "pausing", interrupting: 2 }), NOW).status[0]).toBe("Pausing…");
+    expect(missionStrip(org({ status: "paused", interrupting: 0 }), NOW).status[0]).toBe("Paused");
+    expect(missionStrip(org({ status: "paused" }), NOW).status[0]).toBe("Paused");
+  });
+
   it("counts the lead's question as needing you (seen in the real app: 'nothing' while stuck)", () => {
     expect(missionStrip(org({ status: "waiting", question: "Next?", question_from: "lead" }), NOW).question).toBe(true);
   });

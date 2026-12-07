@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use crate::event::{
     AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
-    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, TokenUsage, ToolOutcome, bound_json, truncate,
-    truncate_middle,
+    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, RequestStats, TokenUsage, ToolOutcome, bound_json,
+    truncate, truncate_middle,
 };
 use crate::failure;
 use crate::model::PermissionDecision;
@@ -99,6 +99,8 @@ struct ServerRequest {
 struct Turn {
     id: Option<String>,
     usage: Option<TokenUsage>,
+    /// One `tokenUsage/updated` per model request (its `last` breakdown), ADR 0058.
+    requests: Option<RequestStats>,
     last_message: Option<String>,
     /// The last final (`willRetry: false`) `error` notification of the turn.
     error: Option<Value>,
@@ -254,14 +256,27 @@ fn parse_single_word(word: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// One breakdown of `thread/tokenUsage/updated` (0.166.0: `totalTokens` is
+/// input plus output; `reasoningOutputTokens` is part of the output).
 fn usage_of(breakdown: &Value) -> TokenUsage {
-    let n = |k: &str| breakdown.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let opt = |k: &str| breakdown.get(k).and_then(Value::as_u64);
+    let n = |k: &str| opt(k).unwrap_or(0);
     TokenUsage {
         input_tokens: n("inputTokens"),
         cached_input_tokens: n("cachedInputTokens"),
+        cache_write_tokens: opt("cacheWriteInputTokens"),
         output_tokens: n("outputTokens"),
         reasoning_output_tokens: n("reasoningOutputTokens"),
+        reasoning_tokens: opt("reasoningOutputTokens"),
         total_tokens: n("totalTokens"),
+    }
+}
+
+/// Reported when either side reported it.
+fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
     }
 }
 
@@ -269,8 +284,10 @@ fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
     TokenUsage {
         input_tokens: a.input_tokens + b.input_tokens,
         cached_input_tokens: a.cached_input_tokens + b.cached_input_tokens,
+        cache_write_tokens: add_opt(a.cache_write_tokens, b.cache_write_tokens),
         output_tokens: a.output_tokens + b.output_tokens,
         reasoning_output_tokens: a.reasoning_output_tokens + b.reasoning_output_tokens,
+        reasoning_tokens: add_opt(a.reasoning_tokens, b.reasoning_tokens),
         total_tokens: a.total_tokens + b.total_tokens,
     }
 }
@@ -560,6 +577,7 @@ impl Protocol {
                         cost_usd: None,
                         turn_cost_usd: None,
                         usage: None,
+                        requests: None,
                         num_turns: None,
                         result_text: None,
                         failure: Some(failure::from_text(&e, None)),
@@ -680,6 +698,12 @@ impl Protocol {
                 {
                     let u = usage_of(last);
                     turn.usage = Some(turn.usage.map_or(u, |prev| add_usage(prev, u)));
+                    // `inputTokens` includes the cached part, as the totals show.
+                    turn.requests.get_or_insert_with(RequestStats::default).add(
+                        u.input_tokens,
+                        u.cached_input_tokens,
+                        u.cache_write_tokens,
+                    );
                 }
             }
             "turn/completed" => self.turn_completed(params.get("turn").unwrap_or(&Value::Null), step),
@@ -894,6 +918,7 @@ impl Protocol {
             cost_usd: None,
             turn_cost_usd: None,
             usage: state.usage,
+            requests: state.requests.map(Box::new),
             num_turns: None,
             result_text: state.last_message,
             failure,
@@ -1403,6 +1428,38 @@ mod tests {
 
     fn deny() -> PermissionDecision {
         PermissionDecision::Deny { message: String::new() }
+    }
+
+    /// ADR 0058: one request per `tokenUsage/updated`, reasoning reported
+    /// apart (inside output, never added), cache writes as reported (0).
+    #[test]
+    fn recorded_usage_counts_requests_and_keeps_categories_apart() {
+        let r = replay(
+            "approvals",
+            ThreadMode::New,
+            &["read", "read outside", "write", "touch"],
+            |req| if req.tool_name == "apply_patch" { PermissionDecision::Allow } else { deny() },
+            &[],
+        );
+        let turns: Vec<_> = evs(&r)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnFinished { usage, requests, .. } => {
+                    Some(((*usage).unwrap(), *requests.clone().unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns.iter().map(|(_, r)| r.requests).collect::<Vec<_>>(), vec![2, 1, 2, 2]);
+        let (u, q) = turns[0];
+        assert_eq!(
+            (u.input_tokens, u.cached_input_tokens, u.output_tokens),
+            (17_826 + 17_929, 10_880 * 2, 78)
+        );
+        assert_eq!((u.cache_write_tokens, u.reasoning_tokens), (Some(0), Some(0)));
+        assert_eq!(u.total_tokens, u.input_tokens + u.output_tokens, "reasoning not added");
+        assert_eq!((q.input_tokens, q.max_context_tokens), (u.input_tokens, 17_929));
+        assert_eq!(turns[1].0.reasoning_tokens, Some(90));
     }
 
     #[test]

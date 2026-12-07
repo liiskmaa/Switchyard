@@ -860,7 +860,8 @@ pub struct OrgContextEntry {
 pub struct OrganizationInfo {
     pub task_id: Uuid,
     pub workspace_id: Uuid,
-    /// `running`, `waiting`, `paused`, `done`, `cancelled`.
+    /// `running`, `waiting`, `pausing`, `paused`, `done`, `cancelled`. `pausing` (ADR 0058): stored as
+    /// paused, but sessions the pause halted still have a process (`interrupting`).
     pub status: String,
     pub reason: Option<String>,
     pub agents: Vec<OrgAgentInfo>,
@@ -894,6 +895,10 @@ pub struct OrganizationInfo {
     /// latest settled ones, oldest first.
     #[serde(default)]
     pub interventions: Vec<switchyard_tasks::organization::intervene::Intervention>,
+    /// Sessions a pause is still stopping (ADR 0058): while above 0 the team
+    /// is paused but its turns are being interrupted. 0 from an older Core.
+    #[serde(default)]
+    pub interrupting: u32,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -984,7 +989,8 @@ pub struct WorkflowInfo {
     /// `engineering`.
     pub definition: String,
     pub version: u32,
-    /// `pending`, `running`, `waiting`, `paused`, `completed` (M8.1 runs),
+    /// `pending`, `running`, `waiting`, `pausing` (a team whose halted sessions
+    /// are still being stopped, ADR 0058), `paused`, `completed` (M8.1 runs),
     /// `delivered`, `cancelled`, `failed`.
     pub status: String,
     /// `investigation`, `implementation`, `review`, `correction`, `delivery`.

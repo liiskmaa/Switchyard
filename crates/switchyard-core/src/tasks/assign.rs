@@ -11,8 +11,7 @@ use switchyard_protocol::{ErrorCode, ProtocolError};
 use switchyard_storage::tasks::{self as store, AssignmentRecord, TaskRecord};
 use switchyard_storage::{Connection, StorageError, events, projects, sessions};
 use switchyard_tasks::{
-    AssignmentStatus, CONTEXT_VERSION, ContextDependency, ContextFinding, MessageKind, Role, TaskContext,
-    TaskStatus,
+    AssignmentStatus, CONTEXT_VERSION, ContextFinding, MessageKind, Role, TaskContext, TaskStatus,
 };
 use uuid::Uuid;
 
@@ -442,6 +441,18 @@ impl TaskService {
             }
         };
         let session_id = session.id;
+        let team = match a.step_key.as_deref() {
+            Some(k) if k.starts_with("org:") => {
+                let task = a.task_id;
+                self.storage
+                    .call(move |c| switchyard_storage::organizations::for_task(c, task))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.task_id)
+            }
+            _ => None,
+        };
         let committed = commit_checked(&self.storage, &self.bus, move |tx| {
             let now = now_ms();
             let mut drafts = Vec::new();
@@ -499,6 +510,17 @@ impl TaskService {
             )
             .await;
             return Err(err);
+        }
+        // ADR 0058: a team's member session is registered with the team's gate
+        // before its prompt goes out; a paused team gets no new turn.
+        if let Some(team) = team
+            && !self.gate.register(team, session_id)
+        {
+            let _ = self
+                .cancel_assignment(assignment_id, Some(super::PAUSED_BY_USER.into()), "core".into())
+                .await;
+            self.stop_session(session_id).await;
+            return Err(invalid_state("the team was paused"));
         }
         if let Err(err) = self.agents.send(session_id, prompt, false).await {
             self.give_up(
@@ -689,20 +711,38 @@ pub(super) fn build_context(
 ) -> Result<(TaskContext, Vec<switchyard_storage::tasks::MessageRecord>), StorageError> {
     let ws = switchyard_storage::workspaces::get(c, spec.workspace_id)?;
     let project = projects::get(c, t.project_id)?;
-    let mut dependencies = Vec::new();
+    // ADR 0058 (A3): every dependency's hand-off, bounded together.
+    let mut handoffs = Vec::new();
+    // A team member's dependencies have report files in the shared workspace (ADR 0052).
+    let team = switchyard_storage::organizations::for_task(c, t.id)?
+        .and_then(|r| super::organization::state_of(&r).ok());
     for (id, _) in store::dependencies_of(c, t.id)? {
         let d = store::get_task(c, id)?;
-        dependencies.push(ContextDependency {
+        let handoff = dependency_handoff(c, d.id, &ws.path)?;
+        let report_file = team
+            .as_ref()
+            .and_then(|s| s.task_by_id(d.id))
+            .map(|k| switchyard_tasks::organization::digest::report_file(&k.key))
+            .filter(|f| {
+                std::fs::symlink_metadata(std::path::Path::new(&ws.path).join(f)).is_ok_and(|m| m.is_file())
+            });
+        let report = handoff.report.map(|mut r| {
+            switchyard_events::redact::redact_json(&mut r);
+            r
+        });
+        handoffs.push(switchyard_tasks::handoff::HandoffInput {
             task_id: d.id,
             title: d.title.clone(),
             status: d.status,
-            result_summary: d
-                .result
-                .as_ref()
-                .and_then(|r| r["summary"].as_str())
-                .map(|s| super::bounded(s, 2000)),
+            result_summary: d.result.as_ref().and_then(|r| r["summary"].as_str()).map(str::to_owned),
+            assignment_id: handoff.assignment_id,
+            report,
+            files_read: handoff.files_read,
+            files_omitted: handoff.files_omitted,
+            report_file,
         });
     }
+    let bounded = switchyard_tasks::handoff::bound(&handoffs, switchyard_tasks::handoff::MAX_HANDOFF_BYTES);
     // Review triage (ADR 0038): the reasoning step sees the review's
     // findings; the next implementation or review sees its answer.
     let review_triage = spec.role == Role::Investigate
@@ -745,7 +785,8 @@ pub(super) fn build_context(
         project_name: project.name,
         workspace_path: ws.path,
         workspace_branch: ws.branch,
-        dependencies,
+        dependencies: bounded.dependencies,
+        dependencies_omitted: bounded.omitted,
         review_findings,
         operator_notes: notes.iter().filter_map(|m| m.payload["text"].as_str().map(str::to_owned)).collect(),
         restrictions: TaskContext::standard_restrictions(spec.role),
@@ -768,6 +809,9 @@ pub(super) fn build_context(
 
 /// Most files listed from an investigation.
 const MAX_FILES_READ: usize = 40;
+/// Files a dependency's hand-off lists at most before the bound
+/// (`switchyard_tasks::handoff`) chooses; more are counted (ADR 0058).
+const MAX_HANDOFF_FILES: usize = 400;
 
 /// The task's latest reported investigation (not a triage): its report from
 /// Core's record, and the files its session opened during that step, from
@@ -792,30 +836,87 @@ fn investigation_of(
     let Some(report) = report else { return Ok(None) };
     let summary = report["summary"].as_str().map(|s| super::bounded(s, 2000)).unwrap_or_default();
     let details = report["details"].as_str().map(|s| super::bounded(s, 6000));
+    let (files, _) = files_read_by(c, &a, workspace, false, MAX_FILES_READ)?;
+    Ok(Some(switchyard_tasks::context::ContextInvestigation { summary, details, files_read: files }))
+}
+
+/// The files an assignment's session opened, from the journal's tool calls
+/// (Claude's `file_path`/`path`, ACP `locations`), workspace-relative, in the
+/// order first opened. With `anchors`, a read of a line range is listed as
+/// `path:FROM-TO` (Claude's Read `offset`/`limit`), each range once.
+fn files_read_by(
+    c: &switchyard_storage::Connection,
+    a: &AssignmentRecord,
+    workspace: &str,
+    anchors: bool,
+    cap: usize,
+) -> Result<(Vec<String>, usize), StorageError> {
     let mut files: Vec<String> = Vec::new();
-    if let (Some(session), Some(from)) = (a.session_id, a.started_at_ms) {
-        let until = a.ended_at_ms.unwrap_or(i64::MAX);
-        let base = format!("{}/", workspace.trim_end_matches('/'));
-        for input in switchyard_storage::events::tool_inputs(c, session, from, until, 1000)? {
-            let input = &input;
-            let mut paths: Vec<&str> =
-                ["file_path", "path", "notebook_path"].iter().filter_map(|k| input[*k].as_str()).collect();
-            if let Some(locs) = input["locations"].as_array() {
-                paths.extend(locs.iter().filter_map(|l| l["path"].as_str()));
+    let mut beyond: Vec<String> = Vec::new();
+    let (Some(session), Some(from)) = (a.session_id, a.started_at_ms) else { return Ok((files, 0)) };
+    let until = a.ended_at_ms.unwrap_or(i64::MAX);
+    let base = format!("{}/", workspace.trim_end_matches('/'));
+    for input in switchyard_storage::events::tool_inputs(c, session, from, until, 1000)? {
+        let input = &input;
+        let mut paths: Vec<&str> =
+            ["file_path", "path", "notebook_path"].iter().filter_map(|k| input[*k].as_str()).collect();
+        if let Some(locs) = input["locations"].as_array() {
+            paths.extend(locs.iter().filter_map(|l| l["path"].as_str()));
+        }
+        let range = match (input["offset"].as_u64(), input["limit"].as_u64()) {
+            (Some(o), Some(l)) if anchors && l > 0 => Some(format!(":{o}-{}", o + l - 1)),
+            (Some(o), None) if anchors => Some(format!(":{o}-")),
+            _ => None,
+        };
+        for p in paths {
+            let rel = p.strip_prefix(&base).unwrap_or(p);
+            // Only files inside the workspace, never `..` or absolute paths elsewhere.
+            if rel.starts_with('/') || rel.split('/').any(|c| c == "..") || rel.is_empty() {
+                continue;
             }
-            for p in paths {
-                let rel = p.strip_prefix(&base).unwrap_or(p);
-                // Only files inside the workspace, never `..` or absolute paths elsewhere.
-                if rel.starts_with('/') || rel.split('/').any(|c| c == "..") || rel.is_empty() {
-                    continue;
-                }
-                if files.len() < MAX_FILES_READ && !files.iter().any(|f| f == rel) {
-                    files.push(rel.to_owned());
-                }
+            let entry = format!("{rel}{}", range.as_deref().unwrap_or(""));
+            if files.contains(&entry) || beyond.contains(&entry) {
+                continue;
             }
+            // Past the cap, entries are counted, never silently dropped.
+            if files.len() < cap { files.push(entry) } else { beyond.push(entry) }
         }
     }
-    Ok(Some(switchyard_tasks::context::ContextInvestigation { summary, details, files_read: files }))
+    Ok((files, beyond.len()))
+}
+
+/// What a dependency hands to the work after it (ADR 0058): its latest
+/// reported assignment's structured report (Core's record of it, a claim)
+/// and the files that assignment's session opened (Core's journal).
+#[derive(Default)]
+struct Handoff {
+    assignment_id: Option<Uuid>,
+    report: Option<serde_json::Value>,
+    files_read: Vec<String>,
+    /// Files opened past [`MAX_HANDOFF_FILES`]: counted in the hand-off.
+    files_omitted: usize,
+}
+
+fn dependency_handoff(
+    c: &switchyard_storage::Connection,
+    task: Uuid,
+    workspace: &str,
+) -> Result<Handoff, StorageError> {
+    let Some(a) = store::assignments_for_task(c, task)?.into_iter().rev().find(|a| {
+        a.status == AssignmentStatus::Reported
+            && !a.step_key.as_deref().is_some_and(switchyard_tasks::workflow::is_triage_step)
+    }) else {
+        return Ok(Handoff::default());
+    };
+    // Only an object is a structured report; anything else is not handed on.
+    let report = store::messages_for_task(c, task)?
+        .into_iter()
+        .rev()
+        .find(|m| m.assignment_id == Some(a.id) && m.sender == "agent")
+        .map(|m| m.payload["report"].clone())
+        .filter(serde_json::Value::is_object);
+    let (files_read, files_omitted) = files_read_by(c, &a, workspace, true, MAX_HANDOFF_FILES)?;
+    Ok(Handoff { assignment_id: Some(a.id), report, files_read, files_omitted })
 }
 
 /// Reasoning's latest triage report on the task, unless a review came after

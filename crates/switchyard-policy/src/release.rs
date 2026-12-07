@@ -12,7 +12,7 @@ const SEPARATORS: &[char] = &[';', '&', '|', '(', ')', '`', '$', '<', '>', '{', 
 
 /// The command's words, lowercased, as written (`raw`) and as program names
 /// (`/usr/bin/git` → `git`).
-fn words(command: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) fn words(command: &str) -> (Vec<String>, Vec<String>) {
     let cleaned: String = command.chars().filter(|c| !matches!(c, '"' | '\'' | '\\')).collect();
     let raw: Vec<String> = cleaned
         .split(|c: char| SEPARATORS.contains(&c))
@@ -26,7 +26,7 @@ fn words(command: &str) -> (Vec<String>, Vec<String>) {
 
 /// The first word after `i` that is not an option (and not the value of one
 /// of `takes_value`), with its index.
-fn subcommand<'a>(w: &'a [String], i: usize, takes_value: &[&str]) -> Option<(usize, &'a str)> {
+pub(crate) fn subcommand<'a>(w: &'a [String], i: usize, takes_value: &[&str]) -> Option<(usize, &'a str)> {
     let mut j = i + 1;
     while j < w.len() {
         let t = w[j].as_str();

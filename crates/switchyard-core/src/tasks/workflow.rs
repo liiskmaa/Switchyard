@@ -412,7 +412,19 @@ impl TaskService {
     // --- queries and operator actions ----------------------------------------------
 
     pub async fn workflow(&self, task_id: Uuid) -> Result<Option<WorkflowInfo>, ProtocolError> {
-        self.storage.call(move |c| info(c, task_id)).await.map_err(errors::storage)
+        let mut w = self.storage.call(move |c| info(c, task_id)).await.map_err(errors::storage)?;
+        if let Some(w) = w.as_mut() {
+            self.mark_pausing(w);
+        }
+        Ok(w)
+    }
+
+    /// ADR 0058: a team whose halted sessions are still being stopped is
+    /// `pausing`, not `paused`, in every view of its workflow.
+    pub(super) fn mark_pausing(&self, w: &mut WorkflowInfo) {
+        if w.status == "paused" && self.is_pausing(w.task_id) {
+            w.status = "pausing".into();
+        }
     }
 
     pub(super) async fn workflow_required(&self, task_id: Uuid) -> Result<WorkflowInfo, ProtocolError> {
@@ -530,7 +542,7 @@ impl TaskService {
 
     pub async fn pause_workflow(&self, task_id: Uuid, actor: String) -> Result<WorkflowInfo, ProtocolError> {
         if self.organizing(task_id).await? {
-            self.org_operator(task_id, switchyard_tasks::organization::Input::Pause).await?;
+            self.pause_team(task_id).await?;
             return self.workflow_required(task_id).await;
         }
         self.operator_input(task_id, Input::Pause, actor).await
@@ -538,6 +550,14 @@ impl TaskService {
 
     pub async fn resume_workflow(&self, task_id: Uuid, actor: String) -> Result<WorkflowInfo, ProtocolError> {
         if self.organizing(task_id).await? {
+            // ADR 0058: the gate stays closed until every halted session is gone.
+            let n = self.interrupting(task_id);
+            if n > 0 {
+                return Err(invalid_state(format!(
+                    "the team is still pausing: {n} halted {} still being stopped; resume once it is paused",
+                    if n == 1 { "session is" } else { "sessions are" }
+                )));
+            }
             // Subtasks the user closed outside the organization first (a
             // missed event must not leave it retrying a cancelled task).
             let caught_up = self.org_catch_up_closed(task_id).await?;

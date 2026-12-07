@@ -208,7 +208,13 @@ impl TaskService {
             ..EventFilter::default()
         };
         let mut sub = self.bus.subscribe(Some(after), filter);
+        // ADR 0058: a side session belongs to the team it checks; a pause stops it.
+        if !self.gate.register(task_id, session_id) {
+            self.stop_session(session_id).await;
+            return Err(format!("{by}: the team was paused"));
+        }
         if let Err(e) = self.agents.send(session_id, prompt, false).await {
+            self.gate.unregister(task_id, session_id);
             self.stop_session(session_id).await;
             return Err(e.message);
         }
@@ -225,6 +231,11 @@ impl TaskService {
             None => Err("Core is stopping".into()),
         };
         self.stop_session(session_id).await;
+        self.gate.unregister(task_id, session_id);
+        if self.gate.is_closed(task_id) {
+            // Stopped by the pause: not the agent's failure.
+            return Err(format!("{by}: the team was paused"));
+        }
         text.map_err(|e| {
             // The agent itself failed: the next check asks another one.
             self.findings

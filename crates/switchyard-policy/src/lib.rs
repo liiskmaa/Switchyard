@@ -11,6 +11,7 @@ mod evaluate;
 mod model;
 mod release;
 mod validate;
+mod validation;
 
 pub use evaluate::{Evaluation, ReasonCode, Restriction, RuleRef, evaluate, system_restrictions};
 pub use model::{
@@ -22,3 +23,4 @@ pub use validate::{
     MAX_COMMAND_BYTES, MAX_DESCRIPTION_CHARS, MAX_PATH_PREFIX_BYTES, RuleError, normalize_path_prefix,
     same_match, validate_command, validate_path_prefix, validate_rule,
 };
+pub use validation::validation_action;

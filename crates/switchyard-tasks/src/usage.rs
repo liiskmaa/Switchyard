@@ -28,7 +28,14 @@ pub struct Tokens {
     pub input_tokens: u64,
     /// The part of `input_tokens` read from the provider's cache.
     pub cached_input_tokens: u64,
+    /// The part of `input_tokens` written to the provider's cache; `None` when
+    /// the provider did not report it, and for turns journaled before ADR 0058
+    /// (Claude's were inside `input_tokens`, indistinguishable).
+    pub cache_write_tokens: Option<u64>,
     pub output_tokens: u64,
+    /// Reasoning tokens as reported (ADR 0058); `None` when unreported and for
+    /// turns journaled before. Never added to `total_tokens`.
+    pub reasoning_tokens: Option<u64>,
     pub total_tokens: u64,
 }
 
@@ -42,8 +49,29 @@ impl Tokens {
             total_tokens: n("total_tokens")?,
             input_tokens: n("input_tokens").unwrap_or(0),
             cached_input_tokens: n("cached_input_tokens").unwrap_or(0),
+            cache_write_tokens: n("cache_write_tokens"),
             output_tokens: n("output_tokens").unwrap_or(0),
+            reasoning_tokens: n("reasoning_tokens"),
         })
+    }
+}
+
+/// A turn's model requests as observed (ADR 0058, `agent.turn_completed`
+/// `requests`): input side only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requests {
+    pub requests: u32,
+    pub max_context_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl Requests {
+    /// `None` when the event has none (Gemini, or journaled before ADR 0058).
+    pub fn from_value(v: Option<&Value>) -> Option<Self> {
+        serde_json::from_value(v?.clone()).ok().filter(|r: &Self| r.requests > 0)
     }
 }
 
@@ -64,7 +92,13 @@ pub enum Ended {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     Started,
-    Completed { success: bool, interrupted: bool, tokens: Option<Tokens>, cost_usd: Option<f64> },
+    Completed {
+        success: bool,
+        interrupted: bool,
+        tokens: Option<Tokens>,
+        cost_usd: Option<f64>,
+        requests: Option<Requests>,
+    },
 }
 
 /// One agent turn.
@@ -77,6 +111,8 @@ pub struct Turn {
     /// The turn repeats work after an unsuccessful turn (see [`mark_retries`]
     /// and Core's member rule).
     pub retry: bool,
+    /// Its model requests as observed (ADR 0058).
+    pub requests: Option<Requests>,
 }
 
 impl Ended {
@@ -94,19 +130,31 @@ pub fn turns(events: &[SessionEvent], live: bool) -> Vec<Turn> {
     for e in events {
         match e {
             SessionEvent::Started => open += 1,
-            SessionEvent::Completed { success, interrupted, tokens, cost_usd } => {
+            SessionEvent::Completed { success, interrupted, tokens, cost_usd, requests } => {
                 open = open.saturating_sub(1);
                 let ended = match (success, interrupted) {
                     (_, true) => Ended::Interrupted,
                     (true, false) => Ended::Completed,
                     (false, false) => Ended::Failed,
                 };
-                out.push(Turn { ended, tokens: *tokens, cost_usd: *cost_usd, retry: false });
+                out.push(Turn {
+                    ended,
+                    tokens: *tokens,
+                    cost_usd: *cost_usd,
+                    retry: false,
+                    requests: *requests,
+                });
             }
         }
     }
     let rest = if live { Ended::Running } else { Ended::Unrecorded };
-    out.extend((0..open).map(|_| Turn { ended: rest, tokens: None, cost_usd: None, retry: false }));
+    out.extend((0..open).map(|_| Turn {
+        ended: rest,
+        tokens: None,
+        cost_usd: None,
+        retry: false,
+        requests: None,
+    }));
     out
 }
 
@@ -148,6 +196,38 @@ pub struct Totals {
     pub estimated_cost_usd: Option<f64>,
     /// Ended turns without a cost estimate.
     pub turns_without_cost: u32,
+    /// Cache writes (part of `input_tokens`), summed over the turns that
+    /// reported them; `None` when none did (ADR 0058).
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
+    /// Ended turns whose counts do not say how much was written to the cache.
+    #[serde(default)]
+    pub turns_without_cache_write: u32,
+    /// Reasoning tokens, summed over the turns that reported them; `None` when
+    /// none did. Informational: never part of `total_tokens`.
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    pub turns_without_reasoning: u32,
+    /// Model requests, over the turns whose requests were observed.
+    #[serde(default)]
+    pub requests: Option<u64>,
+    #[serde(default)]
+    pub turns_without_requests: u32,
+    /// The largest context one request read.
+    #[serde(default)]
+    pub max_context_tokens: Option<u64>,
+    /// Ended turns without final usage whose requests were observed (an
+    /// interrupted Claude turn): their input side is in the token sums, their
+    /// output is not, so the sums are lower bounds. Not in `turns_without_tokens`.
+    #[serde(default)]
+    pub turns_partial: u32,
+}
+
+fn add_opt(a: &mut Option<u64>, b: Option<u64>) {
+    if let Some(b) = b {
+        *a = Some(a.unwrap_or(0) + b);
+    }
 }
 
 /// What is known about a total.
@@ -180,20 +260,58 @@ impl Totals {
         if t.ended == Ended::Running {
             return;
         }
-        match t.tokens {
-            Some(k) => {
+        // What the turn counts: its final usage, or else the input side of the
+        // requests that were observed (output missing: a lower bound).
+        let counted = match (t.tokens, t.requests) {
+            (Some(k), _) => {
                 self.input_tokens += k.input_tokens;
                 self.cached_input_tokens += k.cached_input_tokens;
                 self.output_tokens += k.output_tokens;
                 self.total_tokens += k.total_tokens;
-                if matches!(t.ended, Ended::Failed | Ended::Interrupted) {
-                    self.unsuccessful_tokens += k.total_tokens;
+                match k.cache_write_tokens {
+                    Some(w) => add_opt(&mut self.cache_write_tokens, Some(w)),
+                    None => self.turns_without_cache_write += 1,
                 }
-                if t.retry {
-                    self.retried_tokens += k.total_tokens;
+                match k.reasoning_tokens {
+                    Some(r) => add_opt(&mut self.reasoning_tokens, Some(r)),
+                    None => self.turns_without_reasoning += 1,
                 }
+                Some(k.total_tokens)
             }
-            None => self.turns_without_tokens += 1,
+            (None, Some(r)) => {
+                self.input_tokens += r.input_tokens;
+                self.cached_input_tokens += r.cached_input_tokens;
+                self.total_tokens += r.input_tokens;
+                match r.cache_write_tokens {
+                    Some(w) => add_opt(&mut self.cache_write_tokens, Some(w)),
+                    None => self.turns_without_cache_write += 1,
+                }
+                self.turns_without_reasoning += 1;
+                self.turns_partial += 1;
+                Some(r.input_tokens)
+            }
+            (None, None) => {
+                self.turns_without_tokens += 1;
+                self.turns_without_cache_write += 1;
+                self.turns_without_reasoning += 1;
+                None
+            }
+        };
+        if let Some(n) = counted {
+            if matches!(t.ended, Ended::Failed | Ended::Interrupted) {
+                self.unsuccessful_tokens += n;
+            }
+            if t.retry {
+                self.retried_tokens += n;
+            }
+        }
+        match t.requests {
+            Some(r) => {
+                add_opt(&mut self.requests, Some(u64::from(r.requests)));
+                self.max_context_tokens =
+                    Some(self.max_context_tokens.unwrap_or(0).max(r.max_context_tokens));
+            }
+            None => self.turns_without_requests += 1,
         }
         match t.cost_usd {
             Some(c) if c.is_finite() && c >= 0.0 => {
@@ -222,6 +340,16 @@ impl Totals {
             self.estimated_cost_usd = Some(self.estimated_cost_usd.unwrap_or(0.0) + c);
         }
         self.turns_without_cost += o.turns_without_cost;
+        add_opt(&mut self.cache_write_tokens, o.cache_write_tokens);
+        self.turns_without_cache_write += o.turns_without_cache_write;
+        add_opt(&mut self.reasoning_tokens, o.reasoning_tokens);
+        self.turns_without_reasoning += o.turns_without_reasoning;
+        add_opt(&mut self.requests, o.requests);
+        self.turns_without_requests += o.turns_without_requests;
+        if let Some(m) = o.max_context_tokens {
+            self.max_context_tokens = Some(self.max_context_tokens.unwrap_or(0).max(m));
+        }
+        self.turns_partial += o.turns_partial;
     }
 
     /// Turns that ended (all but the running ones).
@@ -230,7 +358,24 @@ impl Totals {
     }
 
     pub fn token_coverage(&self) -> Coverage {
-        coverage(self.ended(), self.turns_without_tokens)
+        match coverage(self.ended(), self.turns_without_tokens) {
+            // Partial turns count their input only.
+            Coverage::Measured if self.turns_partial > 0 => Coverage::Partial,
+            c => c,
+        }
+    }
+
+    /// Input neither read from nor written to the cache. When some turns did
+    /// not report their cache writes, those are still inside this figure.
+    pub fn uncached_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_sub(self.cached_input_tokens)
+            .saturating_sub(self.cache_write_tokens.unwrap_or(0))
+    }
+
+    /// Turns whose counts are not all there: without any, or partial.
+    pub fn turns_lacking_counts(&self) -> u32 {
+        self.turns_without_tokens + self.turns_partial
     }
 
     pub fn cost_coverage(&self) -> Coverage {
@@ -423,9 +568,20 @@ pub fn budget_summary(
         _ => s.push_str(&format!("- Tokens: {tokens}; no token budget.")),
     }
     if total.total_tokens > 0 {
+        // ADR 0058: cache writes are their own category when reported; turns
+        // that did not report them keep them inside "other input".
+        let writes = match total.cache_write_tokens {
+            Some(w) => format!("{} cache writes, ", thousands(w)),
+            None => String::new(),
+        };
+        let other = if total.cache_write_tokens.is_some() && total.turns_without_cache_write == 0 {
+            "uncached input"
+        } else {
+            "other input (may include cache writes)"
+        };
         s.push_str(&format!(
-            " Of these: {} uncached input, {} cached input (context read again), {} output.",
-            thousands(total.input_tokens.saturating_sub(total.cached_input_tokens)),
+            " Of these: {} {other}, {writes}{} cached input (context read again), {} output.",
+            thousands(total.uncached_input_tokens()),
             thousands(total.cached_input_tokens),
             thousands(total.output_tokens)
         ));
@@ -520,9 +676,57 @@ mod tests {
                 cached_input_tokens: 5,
                 output_tokens: 10,
                 total_tokens: total,
+                ..Tokens::default()
             }),
             cost_usd: cost,
+            requests: None,
         }
+    }
+
+    /// ADR 0058: old records carry no new categories (unavailable, never 0);
+    /// an interrupted turn with observed requests counts its input side only,
+    /// as a partial turn; reasoning is never added to the total.
+    #[test]
+    fn new_categories_are_additive_and_partial_turns_are_lower_bounds() {
+        let old =
+            json!({"input_tokens": 80, "cached_input_tokens": 60, "output_tokens": 20, "total_tokens": 100});
+        let k = Tokens::from_usage(Some(&old)).unwrap();
+        assert_eq!((k.cache_write_tokens, k.reasoning_tokens), (None, None));
+        let new = json!({"input_tokens": 100, "cached_input_tokens": 60, "cache_write_tokens": 30,
+            "output_tokens": 20, "reasoning_tokens": 15, "total_tokens": 120});
+        let n = Tokens::from_usage(Some(&new)).unwrap();
+        let req = Requests::from_value(Some(&json!({"requests": 3, "max_context_tokens": 50,
+            "input_tokens": 100, "cached_input_tokens": 60, "cache_write_tokens": 30})))
+        .unwrap();
+        assert_eq!(Requests::from_value(None), None);
+        let aborted = Requests::from_value(Some(&json!({"requests": 1, "max_context_tokens": 70,
+            "input_tokens": 70, "cached_input_tokens": 40, "cache_write_tokens": 25})))
+        .unwrap();
+        let mut t = Totals::default();
+        let turn = |tokens, requests, ended| Turn { ended, tokens, cost_usd: None, retry: false, requests };
+        t.add(&turn(Some(k), None, Ended::Completed));
+        t.add(&turn(Some(n), Some(req), Ended::Completed));
+        t.add(&turn(None, Some(aborted), Ended::Interrupted));
+        t.add(&turn(None, None, Ended::Interrupted));
+        assert_eq!(t.total_tokens, 100 + 120 + 70, "the partial turn's input side, nothing for the unknown");
+        assert_eq!(t.reasoning_tokens, Some(15));
+        assert_eq!((t.cache_write_tokens, t.turns_without_cache_write), (Some(55), 2));
+        assert_eq!((t.turns_partial, t.turns_without_tokens, t.turns_lacking_counts()), (1, 1, 2));
+        assert_eq!((t.requests, t.turns_without_requests, t.max_context_tokens), (Some(4), 2, Some(70)));
+        assert_eq!(t.unsuccessful_tokens, 70);
+        assert_eq!(t.uncached_input_tokens(), 250 - 160 - 55);
+        assert_eq!(t.token_coverage(), Coverage::Partial);
+        let mut only_partial = Totals::default();
+        only_partial.add(&turn(Some(n), None, Ended::Completed));
+        only_partial.add(&turn(None, Some(aborted), Ended::Interrupted));
+        assert_eq!(only_partial.token_coverage(), Coverage::Partial, "output of the aborted turn is missing");
+        let mut merged = Totals::default();
+        merged.merge(&t);
+        merged.merge(&only_partial);
+        assert_eq!(
+            (merged.cache_write_tokens, merged.requests, merged.turns_partial),
+            (Some(110), Some(5), 2)
+        );
     }
 
     #[test]
@@ -531,7 +735,13 @@ mod tests {
             json!({"input_tokens": 80, "cached_input_tokens": 60, "output_tokens": 20, "total_tokens": 100});
         assert_eq!(
             Tokens::from_usage(Some(&u)),
-            Some(Tokens { input_tokens: 80, cached_input_tokens: 60, output_tokens: 20, total_tokens: 100 })
+            Some(Tokens {
+                input_tokens: 80,
+                cached_input_tokens: 60,
+                output_tokens: 20,
+                total_tokens: 100,
+                ..Tokens::default()
+            })
         );
         assert_eq!(Tokens::from_usage(Some(&json!({"input_tokens": 5}))), None);
         assert_eq!(Tokens::from_usage(None), None);
@@ -548,9 +758,16 @@ mod tests {
                 interrupted: false,
                 tokens: Some(Tokens { total_tokens: 40, ..Tokens::default() }),
                 cost_usd: Some(0.1),
+                requests: None,
             },
             SessionEvent::Started,
-            SessionEvent::Completed { success: false, interrupted: true, tokens: None, cost_usd: None },
+            SessionEvent::Completed {
+                success: false,
+                interrupted: true,
+                tokens: None,
+                cost_usd: None,
+                requests: None,
+            },
             SessionEvent::Started,
         ];
         let mut ended = turns(&events, false);
@@ -581,7 +798,7 @@ mod tests {
     fn a_provider_without_counts_or_cost_is_unavailable_not_zero() {
         let mut t = Totals::default();
         assert_eq!(t.token_coverage(), Coverage::None);
-        t.add(&Turn { ended: Ended::Completed, tokens: None, cost_usd: None, retry: false });
+        t.add(&Turn { ended: Ended::Completed, tokens: None, cost_usd: None, retry: false, requests: None });
         assert_eq!(t.token_coverage(), Coverage::Unavailable);
         assert_eq!(t.cost_coverage(), Coverage::Unavailable);
         assert_eq!(t.estimated_cost_usd, None, "no estimate is not $0");
@@ -592,6 +809,7 @@ mod tests {
             tokens: Some(Tokens::default()),
             cost_usd: None,
             retry: false,
+            requests: None,
         });
         assert_eq!((c.token_coverage(), c.cost_coverage()), (Coverage::Measured, Coverage::Unavailable));
     }
@@ -605,6 +823,7 @@ mod tests {
                 tokens: Some(Tokens { total_tokens: tokens, ..Tokens::default() }),
                 cost_usd: None,
                 retry: false,
+                requests: None,
             });
             SessionUsage {
                 session_id: uuid::Uuid::now_v7(),
@@ -644,9 +863,11 @@ mod tests {
                     cached_input_tokens: n / turns as u64 / 2,
                     output_tokens: n / turns as u64 / 10,
                     total_tokens: n / turns as u64,
+                    ..Tokens::default()
                 }),
                 cost_usd: cost.map(|c| c / turns as f64),
                 retry: false,
+                requests: None,
             });
         }
         UsageRow {
@@ -679,7 +900,7 @@ mod tests {
         let s = budget_summary(&sum(&rows), &rows, Some(10_000_000), Some(25.0), 80, false);
         assert!(s.starts_with("## Budget\n"), "{s}");
         assert!(s.contains("- Tokens: 5,000,000 measured of 10,000,000 (50%), 5,000,000 left."), "{s}");
-        assert!(s.contains("Of these: 2,000,000 uncached input, 2,500,000 cached input (context read again), 500,000 output."), "{s}");
+        assert!(s.contains("Of these: 2,000,000 other input (may include cache writes), 2,500,000 cached input (context read again), 500,000 output."), "{s}");
         assert!(s.contains("- Cost: $4.00 of $25.00 (16%), an API-price estimate of Claude's turns, $21.00 left. 3 turns (Codex and Gemini report no cost) are not in it, so it is a lower bound."), "{s}");
         assert!(s.contains("- By member: coder 3,000,000 tokens, no cost reported (3 turns); lead 2,000,000 tokens, $4.00 (2 turns)."), "{s}");
         assert!(s.contains("do not ask members for usage"));

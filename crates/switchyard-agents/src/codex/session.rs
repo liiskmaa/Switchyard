@@ -158,7 +158,7 @@ impl Driver {
             }
             // Bounded: if Core is slow, stop reading stdout (Codex then blocks
             // on its own output) instead of buffering without limit.
-            if self.updates.send(SessionUpdate::Output(output)).await.is_err() {
+            if self.updates.send(SessionUpdate::Output(Box::new(output))).await.is_err() {
                 tracing::warn!("session update receiver dropped");
             }
         }

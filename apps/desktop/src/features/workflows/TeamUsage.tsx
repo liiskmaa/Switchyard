@@ -4,7 +4,7 @@
 import { formatTokens } from "../../lib/format";
 import { providerName } from "../../lib/agents";
 import type { OrganizationInfo, UsageRow, UsageTotals } from "../../types/protocol";
-import { budgetLines, costText, tokensText, turnsText } from "./usage";
+import { budgetLines, cacheWriteText, costText, otherInputTokens, tokensText, turnsText } from "./usage";
 
 function memberName(o: OrganizationInfo, r: UsageRow): string {
   if (r.agent) return o.agents.find((a) => a.key === r.agent)?.title ?? r.agent;
@@ -20,9 +20,10 @@ function modelText(r: UsageRow): string {
 function Figures({ t }: { t: UsageTotals }) {
   return (
     <>
-      <span title="Input tokens the provider processed fresh">
-        {tokensText(t, Math.max(0, t.input_tokens - t.cached_input_tokens))}
+      <span title="Input neither read from nor written to the provider's cache. Turns that did not report cache writes (Claude turns before this version) still have them here.">
+        {tokensText(t, otherInputTokens(t))}
       </span>
+      <span title="Input written to the provider's cache (priced above fresh input by Claude)">{cacheWriteText(t)}</span>
       <span title="Input tokens read again from the provider's cache (the conversation so far)">
         {tokensText(t, t.cached_input_tokens)}
       </span>
@@ -44,6 +45,20 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
         {t.unsuccessful_tokens > 0 ? ` · failed or interrupted turns used ${formatTokens(t.unsuccessful_tokens)}` : ""}
         {t.retried_tokens > 0 ? ` · retries used ${formatTokens(t.retried_tokens)}` : ""}
       </p>
+      {t.requests != null ? (
+        <p className="muted small">
+          {formatTokens(t.requests)} model requests
+          {t.max_context_tokens != null ? ` · largest context read by one request ${formatTokens(t.max_context_tokens)}` : ""}
+          {t.reasoning_tokens != null ? ` · reasoning ${formatTokens(t.reasoning_tokens)} (inside output)` : ""}
+          {(t.turns_without_requests ?? 0) > 0 ? ` · ${t.turns_without_requests} turns without request counts` : ""}
+        </p>
+      ) : null}
+      {(t.turns_partial ?? 0) > 0 ? (
+        <p className="muted small">
+          {t.turns_partial} interrupted {t.turns_partial === 1 ? "turn is" : "turns are"} counted by input only (the CLI
+          reported no final usage): totals marked ≥ are lower bounds.
+        </p>
+      ) : null}
       {t.turns_without_tokens > 0 ? (
         <p className="muted small">
           {t.turns_without_tokens} {t.turns_without_tokens === 1 ? "turn" : "turns"} reported no token counts (an
@@ -62,7 +77,8 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
           <span>Member</span>
           <span>Provider · model</span>
           <span>Turns</span>
-          <span>Uncached in</span>
+          <span>Other in</span>
+          <span>Cache writes</span>
           <span>Cached in</span>
           <span>Output</span>
           <span>Total</span>
@@ -84,7 +100,8 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
           <span>Provider · model</span>
           <span />
           <span>Turns</span>
-          <span>Uncached in</span>
+          <span>Other in</span>
+          <span>Cache writes</span>
           <span>Cached in</span>
           <span>Output</span>
           <span>Total</span>
@@ -101,7 +118,8 @@ export function TeamUsage({ o }: { o: OrganizationInfo }) {
       </div>
       <p className="muted small">
         Tokens are measured: what each CLI reported per turn. Cached input is context the provider read again from its
-        cache. Est. cost is an estimate: Claude's price of a turn at API rates; Codex and Gemini report none. It is not
+        cache; cache writes are context stored for later turns. Reasoning tokens are part of output, never added
+        again. Est. cost is an estimate: Claude's price of a turn at API rates; Codex and Gemini report none. It is not
         what a subscription login pays, and no provider reports actual billing.
       </p>
     </div>

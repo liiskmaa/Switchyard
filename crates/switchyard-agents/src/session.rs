@@ -38,7 +38,8 @@ pub struct ExitReport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionUpdate {
-    Output(AdapterOutput),
+    /// Boxed: a turn's end with its usage and requests (ADR 0058) is large.
+    Output(Box<AdapterOutput>),
     /// Always the last update.
     Exited(ExitReport),
 }
@@ -107,5 +108,41 @@ impl AgentSession {
         let (tx, rx) = oneshot::channel();
         self.commands.send(Command::Stop { reply: tx }).await.map_err(|_| SessionError::Closed)?;
         rx.await.map_err(|_| SessionError::Closed)
+    }
+
+    /// Reserves a place in the adapter's command queue for one permission
+    /// decision (ADR 0058). The wait for queue space happens here; the
+    /// decision itself is then queued synchronously by [`DecisionSlot::send`],
+    /// so the caller can decide what to send and queue it inside its own
+    /// critical section (Core: against a team pause marking the session
+    /// stopping) without holding a lock across an await.
+    pub async fn reserve_decision(&self) -> Result<DecisionSlot, SessionError> {
+        let permit = self.commands.clone().reserve_owned().await.map_err(|_| SessionError::Closed)?;
+        Ok(DecisionSlot { permit })
+    }
+}
+
+/// A reserved command-queue place for one permission decision.
+pub struct DecisionSlot {
+    permit: mpsc::OwnedPermit<Command>,
+}
+
+impl DecisionSlot {
+    /// Queues the decision without waiting: the adapter handles commands in
+    /// order, so a decision queued here reaches the agent before anything
+    /// queued after it (an interrupt or a stop).
+    pub fn send(self, request_id: String, decision: PermissionDecision) -> DecisionReply {
+        let (reply, rx) = oneshot::channel();
+        self.permit.send(Command::Decide { request_id, decision, reply });
+        DecisionReply(rx)
+    }
+}
+
+/// The adapter's answer to a queued decision.
+pub struct DecisionReply(oneshot::Receiver<Result<(), SessionError>>);
+
+impl DecisionReply {
+    pub async fn wait(self) -> Result<(), SessionError> {
+        self.0.await.map_err(|_| SessionError::Closed)?
     }
 }

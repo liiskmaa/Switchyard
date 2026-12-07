@@ -19,6 +19,7 @@
 pub mod context;
 pub mod diagnosis;
 pub mod graph;
+pub mod handoff;
 pub mod model;
 pub mod organization;
 pub mod report;

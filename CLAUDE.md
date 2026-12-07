@@ -117,6 +117,17 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   compare-and-swap on `expected_revision`, `organization.budget_changed`) changes a team's budget; `SetLimits` keeps it.
   The lead's "## Budget" section is `usage::budget_summary` from `Reports.usage`, rebuilt before every turn. UI
   `features/workflows/BudgetCard.tsx`. Never raise, reset or remove a budget automatically or from an agent's output.
+- Token efficiency phase A (ADR 0058): pause means stop (`tasks/gate.rs` `TeamGate` registered before every team
+  prompt, `TaskService::pause_team`, `AgentService::halt`: no sends, permission requests denied unevaluated,
+  approvals cancelled; interrupted work goes to the lead, `Input::ResumeWaiting` for the diagnostician; a restart
+  keeps the pause; the gate's halting set covers goal checks and diagnoses; `approvals.rs::deliver_decision` queues a
+  decision under the lock that marks a session stopping; `pausing` until every halted process exits,
+  `organization.pause_completed`); usage `cache_write_tokens`/`reasoning_tokens`/`requests` (`RequestStats`,
+  `usage::Requests`, partial turns); context v10 dependency hand-off bounded to 32 KiB in total
+  (`switchyard_tasks::handoff::bound`, `files_read_by`, `dependency_handoff`); the investigation contract
+  (`switchyard_policy::validation_action`, `RequestScope.investigation`, triage included; file changes and polling are
+  instructions only). Never let a paused team's session receive a message or run a permission-gated tool; never call a
+  team paused while a halted process runs; never count a missing figure as 0.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.

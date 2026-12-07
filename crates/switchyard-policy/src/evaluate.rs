@@ -231,6 +231,27 @@ fn caps(input: &EvaluationInput, deciding: Option<&Rule>, auto: bool) -> Vec<Res
                 format!("{what} commits, pushes, publishes or deploys, and auto mode leaves that to you"),
             ));
         }
+        // The investigation contract (ADR 0058): an investigation reads; it does
+        // not validate by running suites, builds or installs, and starts nothing
+        // that keeps running, unless the operator allows it (an approval, or an
+        // exact-command rule). Switchyard's test gate runs tests outside it.
+        if auto && input.scope.investigation && exact_rule_absent(deciding) {
+            if let Some(what) = op.command.as_deref().and_then(crate::validation::validation_action) {
+                out.push(restriction(
+                    "investigation_validation",
+                    format!(
+                        "{what} runs tests, builds or installs; an investigation establishes facts by reading, \
+                         and runs these only when you allow it"
+                    ),
+                ));
+            }
+            if op.background {
+                out.push(restriction(
+                    "investigation_background",
+                    "an investigation starts no command that keeps running in the background unless you allow it",
+                ));
+            }
+        }
         let exact = deciding.and_then(|r| r.conditions.command.as_deref());
         let ok = match (exact, op.command.as_deref()) {
             (Some(rule), Some(requested)) => rule == requested && validate_command(requested).is_ok(),
@@ -431,6 +452,11 @@ pub fn system_restrictions() -> Vec<Restriction> {
             "review_session",
             "Review sessions cannot change files; without auto mode, their shell commands always ask.",
         ),
+        restriction(
+            "investigation_validation",
+            "In auto mode, an investigation's test, build, type-check, lint and install commands ask, unless an exact-command rule decides.",
+        ),
+        restriction("investigation_background", "In auto mode, an investigation's background commands ask."),
         restriction("fail_closed", "If a request cannot be evaluated or recorded, it is denied."),
     ]
 }

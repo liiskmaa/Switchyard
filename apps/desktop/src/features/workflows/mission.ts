@@ -79,6 +79,7 @@ export interface MissionStrip {
 const ORG_STATUS: Record<OrganizationInfo["status"], [string, Tone]> = {
   running: ["Running", "accent"],
   waiting: ["Waiting for you", "warn"],
+  pausing: ["Pausing…", "warn"],
   paused: ["Paused", "neutral"],
   done: ["Finished", "ok"],
   cancelled: ["Stopped", "neutral"],

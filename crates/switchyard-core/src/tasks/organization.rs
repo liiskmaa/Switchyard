@@ -97,7 +97,7 @@ fn corrupt(e: serde_json::Error) -> StorageError {
     StorageError::Corrupt(format!("organization state: {e}"))
 }
 
-fn state_of(r: &OrgRecord) -> Result<OrgState, StorageError> {
+pub(super) fn state_of(r: &OrgRecord) -> Result<OrgState, StorageError> {
     serde_json::from_value(r.state.clone()).map_err(corrupt)
 }
 
@@ -234,6 +234,8 @@ struct Followup {
     assignment: Option<Uuid>,
     /// The supervisor session to stop before anything else starts.
     stop_session: Option<Uuid>,
+    /// The team is paused after the decision (ADR 0058: the gate follows it).
+    paused: Option<bool>,
 }
 
 /// In-memory counters of failed tool operations per running assignment.
@@ -663,6 +665,17 @@ impl TaskService {
     }
 
     fn perform_org(&self, task_id: Uuid, f: Followup) {
+        // Any decision that leaves the team running opens its gate (Resume,
+        // Reopen, Start); a paused one keeps it closed (ADR 0058). The sessions
+        // closing takes stay in the gate's halting set: `pause_team` halts and
+        // stops every one of them.
+        match f.paused {
+            Some(false) => self.gate.open(task_id),
+            Some(true) if !self.gate.is_closed(task_id) => {
+                let _ = self.gate.close(task_id);
+            }
+            _ => {}
+        }
         let svc = self.clone();
         tokio::spawn(async move {
             if let Some(s) = f.stop_session {
@@ -876,6 +889,9 @@ impl TaskService {
             if !matches!(&state.activity, Activity::Supervising { checkpoint: c } if c.supervisor == key) {
                 return Ok(Err(invalid_state("the organization moved on")));
             }
+            if state.status != OrgStatus::Running {
+                return Ok(Err(invalid_state(format!("the team is {}", state.status.as_str()))));
+            }
             state.sessions.insert(key.clone(), session_id);
             state.supervisor_sessions.insert(session_id, key.clone());
             state.turn_after_seq = switchyard_storage::events::last_seq(tx)?.unwrap_or(0);
@@ -896,6 +912,11 @@ impl TaskService {
         if let Err(e) = recorded {
             self.stop_session(session_id).await;
             return Err(e);
+        }
+        // ADR 0058: registered before the prompt goes out, or refused if paused.
+        if !self.gate.register(task_id, session_id) {
+            self.stop_session(session_id).await;
+            return Err(invalid_state("the team was paused"));
         }
         if let Err(e) = self.agents.send(session_id, prompt, false).await {
             self.stop_session(session_id).await;
@@ -1587,7 +1608,12 @@ impl TaskService {
         })
         .await?;
         drop(guard);
-        let mut f = f.unwrap_or(Followup { action: Action::None, assignment: None, stop_session: None });
+        let mut f = f.unwrap_or(Followup {
+            action: Action::None,
+            assignment: None,
+            stop_session: None,
+            paused: None,
+        });
         f.stop_session = Some(session);
         self.perform_org(task_id, f);
         Ok(())
@@ -1607,6 +1633,10 @@ impl TaskService {
         };
         for rec in active {
             let Ok(state) = state_of(&rec) else { continue };
+            // ADR 0058: a restart keeps a paused team paused.
+            if state.status == OrgStatus::Paused {
+                let _ = self.gate.close(rec.task_id);
+            }
             if state.activity != Activity::Idle {
                 tracing::info!(task = %rec.task_id, "an organization's turn was interrupted by a restart");
                 let input = Input::Interrupted { reason: "Core restarted while a turn was running".into() };
@@ -1695,6 +1725,126 @@ impl TaskService {
     }
 
     // --- operator inputs -------------------------------------------------------------
+
+    /// Pause means stop (ADR 0058). When this returns, the team is stored as
+    /// paused, its gate is closed, and every session of it Core knows of is
+    /// halted: Core sends it nothing more, denies every permission request it
+    /// makes and has cancelled its pending approvals. Stopping the processes
+    /// (interrupt, then kill after a grace period) continues in the background;
+    /// the team shows as interrupting until they are gone. A running member's
+    /// turn ends as interrupted and goes to its supervisor on Resume; nothing
+    /// interrupted runs again by itself.
+    pub(super) async fn pause_team(&self, task_id: Uuid) -> Result<(), ProtocolError> {
+        self.org_operator(task_id, Input::Pause).await?;
+        let found = self
+            .storage
+            .call(move |c| {
+                let rec = org_store::get(c, task_id)?;
+                let state = state_of(&rec)?;
+                let mut known: Vec<Uuid> = state.sessions.values().copied().collect();
+                for t in state.tasks.iter().filter_map(|t| t.task_id) {
+                    if let Some(a) = store::open_assignment(c, t)?
+                        && let Some(s) = a.session_id
+                    {
+                        known.push(s);
+                    }
+                }
+                Ok((state, known))
+            })
+            .await
+            .map_err(errors::storage)?;
+        let (state, known) = found;
+        if state.status != OrgStatus::Paused {
+            // Nothing to pause (finished, or waiting for the user's answer).
+            return Ok(());
+        }
+        // Every session the gate took when it closed: committing the pause
+        // above already closed it (`perform_org`), and the sessions registered
+        // then (goal checks and diagnoses included) are kept as halting, so
+        // they are read from there, not from this (empty) second close.
+        let _ = self.gate.close(task_id);
+        let mut sessions = self.gate.halting(task_id);
+        for s in known {
+            if !sessions.contains(&s) {
+                sessions.push(s);
+            }
+        }
+        let mut live = Vec::new();
+        for s in &sessions {
+            if self.agents.halt(*s, "the team was paused").await {
+                live.push(*s);
+            }
+        }
+        self.gate.halting_add(task_id, &live);
+        let working = match &state.activity {
+            Activity::Working { task, .. } => Some(task.clone()),
+            _ => None,
+        };
+        let supervising = matches!(state.activity, Activity::Supervising { .. });
+        let svc = self.clone();
+        tokio::spawn(async move {
+            // The member's assignment ends as interrupted (its session stops with it).
+            if let Some(key) = working
+                && let Err(e) = svc.interrupt_work(task_id, &key, super::PAUSED_BY_USER).await
+            {
+                tracing::warn!(%task_id, %e, "a paused team's work turn could not be ended");
+            }
+            let mut stops = tokio::task::JoinSet::new();
+            for s in live {
+                let svc = svc.clone();
+                stops.spawn(async move { svc.stop_session(s).await });
+            }
+            while stops.join_next().await.is_some() {}
+            // A supervisor stopped this way reports no interrupted turn of its own
+            // (its exit is a requested stop): settle the turn here. Idempotent:
+            // nothing changes if the turn already ended.
+            if supervising {
+                let input = Input::Interrupted { reason: super::PAUSED_BY_USER.into() };
+                if let Err(err) = svc.apply_org(task_id, input, None).await {
+                    tracing::error!(?err, "cannot settle a paused supervision turn");
+                }
+            }
+            svc.pause_completed(task_id).await;
+        });
+        Ok(())
+    }
+
+    /// Records that a paused team is fully paused (ADR 0058): every session
+    /// the pause halted has exited. Journaled once per pause, only while the
+    /// team is still paused and no halted session has a process; until then
+    /// the team is `pausing`.
+    async fn pause_completed(&self, task_id: Uuid) {
+        let halted = self.gate.halting(task_id);
+        if !self.gate.is_closed(task_id) || halted.iter().any(|s| self.agents.is_attached(*s)) {
+            return;
+        }
+        let stopped = u32::try_from(halted.len()).unwrap_or(u32::MAX);
+        let recorded = commit_checked(&self.storage, &self.bus, move |tx| {
+            let rec = org_store::get(tx, task_id)?;
+            if state_of(&rec)?.status != OrgStatus::Paused {
+                return Ok(Ok(((), Vec::new())));
+            }
+            let t = store::get_task(tx, task_id)?;
+            let d = draft(DomainEvent::OrganizationPauseCompleted { stopped }, &task_context(&t))?;
+            Ok(Ok(((), vec![d])))
+        })
+        .await;
+        if let Err(err) = recorded {
+            tracing::warn!(%task_id, ?err, "cannot record that a team is fully paused");
+        }
+    }
+
+    /// The team is stored as paused, but sessions its pause halted still have
+    /// a process (ADR 0058): every view shows it as `pausing`.
+    pub(super) fn is_pausing(&self, task_id: Uuid) -> bool {
+        self.interrupting(task_id) > 0
+    }
+
+    /// How many of a paused team's sessions are still being stopped (ADR 0058).
+    pub(super) fn interrupting(&self, task_id: Uuid) -> u32 {
+        let n = self.gate.halting(task_id).into_iter().filter(|s| self.agents.is_attached(*s)).count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
 
     pub(super) async fn org_operator(&self, task_id: Uuid, input: Input) -> Result<(), ProtocolError> {
         let rec = self.storage.call(move |c| org_store::get(c, task_id)).await.map_err(errors::storage)?;
@@ -1851,6 +2001,10 @@ impl TaskService {
             .map_err(errors::storage)?;
         let Some((mut info, state)) = found else { return Ok(None) };
         info.goal_keeper = Some(self.goal_keeper(task_id, &state).await);
+        info.interrupting = self.interrupting(task_id);
+        if info.status == "paused" && info.interrupting > 0 {
+            info.status = "pausing".into();
+        }
         Ok(Some(info))
     }
 }
@@ -1965,6 +2119,7 @@ fn info(
         goal_keeper: None,
         team_status: None,
         interventions: s.interventions.clone(),
+        interrupting: 0,
         created_at_ms: rec.created_at_ms,
         updated_at_ms: rec.updated_at_ms,
     }
@@ -2507,7 +2662,8 @@ fn decide_in_tx(
         matches!(d.state.status, OrgStatus::Done | OrgStatus::Cancelled),
         now,
     )?;
-    Ok(Ok(Some(Followup { action: d.action, assignment, stop_session: None })))
+    let paused = Some(d.state.status == OrgStatus::Paused);
+    Ok(Ok(Some(Followup { action: d.action, assignment, stop_session: None, paused })))
 }
 
 /// Follows the journal for every organization; started after the workflow driver.

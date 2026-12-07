@@ -216,8 +216,9 @@ export function buildFlow(detail: TaskDetail, nowMs: number = Date.now()): Flow 
     now = `Subtask ${w.subtask} of ${plan.length}: ${plan[w.subtask - 1]?.title ?? ""}. ${now}`;
   }
   if (w.status === "paused") now = `Paused. ${now}`;
+  if (w.status === "pausing") now = `Pausing: interrupted sessions are being stopped. ${now}`;
 
-  const active = final || w.status === "paused" ? null : (transfers[transfers.length - 1] ?? null);
+  const active = final || w.status === "paused" || w.status === "pausing" ? null : (transfers[transfers.length - 1] ?? null);
 
   const times: Partial<Record<FlowNode, NodeTime>> = {};
   const add = (n: FlowNode, ms: number) => {

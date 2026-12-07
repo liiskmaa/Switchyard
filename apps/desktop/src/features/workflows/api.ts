@@ -44,6 +44,7 @@ export const ACTIVITY_EVENTS = [
   "organization.directive_rejected",
   "organization.budget_warning",
   "organization.budget_changed",
+  "organization.pause_completed",
   "task.stuck_changed",
   "task.diagnosed",
 ];

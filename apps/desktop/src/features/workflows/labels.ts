@@ -19,6 +19,7 @@ export const WORKFLOW_STATUS_LABEL: Record<WorkflowStatus, string> = {
   pending: "Starting",
   running: "Running",
   waiting: "Needs you",
+  pausing: "Pausing",
   paused: "Paused",
   completed: "Ready for delivery",
   delivered: "Delivered",
@@ -32,6 +33,7 @@ export function workflowTone(status: WorkflowStatus): "ok" | "warn" | "error" | 
     case "pending":
       return "accent";
     case "waiting":
+    case "pausing":
     case "paused":
       return "warn";
     case "completed":
@@ -106,6 +108,7 @@ export const DELIVERY_LABEL: Record<DeliveryPhase, string> = {
 /** Where a workflow is, in a few plain words (for lists and Home). */
 export function workflowStageText(w: WorkflowInfo): string {
   if (w.status === "paused") return "Paused";
+  if (w.status === "pausing") return "Pausing";
   if (w.status === "delivered") return "Delivered";
   if (w.stage === "delivery") return w.delivery ? DELIVERY_LABEL[w.delivery] : "Preparing delivery";
   const round = w.step_key ? Number(/#(\d+)/.exec(w.step_key)?.[1] ?? "1") : 1;

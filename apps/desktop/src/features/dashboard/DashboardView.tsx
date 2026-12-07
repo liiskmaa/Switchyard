@@ -59,7 +59,7 @@ export function DashboardView({ onOpenProjects }: { onOpenProjects: () => void }
   const taskOfSession = (sessionId: string) => d?.items.find((i) => i.task.open_assignment?.session_id === sessionId);
   const waiting = (d?.items ?? []).filter((i) => i.workflow?.status === "waiting");
   const running = (d?.items ?? []).filter(
-    (i) => i.workflow?.status === "running" || i.workflow?.status === "paused" || (!i.workflow && i.task.open_assignment),
+    (i) => i.workflow?.status === "running" || i.workflow?.status === "pausing" || i.workflow?.status === "paused" || (!i.workflow && i.task.open_assignment),
   );
   const stuck = useStuck().data ?? [];
   const needs = (d?.approvals.length ?? 0) + waiting.length;

@@ -15,6 +15,7 @@ mod again;
 mod assign;
 mod convert;
 mod diagnose;
+mod gate;
 mod goal;
 mod organization;
 mod reactor;
@@ -98,6 +99,8 @@ pub(crate) fn latest_review_in_tree(c: &Connection, root: Uuid) -> Result<Option
 /// Status reasons Core sets for dependency blocking start with this, so a
 /// blocker reported by an agent is never lifted automatically.
 const DEPENDENCY_REASON: &str = "dependencies:";
+/// The outcome of a team turn a pause interrupted (ADR 0058).
+pub(super) const PAUSED_BY_USER: &str = "paused by the user";
 const MAX_TITLE: usize = 200;
 /// A description may hold a whole project prompt. 1 MiB is more text than any
 /// model's context window takes, so it is a sanity bound, not an editorial one;
@@ -396,6 +399,8 @@ pub(crate) struct TaskService {
     /// (integration, target commit) pairs delivery already tried to update
     /// the workspace from by itself: one try each, so a failure never loops.
     auto_updates: Arc<Mutex<std::collections::HashSet<(Uuid, String)>>>,
+    /// Paused teams and their registered sessions (ADR 0058).
+    gate: gate::TeamGate,
 }
 
 impl TaskService {
@@ -418,6 +423,7 @@ impl TaskService {
             findings: Arc::default(),
             watchdog_limits: switchyard_tasks::watchdog::Limits::default(),
             auto_updates: Arc::default(),
+            gate: gate::TeamGate::default(),
         }
     }
 
@@ -513,7 +519,8 @@ impl TaskService {
     }
 
     pub async fn get(&self, id: Uuid) -> Result<TaskDetail, ProtocolError> {
-        self.storage
+        let mut detail = self
+            .storage
             .call(move |c| {
                 let t = store::get_task(c, id)?;
                 let deps = store::dependencies_of(c, id)?;
@@ -561,7 +568,11 @@ impl TaskService {
                 })
             })
             .await
-            .map_err(errors::storage)
+            .map_err(errors::storage)?;
+        if let Some(w) = detail.workflow.as_mut() {
+            self.mark_pausing(w);
+        }
+        Ok(detail)
     }
 
     // --- authoring ----------------------------------------------------------

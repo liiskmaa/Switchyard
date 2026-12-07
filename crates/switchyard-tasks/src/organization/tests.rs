@@ -760,6 +760,7 @@ fn a_measured_token_budget_stops_new_work_and_names_the_lower_bound() {
         tokens: Some(Tokens { total_tokens: 999, ..Tokens::default() }),
         cost_usd: Some(0.4),
         retry: false,
+        requests: None,
     });
     s.set_usage(t.clone());
     assert_eq!((s.tokens, s.spent_limit()), (999, None), "below the limit");
@@ -768,8 +769,9 @@ fn a_measured_token_budget_stops_new_work_and_names_the_lower_bound() {
         tokens: Some(Tokens { total_tokens: 1, ..Tokens::default() }),
         cost_usd: None,
         retry: true,
+        requests: None,
     });
-    t.add(&Turn { ended: Ended::Interrupted, tokens: None, cost_usd: None, retry: false });
+    t.add(&Turn { ended: Ended::Interrupted, tokens: None, cost_usd: None, retry: false, requests: None });
     s.set_usage(t);
     assert_eq!(s.tokens, 1_000);
     let d = decide(&s, &Input::Tick { now_ms: T0 + 5 }).unwrap();
@@ -1662,6 +1664,7 @@ mod team_status {
             tokens: None,
             cost_usd: None,
             retry: false,
+            requests: None,
         });
         f.usage.insert("analyst".into(), codex);
         let audit = s.tasks.iter_mut().find(|t| t.key == "audit").unwrap();
@@ -2114,19 +2117,84 @@ mod interventions {
         assert!(serde_json::from_value::<OrgState>(old).unwrap().interventions.is_empty());
     }
 
+    /// ADR 0058: pausing marks the running work turn as being interrupted
+    /// (Core stops it); the interrupted turn goes to its supervisor, the team
+    /// stays paused, and Resume asks the supervisor instead of rerunning it.
     #[test]
-    fn pause_then_resume_restores_the_same_state() {
+    fn pause_interrupts_the_running_turn_and_resume_hands_it_to_the_lead() {
         let s = supervise(&started(), LEAD, PLAN).state;
         let s = decide(&s, &req(Kind::Interrupt, core(Signal::Stalled), Some("silent:a1"))).unwrap().state;
         let paused = decide(&s, &Input::Pause).unwrap();
         assert_eq!(paused.state.status, OrgStatus::Paused);
-        assert_eq!(paused.action, Action::None, "pausing stops nothing that runs");
-        let resumed = decide(&paused.state, &Input::Resume { now_ms: T0 + 3 }).unwrap().state;
-        assert_eq!(resumed.status, OrgStatus::Running);
-        assert_eq!(
-            (&resumed.tasks, &resumed.agents, &resumed.activity, &resumed.interventions, &resumed.queue),
-            (&s.tasks, &s.agents, &s.activity, &s.interventions, &s.queue)
+        assert_eq!(paused.state.reason.as_deref(), Some(PAUSED_REASON));
+        assert!(matches!(&paused.state.activity, Activity::Working { interrupting: true, .. }));
+        assert_eq!(paused.action, Action::None, "Core stops the team's sessions itself");
+        // The cancelled assignment comes back as an interrupted turn.
+        let ended = decide(
+            &paused.state,
+            &Input::Worked {
+                task: "greet".into(),
+                outcome: WorkerOutcome::Interrupted { reason: "paused by the user".into() },
+                evidence: Evidence::default(),
+                report_incomplete: false,
+                now_ms: T0 + 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(ended.state.status, OrgStatus::Paused, "still paused");
+        assert_eq!(ended.action, Action::None, "nothing starts while paused");
+        assert_eq!(ended.state.activity, Activity::Idle);
+        assert_eq!(ended.state.task("greet").unwrap().state, TaskState::Reported, "not Ready: no rerun");
+        let resumed = decide(&ended.state, &Input::Resume { now_ms: T0 + 3 }).unwrap();
+        assert_eq!(resumed.state.status, OrgStatus::Running);
+        assert!(
+            matches!(&resumed.action, Action::Supervise { checkpoint } if checkpoint.supervisor == LEAD),
+            "the lead decides: {:?}",
+            resumed.action
         );
+        // Pausing twice changes nothing.
+        let again = decide(&paused.state, &Input::Pause).unwrap();
+        assert!(again.changes.is_empty());
+    }
+
+    /// ADR 0058: an interrupted supervision turn or a restart keeps a paused
+    /// team paused; the checkpoint is asked again on Resume.
+    #[test]
+    fn interruptions_while_paused_keep_the_team_paused() {
+        let s = started();
+        assert!(matches!(s.activity, Activity::Supervising { .. }));
+        let paused = decide(&s, &Input::Pause).unwrap().state;
+        let after =
+            decide(&paused, &Input::Interrupted { reason: "the supervision turn was interrupted".into() })
+                .unwrap()
+                .state;
+        assert_eq!((after.status, &after.activity), (OrgStatus::Paused, &Activity::Idle));
+        assert_eq!(after.queue.len(), s.queue.len() + 1, "the checkpoint is kept");
+        let resumed = decide(&after, &Input::Resume { now_ms: T0 + 3 }).unwrap();
+        assert!(matches!(resumed.action, Action::Supervise { .. }));
+        // A restart while a member worked: handed to the lead, still paused.
+        let working = supervise(&started(), LEAD, PLAN).state;
+        let paused = decide(&working, &Input::Pause).unwrap().state;
+        let restarted =
+            decide(&paused, &Input::Interrupted { reason: "Core restarted while a turn was running".into() })
+                .unwrap()
+                .state;
+        assert_eq!(restarted.status, OrgStatus::Paused);
+        assert_eq!(restarted.task("greet").unwrap().state, TaskState::Reported);
+        // A team waiting for a provider can be paused too; a pause clears the timed wait.
+        let mut waiting = working.clone();
+        waiting.activity = Activity::Idle;
+        waiting.status = OrgStatus::Waiting;
+        waiting.resume_at_ms = Some(T0 + 100);
+        let p = decide(&waiting, &Input::Pause).unwrap().state;
+        assert_eq!((p.status, p.resume_at_ms), (OrgStatus::Paused, None));
+        let tick = decide(&p, &Input::Tick { now_ms: T0 + 200 }).unwrap();
+        assert_eq!(tick.state.status, OrgStatus::Paused, "the timed wait no longer resumes it");
+        let auto = decide(&p, &Input::ResumeWaiting { now_ms: T0 + 200 }).unwrap();
+        assert_eq!(auto.state.status, OrgStatus::Paused, "an automatic resume never lifts a pause");
+        let auto = decide(&waiting, &Input::ResumeWaiting { now_ms: T0 + 200 }).unwrap();
+        let manual = decide(&waiting, &Input::Resume { now_ms: T0 + 200 }).unwrap();
+        assert_eq!(auto.state, manual.state, "on a waiting team it is a Resume");
     }
 }
 
@@ -2138,6 +2206,7 @@ fn measured(tokens: u64, cost: Option<f64>) -> crate::usage::Totals {
         tokens: Some(Tokens { total_tokens: tokens, ..Tokens::default() }),
         cost_usd: cost,
         retry: false,
+        requests: None,
     });
     t
 }

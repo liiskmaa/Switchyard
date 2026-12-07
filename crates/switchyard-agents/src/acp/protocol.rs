@@ -438,13 +438,18 @@ impl Protocol {
                 if stop.as_deref() == Some("cancelled") {
                     step.event(AgentEvent::InterruptAcknowledged);
                 }
+                // 0.70.0: `totalTokens` is input plus output; `thoughtTokens` is
+                // reported outside both and stays outside (ADR 0058).
                 let usage = result.get("usage").map(|u| {
-                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let opt = |k: &str| u.get(k).and_then(Value::as_u64);
+                    let n = |k: &str| opt(k).unwrap_or(0);
                     TokenUsage {
                         input_tokens: n("inputTokens"),
                         cached_input_tokens: n("cachedReadTokens"),
+                        cache_write_tokens: opt("cachedWriteTokens"),
                         output_tokens: n("outputTokens"),
                         reasoning_output_tokens: n("thoughtTokens"),
+                        reasoning_tokens: opt("thoughtTokens"),
                         total_tokens: n("totalTokens"),
                     }
                 });
@@ -462,6 +467,8 @@ impl Protocol {
                     cost_usd: None,
                     turn_cost_usd: None,
                     usage,
+                    // Usage arrives only with the prompt's result.
+                    requests: None,
                     num_turns: None,
                     result_text: (!text.is_empty()).then(|| text.to_owned()),
                     failure: error.as_ref().map(|e| {

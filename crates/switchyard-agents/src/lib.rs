@@ -26,7 +26,9 @@ pub mod process;
 pub mod profiles;
 pub mod session;
 
-pub use event::{AdapterOutput, AgentEvent, LiveChunk, LiveKind, PermissionRequest, TokenUsage, ToolOutcome};
+pub use event::{
+    AdapterOutput, AgentEvent, LiveChunk, LiveKind, PermissionRequest, RequestStats, TokenUsage, ToolOutcome,
+};
 pub use model::{
     AgentProvider, ApprovalStatus, Capabilities, DecisionSource, PermissionDecision, SessionAccess,
     SessionState, StateError, Support,

@@ -75,6 +75,8 @@ pub(crate) fn evaluate_command(
             workspace_project_id: Some(project_id),
             review_session: false,
             auto_mode: policies::auto_mode(c, project_id)?,
+            // Core's own run on the operator's request, not an agent's.
+            investigation: false,
         },
     };
     let rules = policies::applicable_rules(c, project_id, Some(workspace_id))?;

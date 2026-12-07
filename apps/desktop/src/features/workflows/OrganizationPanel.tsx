@@ -70,11 +70,19 @@ function taskTitle(o: OrganizationInfo, key: string | null): string {
   return o.tasks.find((t) => t.key === key)?.title ?? key;
 }
 
+/** A pausing or paused team (ADR 0058): its turns are interrupted; nothing new starts. */
+export function pausedText(o: OrganizationInfo): string {
+  const n = o.interrupting ?? 0;
+  if (o.status === "pausing" || n > 0)
+    return `Pausing: stopping ${n} interrupted ${n === 1 ? "session" : "sessions"}. Nothing new starts; Resume is possible once the team is paused.`;
+  return "Paused: running turns were interrupted and nothing new starts. On Resume the lead decides what follows.";
+}
+
 /** What the organization is doing right now, in one sentence. */
 export function nowText(o: OrganizationInfo): string {
   if (o.status === "done") return "The team finished; delivery is yours.";
   if (o.status === "cancelled") return `Cancelled${o.reason ? `: ${o.reason}` : ""}`;
-  if (o.status === "paused") return "Paused: the current turn finishes, nothing new starts.";
+  if (o.status === "paused" || o.status === "pausing") return pausedText(o);
   if (o.status === "waiting") return o.reason ?? "Waiting for you.";
   const a = o.activity;
   if (a.kind === "supervising") {
@@ -299,15 +307,20 @@ export function OrganizationPanel({ detail, onChanged }: { detail: TaskDetail; o
   const facts = o.context
     .filter((e) => ["finding", "risk", "progress"].includes(e.kind) && e.status !== "superseded")
     .reverse();
-  const live = o.status === "running" || o.status === "paused" || o.status === "waiting";
+  const live = o.status === "running" || o.status === "pausing" || o.status === "paused" || o.status === "waiting";
   return (
     <Panel
       title="Team"
       actions={
         live ? (
           <span className="org-actions">
-            {o.status === "running" ? (
-              <Button variant="ghost" disabled={busy || sending} onClick={() => act(() => pauseWorkflow(taskId))}>
+            {o.status === "running" || (o.status === "waiting" && !o.question) ? (
+              <Button
+                variant="ghost"
+                disabled={busy || sending}
+                title="Stops every running turn of the team now; nothing new starts until you resume"
+                onClick={() => act(() => pauseWorkflow(taskId))}
+              >
                 Pause
               </Button>
             ) : null}

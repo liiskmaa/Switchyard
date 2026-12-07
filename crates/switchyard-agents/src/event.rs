@@ -59,15 +59,58 @@ pub fn bound_json(value: &Value, max: usize) -> (Value, bool) {
 }
 
 /// Token counts for one turn, as reported by the agent.
+///
+/// `input_tokens` is every prompt token of the turn: cache reads
+/// (`cached_input_tokens`) and cache writes (`cache_write_tokens`) included.
+/// What remains is uncached input. `total_tokens` is the provider's own total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     /// Part of `input_tokens` served from the provider's cache.
     pub cached_input_tokens: u64,
+    /// Part of `input_tokens` written to the provider's cache (Claude's
+    /// `cacheCreationInputTokens`, Codex's `cacheWriteInputTokens`); `None`
+    /// when the provider did not report it. Added by ADR 0058.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     pub output_tokens: u64,
-    /// Part of `output_tokens` spent on reasoning.
+    /// Reasoning tokens, 0 when unreported. Kept for events journaled before
+    /// `reasoning_tokens`; read that instead.
     pub reasoning_output_tokens: u64,
+    /// Reasoning tokens as the provider reported them; `None` when it did not.
+    /// Claude and Codex count them inside `output_tokens`; Gemini 0.70.0
+    /// reports them outside its `totalTokens`. Never added to any total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub total_tokens: u64,
+}
+
+/// The model requests of one turn, observed as they happened (ADR 0058):
+/// their number, the largest context one of them read, and their input-side
+/// counts. Output is not here: Claude streams only partial output counts per
+/// request, so a turn's output comes from its final usage alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestStats {
+    pub requests: u32,
+    /// The largest prompt (input with cache reads and writes) of one request.
+    pub max_context_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl RequestStats {
+    /// Adds one request's input-side counts (`input` includes cache reads and writes).
+    pub fn add(&mut self, input: u64, cached: u64, cache_write: Option<u64>) {
+        self.requests += 1;
+        self.max_context_tokens = self.max_context_tokens.max(input);
+        self.input_tokens += input;
+        self.cached_input_tokens += cached;
+        if let Some(w) = cache_write {
+            self.cache_write_tokens = Some(self.cache_write_tokens.unwrap_or(0) + w);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +171,9 @@ pub enum AgentEvent {
         turn_cost_usd: Option<f64>,
         /// Token counts for this turn, when the adapter reports them.
         usage: Option<TokenUsage>,
+        /// The turn's model requests as they were observed (ADR 0058); `None`
+        /// when the provider reports usage only at the end (Gemini).
+        requests: Option<Box<RequestStats>>,
         num_turns: Option<u64>,
         result_text: Option<String>,
         /// Why the turn failed, classified from the CLI's typed error fields

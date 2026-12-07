@@ -149,12 +149,40 @@ impl AgentService {
         request: PermissionRequest,
     ) {
         let native_request_id = request.native_request_id.clone();
+        // A session being stopped (its team paused, ADR 0058; an operator stop;
+        // shutdown) runs no further tool: deny without evaluating, and say so.
+        if self.is_stopping(session_id) {
+            let message = format!(
+                "Denied {} without evaluation: the session is being stopped (its team was paused, or it was stopped).",
+                request.tool_name
+            );
+            let _ = self
+                .record(
+                    ctx,
+                    vec![DraftOrEvent::Event(DomainEvent::AgentWarning { message: message.clone() })],
+                )
+                .await;
+            self.deliver_native(
+                session_id,
+                native_request_id,
+                PermissionDecision::Deny { message: format!("{message} Do not retry.") },
+            )
+            .await;
+            return;
+        }
         match self.evaluate_request(session_id, ctx, request).await {
             Ok(Outcome::Pending { approval_id }) => {
                 if let Some(a) = self.attached().get_mut(&session_id)
                     && a.state == SessionState::Running
                 {
                     a.state = SessionState::WaitingForApproval;
+                }
+                // ADR 0058: a halt that marked the session stopping before this
+                // approval was committed did not see it; cancel it here (a halt
+                // after this check sees it and cancels it itself).
+                if self.is_stopping(session_id) {
+                    self.cancel_for_stopping(approval_id).await;
+                    return;
                 }
                 let svc = self.clone();
                 let timeout = self.inner.config.approval_timeout;
@@ -198,7 +226,7 @@ impl AgentService {
     ) -> Result<Outcome, ProtocolError> {
         // Scope (and the adapter that classifies) from Core's own records,
         // never from the agent.
-        let (session, workspace) = self
+        let (session, workspace, investigation) = self
             .inner
             .storage
             .call(move |c| {
@@ -207,7 +235,10 @@ impl AgentService {
                     Some(w) => Some(switchyard_storage::workspaces::get(c, w)?),
                     None => None,
                 };
-                Ok((session, workspace))
+                // ADR 0058: the investigation contract applies to an investigation's session.
+                let investigation = switchyard_storage::tasks::active_assignment_for_session(c, session_id)?
+                    .is_some_and(|a| a.role == switchyard_tasks::Role::Investigate);
+                Ok((session, workspace, investigation))
             })
             .await
             .map_err(errors::storage)?;
@@ -220,6 +251,7 @@ impl AgentService {
             review_session: session.access == switchyard_agents::SessionAccess::Review,
             // Set from the project's settings inside `evaluate_in_tx`.
             auto_mode: false,
+            investigation,
         };
         let paths = match &workspace {
             Some(ws) => {
@@ -310,6 +342,54 @@ impl AgentService {
         .await
     }
 
+    /// Delivers a decision to the agent, never an `allow` to a session that is
+    /// being stopped (ADR 0058). The adapter's queue place is reserved first
+    /// (the only wait); then, under the same lock `halt`/`stop` take to mark
+    /// the session stopping, the decision is chosen and queued. So an `allow`
+    /// either reached the queue before the session was marked stopping, ahead
+    /// of the interrupt and stop that follow, or it is replaced by a deny and
+    /// journaled as withheld. No lock is held across an await.
+    async fn deliver_decision(
+        &self,
+        session_id: Uuid,
+        handle: switchyard_agents::AgentSession,
+        native_request_id: String,
+        decision: PermissionDecision,
+    ) -> Result<(), switchyard_agents::SessionError> {
+        let slot = handle.reserve_decision().await?;
+        let pause = self.inner.config.permission_delivery_test_pause;
+        if !pause.is_zero() && decision == PermissionDecision::Allow {
+            tokio::time::sleep(pause).await;
+        }
+        let (reply, withheld) = {
+            let map = self.attached();
+            let stopping = map.get(&session_id).is_none_or(|a| a.stopping.is_some());
+            let (decision, withheld) = match decision {
+                PermissionDecision::Allow if stopping => (
+                    PermissionDecision::Deny {
+                        message: "The session is being stopped (its team was paused, or it was stopped); \
+                                  the tool use was not allowed. Do not retry."
+                            .into(),
+                    },
+                    true,
+                ),
+                d => (d, false),
+            };
+            (slot.send(native_request_id.clone(), decision), withheld)
+        };
+        if withheld && let Ok(session) = self.inner.storage.call(move |c| sessions::get(c, session_id)).await
+        {
+            let event = DomainEvent::AgentWarning {
+                message: format!(
+                    "Withheld the allow for permission request {native_request_id}: the session is being stopped \
+                     (its team was paused, or it was stopped); the agent was denied."
+                ),
+            };
+            let _ = self.record(&Self::context(&session), vec![DraftOrEvent::Event(event)]).await;
+        }
+        reply.wait().await
+    }
+
     /// Delivers an automatic decision (no approval row exists).
     async fn deliver_native(
         &self,
@@ -319,7 +399,8 @@ impl AgentService {
     ) {
         let handle = self.attached().get(&session_id).map(|a| a.handle.clone());
         let Some(handle) = handle else { return };
-        if let Err(err) = handle.decide(native_request_id.clone(), decision).await {
+        if let Err(err) = self.deliver_decision(session_id, handle, native_request_id.clone(), decision).await
+        {
             tracing::warn!(%session_id, %err, "automatic decision not delivered to agent");
             if let Ok(session) = self.inner.storage.call(move |c| sessions::get(c, session_id)).await {
                 let event = DomainEvent::AgentWarning {
@@ -485,6 +566,35 @@ impl AgentService {
         self.inner.storage.call(move |c| wire_approval(c, record)).await.map_err(errors::storage)
     }
 
+    /// Cancels one pending approval of a session being stopped and denies it
+    /// to the agent (ADR 0058). Nothing changes if it was settled meanwhile.
+    async fn cancel_for_stopping(&self, approval_id: Uuid) {
+        let now = now_ms();
+        let Ok(record) = self
+            .commit(move |tx| {
+                settle_in_tx(
+                    tx,
+                    approval_id,
+                    ApprovalStatus::Cancelled,
+                    DecisionSource::Operator,
+                    None,
+                    Some("the session is being stopped"),
+                    now,
+                )
+            })
+            .await
+        else {
+            return;
+        };
+        self.refresh_cached_state(record.session_id).await;
+        let handle = self.attached().get(&record.session_id).map(|a| a.handle.clone());
+        if let Some(handle) = handle {
+            let message = "The session is being stopped (its team was paused, or it was stopped); the tool use \
+                           was not approved. Do not retry.";
+            self.deliver(&record, handle, PermissionDecision::Deny { message: message.into() }).await;
+        }
+    }
+
     /// Default-deny when nobody decided in time.
     pub(super) async fn expire(&self, approval_id: Uuid) {
         let now = now_ms();
@@ -525,8 +635,10 @@ impl AgentService {
         handle: switchyard_agents::AgentSession,
         decision: PermissionDecision,
     ) {
-        if let Err(err) = handle.decide(record.native_request_id.clone(), decision).await {
-            let session_id = record.session_id;
+        let session_id = record.session_id;
+        if let Err(err) =
+            self.deliver_decision(session_id, handle, record.native_request_id.clone(), decision).await
+        {
             tracing::warn!(approval_id = %record.id, %err, "decision not delivered to agent");
             if let Ok(session) = self.inner.storage.call(move |c| sessions::get(c, session_id)).await {
                 let event = DomainEvent::AgentWarning {

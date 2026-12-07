@@ -689,6 +689,11 @@ pub enum Input {
     Resume {
         now_ms: i64,
     },
+    /// A Resume that applies only to a waiting team, never a paused one (the
+    /// diagnostician's automatic remedy, ADR 0058: Pause outranks it).
+    ResumeWaiting {
+        now_ms: i64,
+    },
     Cancel {
         reason: String,
     },
@@ -773,6 +778,9 @@ pub enum Input {
         error: String,
     },
 }
+
+/// The reason a paused team shows (ADR 0058).
+pub const PAUSED_REASON: &str = "paused by the user: running turns were interrupted and nothing new starts";
 
 /// What Core must do after committing the decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1524,7 +1532,24 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 if let Some(a) = d.state.agent_mut(&checkpoint.supervisor) {
                     a.status = AgentStatus::Idle;
                 }
-                wait(&mut d, format!("{reason}. Resume to continue the supervision turn."));
+                if state.status == OrgStatus::Paused {
+                    // ADR 0058: a pause stays a pause; Resume asks the supervisor again.
+                    d.state.reason = Some(format!("{PAUSED_REASON} ({reason}); Resume to continue"));
+                } else {
+                    wait(&mut d, format!("{reason}. Resume to continue the supervision turn."));
+                }
+            }
+            Activity::Working { task, agent, .. } if state.status == OrgStatus::Paused => {
+                // ADR 0058: interrupted work is never run again by itself: its
+                // supervisor gets an account of it on Resume and decides.
+                let (task, agent) = (task.clone(), agent.clone());
+                d.state.activity = Activity::Idle;
+                if let Some(a) = d.state.agent_mut(&agent) {
+                    a.status = AgentStatus::Idle;
+                }
+                let outcome = WorkerOutcome::Interrupted { reason: reason.clone() };
+                on_worked(&mut d, &task, &outcome, &Evidence::default(), false, state.started_at_ms);
+                d.state.reason = Some(format!("{PAUSED_REASON}; Resume to continue"));
             }
             Activity::Working { task, agent, .. } => {
                 if let Some(t) = d.state.task_mut(task) {
@@ -1553,11 +1578,24 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             schedule(&mut d, *now_ms);
         }
         Input::Pause => {
-            if state.status == OrgStatus::Running {
+            // ADR 0058: pause means stop. Core interrupts every running turn of
+            // the team (the lead, members and side sessions); a running work
+            // turn comes back as interrupted and goes to its supervisor.
+            let waiting = state.status == OrgStatus::Waiting && state.question_from.is_none();
+            if state.status == OrgStatus::Running || waiting {
                 d.state.status = OrgStatus::Paused;
-                d.state.reason =
-                    Some("paused by the user; the current turn finishes, nothing new starts".into());
+                d.state.reason = Some(PAUSED_REASON.into());
+                d.state.resume_at_ms = None;
                 d.changes.push(Change::Paused);
+                if let Activity::Working { task, agent, interrupting: false } = &state.activity {
+                    d.state.activity =
+                        Activity::Working { task: task.clone(), agent: agent.clone(), interrupting: true };
+                }
+            }
+        }
+        Input::ResumeWaiting { now_ms } => {
+            if state.status == OrgStatus::Waiting {
+                return decide_inner(state, &Input::Resume { now_ms: *now_ms });
             }
         }
         Input::Resume { now_ms } => {

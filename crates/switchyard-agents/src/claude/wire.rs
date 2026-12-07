@@ -4,13 +4,14 @@
 //! only the fields Switchyard relies on are read. Unknown message types and
 //! extra fields are ignored, so additive CLI changes do not break sessions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
 use crate::event::{
     AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
-    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, ToolOutcome, bound_json, truncate, truncate_middle,
+    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, RequestStats, ToolOutcome, bound_json, truncate,
+    truncate_middle,
 };
 use crate::failure;
 use crate::model::PermissionDecision;
@@ -40,6 +41,10 @@ pub struct Normalizer {
     turn_error: Option<String>,
     /// The latest `rate_limit_event` (ADR 0049).
     rate_limit: Option<RateLimit>,
+    /// This turn's model requests by message id (ADR 0058): prompt tokens
+    /// (cache reads and writes included), cache reads, cache writes. A message
+    /// is streamed in several lines with the same id; the last one counts.
+    turn_requests: BTreeMap<String, (u64, u64, Option<u64>)>,
 }
 
 /// Claude's `rate_limit_info`, as far as Switchyard reads it.
@@ -274,6 +279,12 @@ impl Normalizer {
         }
         let message = m.get("message").unwrap_or(&Value::Null);
         let message_id = str_field(message, "id");
+        if let (Some(id), Some(u)) = (&message_id, message.get("usage")) {
+            let n = |k: &str| u.get(k).and_then(Value::as_u64);
+            let (read, write) = (n("cache_read_input_tokens"), n("cache_creation_input_tokens"));
+            let input = n("input_tokens").unwrap_or(0) + read.unwrap_or(0) + write.unwrap_or(0);
+            self.turn_requests.insert(id.clone(), (input, read.unwrap_or(0), write));
+        }
         let blocks = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut out = Vec::new();
         for block in &blocks {
@@ -400,6 +411,10 @@ impl Normalizer {
             })];
         }
         self.turn_output = false;
+        let mut requests = None::<RequestStats>;
+        for (input, read, write) in std::mem::take(&mut self.turn_requests).into_values() {
+            requests.get_or_insert_with(RequestStats::default).add(input, read, write);
+        }
         let success = subtype.as_deref() == Some("success") && !is_error;
         let failure = (!success && !interrupted).then(|| self.failure(m, result_text.as_deref()));
         self.turn_error = None;
@@ -412,6 +427,7 @@ impl Normalizer {
             cost_usd: m.get("total_cost_usd").and_then(Value::as_f64),
             turn_cost_usd: turn_cost(m),
             usage: turn_usage(m),
+            requests: requests.map(Box::new),
             num_turns: m.get("num_turns").and_then(Value::as_u64),
             result_text,
             failure,
@@ -553,6 +569,8 @@ fn turn_usage(m: &Value) -> Option<crate::event::TokenUsage> {
         return None;
     }
     let n = |u: &Value, k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    // Reported means the key is there, for at least one model.
+    let sum = |k: &str| models.values().filter_map(|u| u.get(k).and_then(Value::as_u64)).reduce(|a, b| a + b);
     let mut t = crate::event::TokenUsage::default();
     for u in models.values() {
         t.input_tokens +=
@@ -561,6 +579,10 @@ fn turn_usage(m: &Value) -> Option<crate::event::TokenUsage> {
         t.output_tokens += n(u, "outputTokens");
         t.reasoning_output_tokens += n(u, "thinkingTokens");
     }
+    // Claude's thinking tokens are part of `outputTokens` (fixtures: always
+    // fewer than the output); the total does not add them again.
+    t.cache_write_tokens = sum("cacheCreationInputTokens");
+    t.reasoning_tokens = sum("thinkingTokens");
     t.total_tokens = t.input_tokens + t.output_tokens;
     Some(t)
 }
@@ -619,6 +641,49 @@ mod tests {
                 .into_iter()
                 .any(|e| matches!(e, AgentEvent::TurnFinished { usage: None, .. }))
         );
+    }
+
+    /// ADR 0058: cache writes and reasoning are their own categories, and the
+    /// per-request counts add up to the CLI's own `modelUsage` for the turn.
+    #[test]
+    fn turn_usage_keeps_cache_writes_reasoning_and_requests_apart() {
+        let out = replay("write_allow").1;
+        let turns: Vec<_> = events(&out)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnFinished { usage, requests, .. } => {
+                    Some((*usage, requests.as_deref().copied()))
+                }
+                _ => None,
+            })
+            .collect();
+        let (u, r) = (turns[0].0.unwrap(), turns[0].1.unwrap());
+        assert_eq!((u.cache_write_tokens, u.reasoning_tokens), (Some(6_342), Some(220)));
+        assert!(u.reasoning_tokens.unwrap() <= u.output_tokens, "thinking is part of output, not added");
+        assert_eq!(r.requests, 3);
+        assert_eq!(
+            (r.input_tokens, r.cached_input_tokens, r.cache_write_tokens),
+            (u.input_tokens, u.cached_input_tokens, u.cache_write_tokens),
+            "the requests' input side sums to modelUsage"
+        );
+        assert_eq!(r.max_context_tokens, 2 + 18_779 + 379, "the largest single request");
+        let r2 = turns[1].1.unwrap();
+        assert_eq!((r2.requests, r2.input_tokens, r2.cache_write_tokens), (1, 2 + 19_158 + 97, Some(97)));
+        assert_eq!(turns[1].0.unwrap().input_tokens, r2.input_tokens, "the second turn's own share");
+        // An aborted turn has no usage, but its request was observed.
+        let interrupted = replay("interrupt").1;
+        let first = events(&interrupted)
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnFinished { usage, requests, .. } => {
+                    Some((*usage, requests.as_deref().copied()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(first.0, None);
+        let r = first.1.unwrap();
+        assert_eq!((r.requests, r.input_tokens, r.cache_write_tokens), (1, 2 + 12_816 + 3_856, Some(3_856)));
     }
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude-2.1.322");

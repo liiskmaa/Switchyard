@@ -11,7 +11,20 @@ function ended(t: UsageTotals): number {
 export function tokensText(t: UsageTotals, n: number = t.total_tokens): string {
   if (ended(t) === 0) return "—";
   if (t.turns_without_tokens >= ended(t)) return "unavailable";
-  return `${t.turns_without_tokens > 0 ? "≥ " : ""}${formatTokens(n)}`;
+  const lacking = t.turns_without_tokens + (t.turns_partial ?? 0);
+  return `${lacking > 0 ? "≥ " : ""}${formatTokens(n)}`;
+}
+
+/** Input neither read from the cache nor reported as a cache write (ADR 0058). Turns that did not report their cache writes (Claude before ADR 0058) still have them inside this figure. */
+export function otherInputTokens(t: UsageTotals): number {
+  return Math.max(0, t.input_tokens - t.cached_input_tokens - (t.cache_write_tokens ?? 0));
+}
+
+/** Cache writes: "not reported" when no turn reported them, "≥ n" when some did not. */
+export function cacheWriteText(t: UsageTotals): string {
+  if (ended(t) === 0) return "—";
+  if (t.cache_write_tokens == null) return "not reported";
+  return `${(t.turns_without_cache_write ?? 0) > 0 ? "≥ " : ""}${formatTokens(t.cache_write_tokens)}`;
 }
 
 /** Claude's API-price estimate; "unavailable" when no turn reported one (Codex, Gemini). */

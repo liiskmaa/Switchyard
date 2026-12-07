@@ -327,6 +327,18 @@ What happens:
 On the task page you see **Who works on it**, the **Work plan**, **Decisions and supervision**, and
 **Limits**. You can **Queue for next turn** an instruction to any agent ("Instructions reach an
 agent at its next turn", never mid-turn), answer escalations, **Pause**, or **Stop the team**.
+**Pause** stops the team at once: every running turn (the lead, a member, a goal check or diagnosis) is
+interrupted, nothing new starts, and no further tool use that asks Switchyard is allowed. A request the
+model already sent, or a command the CLI runs without asking, can still finish until the process stops.
+The team shows **Pausing** until every interrupted process has exited, and only then **Paused**; Resume
+is possible once it is paused. On **Resume** the lead gets an account of the interrupted work and
+decides what follows; nothing runs again by itself. A team stays paused across a restart of Switchyard.
+
+In auto mode, an investigating member (and the reasoning step that triages review findings) asks you
+before the test, build, lint, type-check and install commands Switchyard recognises, and before any
+background command. That is all Switchyard enforces for an investigation: it does not block file
+changes, polling or commands it does not recognise; those are instructions to the agent. An
+exact-command rule you wrote is your authorization for that exact command line.
 
 Configure teams per project under **Projects → Agent teams** (limits and your skill estimates,
 see [§10](#10-every-configuration-option)).

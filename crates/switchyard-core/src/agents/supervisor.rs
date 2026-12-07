@@ -35,18 +35,22 @@ pub(super) async fn run(
     let mut tracking = Tracking::default();
     let mut exit = None;
     while let Some(update) = updates.recv().await {
+        let update = match update {
+            SessionUpdate::Output(output) => Ok(*output),
+            SessionUpdate::Exited(report) => Err(report),
+        };
         match update {
-            SessionUpdate::Output(AdapterOutput::Live(chunk)) => svc.live().publish(session_id, chunk),
-            SessionUpdate::Output(AdapterOutput::Event(event)) => {
+            Ok(AdapterOutput::Live(chunk)) => svc.live().publish(session_id, chunk),
+            Ok(AdapterOutput::Event(event)) => {
                 svc.on_event(session_id, &ctx, event, &mut tracking).await;
             }
-            SessionUpdate::Output(AdapterOutput::PermissionRequested(request)) => {
+            Ok(AdapterOutput::PermissionRequested(request)) => {
                 svc.on_permission_requested(session_id, &ctx, request).await;
             }
-            SessionUpdate::Output(AdapterOutput::PermissionCancelled { native_request_id }) => {
+            Ok(AdapterOutput::PermissionCancelled { native_request_id }) => {
                 svc.on_permission_cancelled(session_id, native_request_id).await;
             }
-            SessionUpdate::Exited(report) => {
+            Err(report) => {
                 exit = Some(report);
                 break;
             }
@@ -163,6 +167,7 @@ impl AgentService {
                 cost_usd,
                 turn_cost_usd,
                 usage,
+                requests,
                 result_text,
                 failure,
                 ..
@@ -189,6 +194,7 @@ impl AgentService {
                     cost_usd,
                     turn_cost_usd,
                     usage: usage.and_then(|u| serde_json::to_value(u).ok()),
+                    requests: requests.and_then(|r| serde_json::to_value(r).ok()),
                     result: result_text,
                     failure: failure.map(|f| {
                         switchyard_events::TurnFailure::from_provider(f, switchyard_events::now_ms())

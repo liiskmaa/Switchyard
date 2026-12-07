@@ -55,6 +55,7 @@ impl World {
             workspace_project_id: Some(self.project),
             review_session: false,
             auto_mode: false,
+            investigation: false,
         }
     }
 
@@ -537,4 +538,51 @@ fn evaluations_recorded_before_auto_mode_still_load() {
     v["scope"].as_object_mut().unwrap().remove("auto_mode");
     let back: EvaluationInput = serde_json::from_value(v).unwrap();
     assert!(!back.scope.auto_mode);
+}
+
+/// ADR 0058, the investigation contract: in auto mode an investigation's
+/// test, build and install commands and its background commands ask (they
+/// cannot validate silently); reading and searching still run; an exact
+/// command rule (the operator's explicit authorization) still allows; other
+/// roles are unchanged.
+#[test]
+fn an_investigation_cannot_validate_silently_in_auto_mode() {
+    let w = world();
+    let investigating = |cmd: &str| {
+        let mut i = auto(w.shell(cmd));
+        i.scope.investigation = true;
+        i
+    };
+    for cmd in ["cargo test -p switchyard-core", "npm install", "npx vitest run", "cargo build", "make"] {
+        let e = evaluate(&investigating(cmd), &[], 0);
+        assert_eq!((e.decision, e.reason), (Ask, ReasonCode::Capped), "{cmd}");
+        assert!(e.restrictions.iter().any(|r| r.code == "investigation_validation"), "{cmd}");
+    }
+    for cmd in ["rg -n panic src", "cat src/lib.rs", "git log -5", "ls"] {
+        let e = evaluate(&investigating(cmd), &[], 0);
+        assert_eq!((e.decision, e.reason), (Allow, ReasonCode::AutoMode), "{cmd}");
+    }
+    let mut background = investigating("tail -f log.txt");
+    background.operation.background = true;
+    let e = evaluate(&background, &[], 0);
+    assert_eq!(e.decision, Ask);
+    assert!(e.restrictions.iter().any(|r| r.code == "investigation_background"));
+    // Explicitly authorized validation still works: an exact-command rule decides.
+    let allow_test = with_command(w.rule(Shell, Allow), "cargo test -p switchyard-core");
+    let e = evaluate(&investigating("cargo test -p switchyard-core"), std::slice::from_ref(&allow_test), 0);
+    assert_eq!(e.decision, Allow, "{e:?}");
+    // Not an investigation (implementation, review, Core's own gate): unchanged.
+    let e = evaluate(&auto(w.shell("cargo test -p switchyard-core")), &[], 0);
+    assert_eq!((e.decision, e.reason), (Allow, ReasonCode::AutoMode));
+    let mut bg = auto(w.shell("tail -f log.txt"));
+    bg.operation.background = true;
+    assert_eq!(evaluate(&bg, &[], 0).decision, Allow);
+    // Without auto mode nothing changes either: shell asks as before.
+    let mut manual = w.shell("cargo test");
+    manual.scope.investigation = true;
+    assert_eq!(evaluate(&manual, &[], 0).decision, Ask);
+    // An older recorded scope without the field loads as not an investigation.
+    let mut old = serde_json::to_value(w.scope()).unwrap();
+    old.as_object_mut().unwrap().remove("investigation");
+    assert!(!serde_json::from_value::<switchyard_policy::RequestScope>(old).unwrap().investigation);
 }

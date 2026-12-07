@@ -301,7 +301,21 @@ impl TaskService {
             match dx::automatic(&d, kind, resumed) {
                 None => None,
                 Some(Act::Resume) => {
-                    Some(match self.resume_workflow(task_id, "diagnostician".into()).await {
+                    // A team resumes only if it still waits: a pause the user made
+                    // meanwhile outranks the diagnosis (ADR 0058).
+                    let resumed = if kind == Kind::Team {
+                        let input = org::Input::ResumeWaiting { now_ms: now_ms() };
+                        match self.apply_org(task_id, input, None).await {
+                            Ok(()) if self.gate.is_closed(task_id) => Err(ProtocolError::new(
+                                switchyard_protocol::ErrorCode::InvalidState,
+                                "the user paused the team meanwhile; it stays paused",
+                            )),
+                            other => other,
+                        }
+                    } else {
+                        self.resume_workflow(task_id, "diagnostician".into()).await.map(|_| ())
+                    };
+                    Some(match resumed {
                         Ok(_) => {
                             format!("Resumed the {}.", if kind == Kind::Team { "team" } else { "workflow" })
                         }

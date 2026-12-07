@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { UsageTotals } from "../../types/protocol";
-import { budgetLines, budgetState, costText, raiseChange, tokensText, turnsText } from "./usage";
+import {
+  budgetLines,
+  budgetState,
+  cacheWriteText,
+  costText,
+  otherInputTokens,
+  raiseChange,
+  tokensText,
+  turnsText,
+} from "./usage";
 
 const base: UsageTotals = {
   turns: 0,
@@ -67,6 +76,22 @@ describe("usage wording (ADR 0053)", () => {
     expect(cost?.label).toBe(
       "Cost budget $1.00: at least $0.25 estimated at API prices, at most $0.75 left (2 turns have no estimate)",
     );
+  });
+});
+
+describe("usage categories (ADR 0058)", () => {
+  it("keeps cache writes apart and never invents them for old records", () => {
+    const old = { ...base, turns: 1, completed: 1, input_tokens: 100, cached_input_tokens: 60, total_tokens: 120 };
+    expect(cacheWriteText(old)).toBe("not reported");
+    expect(otherInputTokens(old)).toBe(40);
+    const mixed = { ...old, turns: 2, completed: 2, cache_write_tokens: 30, turns_without_cache_write: 1 };
+    expect(cacheWriteText(mixed)).toBe("≥ 30");
+    expect(otherInputTokens(mixed)).toBe(10);
+  });
+
+  it("marks totals with partial turns as lower bounds", () => {
+    const t = { ...base, turns: 2, completed: 1, interrupted: 1, total_tokens: 300, turns_partial: 1 };
+    expect(tokensText(t)).toBe("≥ 300");
   });
 });
 

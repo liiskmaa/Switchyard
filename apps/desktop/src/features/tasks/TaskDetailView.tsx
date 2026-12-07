@@ -285,7 +285,7 @@ export function TaskDetailView({
   const conversation = d.messages.filter((m) => systemMessages || !isSystem(m));
   const hiddenMessages = d.messages.filter(isSystem).length;
   const history = [...(events.data ?? [])].reverse();
-  const workflowActive = d.workflow !== null && ["pending", "running", "waiting", "paused"].includes(d.workflow.status);
+  const workflowActive = d.workflow !== null && ["pending", "running", "waiting", "pausing", "paused"].includes(d.workflow.status);
   const shownHistory = allHistory ? history : history.slice(0, HISTORY_PREVIEW);
 
   return (

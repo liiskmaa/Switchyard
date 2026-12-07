@@ -21,7 +21,8 @@ use std::time::Duration;
 use switchyard_agents::claude::{self, ClaudeConfig, ClaudeInstallation, NativeSession};
 use switchyard_agents::codex::{self, CodexConfig, CodexInstallation};
 use switchyard_agents::{
-    AgentProvider, AgentSession, ApprovalStatus, DecisionSource, SessionAccess, SessionState, SessionUpdate,
+    AgentProvider, AgentSession, ApprovalStatus, DecisionSource, PermissionDecision, SessionAccess,
+    SessionState, SessionUpdate,
 };
 use switchyard_events::{DomainEvent, EventBus, EventContext, EventDraft, new_id, now_ms};
 use switchyard_git::Git;
@@ -992,6 +993,42 @@ impl AgentService {
             ProtocolError::new(ErrorCode::AgentFailed, format!("interrupt not delivered: {e}"))
         })?;
         self.session(session_id).await
+    }
+
+    /// Team pause (ADR 0058): from now on nothing more is sent to this
+    /// session, every permission request it makes is denied, and its pending
+    /// approvals are cancelled and denied to the agent. Returns whether the
+    /// session had a process here. The caller then stops it.
+    pub async fn halt(&self, session_id: Uuid, why: &str) -> bool {
+        let handle = {
+            let mut map = self.attached();
+            let Some(a) = map.get_mut(&session_id) else { return false };
+            if a.stopping.is_none() {
+                a.stopping = Some(StopReason::Operator);
+            }
+            a.handle.clone()
+        };
+        if let Ok(session) = self.inner.storage.call(move |c| sessions::get(c, session_id)).await
+            && let Ok(settled) = self
+                .settle_approvals(
+                    session_id,
+                    &Self::context(&session),
+                    ApprovalStatus::Cancelled,
+                    DecisionSource::Operator,
+                )
+                .await
+        {
+            for record in settled {
+                let message = format!("{why}; the tool use was not approved.");
+                let _ = handle.decide(record.native_request_id, PermissionDecision::Deny { message }).await;
+            }
+        }
+        true
+    }
+
+    /// Whether the session is being stopped (a halt, an operator stop or Core's shutdown).
+    pub(crate) fn is_stopping(&self, session_id: Uuid) -> bool {
+        self.attached().get(&session_id).is_some_and(|a| a.stopping.is_some())
     }
 
     /// Gracefully stops the session's process: interrupt a running turn,

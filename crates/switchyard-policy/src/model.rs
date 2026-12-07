@@ -243,6 +243,12 @@ pub struct RequestScope {
     /// recorded before it existed.
     #[serde(default)]
     pub auto_mode: bool,
+    /// The session works on an investigation (ADR 0058): in auto mode its
+    /// test, build and install commands and its background commands ask.
+    /// Set by Core from the session's active assignment; absent in
+    /// evaluations recorded before it existed.
+    #[serde(default)]
+    pub investigation: bool,
 }
 
 /// Everything the evaluator looks at for one request.
