@@ -88,12 +88,25 @@ fn fact(workspace: &Path, canonical_root: &Path, target: &str) -> PathFact {
 }
 
 /// One fact per target of `op`. A search without an explicit path targets
-/// the workspace root. Non-path operations have no facts.
+/// the workspace root. A shell command with a `cwd` has one fact for that
+/// directory; other non-path operations have no facts.
 pub(crate) fn facts(workspace: &Path, op: &Operation) -> Vec<PathFact> {
-    if !op.category.is_path_category() || op.problem.is_some() {
+    if op.problem.is_some() {
         return Vec::new();
     }
-    let mut targets: Vec<&str> = op.paths.iter().map(String::as_str).collect();
+    let mut targets: Vec<&str> = if op.category.is_path_category() {
+        op.paths.iter().map(String::as_str).collect()
+    } else if op.category == OperationCategory::Shell
+        && let Some(cwd) = op.cwd.as_deref()
+    {
+        // An empty cwd would read as the root; the classifier never sends one.
+        if cwd.is_empty() {
+            return vec![unresolved("the command's directory is empty")];
+        }
+        vec![cwd]
+    } else {
+        return Vec::new();
+    };
     if op.category == OperationCategory::Search && !op.paths.iter().any(|p| !looks_like_pattern(p)) {
         targets.insert(0, "");
     }
@@ -133,6 +146,7 @@ mod tests {
             category,
             paths: paths.iter().map(|p| (*p).into()).collect(),
             command: None,
+            cwd: None,
             background: false,
             unexpected_fields: Vec::new(),
             problem: None,
@@ -181,5 +195,34 @@ mod tests {
         );
         assert_eq!(facts(&ws, &op(OperationCategory::Search, &[&ws_s])).len(), 1);
         assert!(facts(&ws, &op(OperationCategory::Shell, &[])).is_empty());
+    }
+
+    /// A shell command's working directory is located like a target path: a
+    /// package directory inside the workspace is inside, anything else is not.
+    #[test]
+    fn a_commands_directory_is_located_like_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("server")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), ws.join("escape")).unwrap();
+        let ws_s = ws.display().to_string();
+        let f = |cwd: &str| {
+            let mut o = op(OperationCategory::Shell, &[]);
+            o.cwd = Some(cwd.into());
+            facts(&ws, &o)
+        };
+        assert_eq!(
+            f(&format!("{ws_s}/server")),
+            [PathFact::Inside { lexical: "server".into(), resolved: "server".into() }]
+        );
+        assert_eq!(f("server"), [PathFact::Inside { lexical: "server".into(), resolved: "server".into() }]);
+        assert_eq!(f(&ws_s), [inside_root()]);
+        assert_eq!(f("/tmp"), [PathFact::Outside]);
+        assert_eq!(f(&format!("{ws_s}/../outside")), [PathFact::Outside]);
+        assert_eq!(f("escape"), [PathFact::Outside], "a symlink leaving the workspace");
+        assert!(matches!(f("").as_slice(), [PathFact::Unresolved { .. }]));
+        assert!(matches!(f("~/x").as_slice(), [PathFact::Unresolved { .. }]));
     }
 }

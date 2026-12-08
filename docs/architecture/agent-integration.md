@@ -44,6 +44,8 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
     `CLAUDE_CONFIG_DIR`, `GOOGLE_APPLICATION_CREDENTIALS`).
   - Removed: everything else, including the variables an enclosing Claude Code session sets
     (`CLAUDECODE`, `CLAUDE_CODE_SESSION*`, and so on).
+  - Set by Core: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` (ADR 0060). The CLI's own default compacted at
+    about 380k tokens in Switchyard's sessions.
   - Authentication is the user's own (keychain via `HOME`, or provider variables). Switchyard never
     stores credentials and never logs the environment.
 - **Detection** (`detect.rs`):

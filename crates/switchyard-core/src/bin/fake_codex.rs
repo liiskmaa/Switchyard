@@ -258,13 +258,30 @@ impl Fake {
     }
 
     fn command(&mut self, turn: &str, command: &str, thread: Option<String>) -> Option<Value> {
+        self.command_in(turn, command, thread, None)
+    }
+
+    /// A command run in `dir` (relative to the session's cwd, or absolute), as
+    /// Codex does for `npm test` in a package directory.
+    fn command_in(
+        &mut self,
+        turn: &str,
+        command: &str,
+        thread: Option<String>,
+        dir: Option<&str>,
+    ) -> Option<Value> {
         let t = thread.unwrap_or_else(|| self.thread());
         let item = format!("exec-{}", new_id());
         let wrapped = format!("/bin/zsh -lc '{}'", command.replace('\'', "'\\''"));
-        self.notify("item/started", json!({ "threadId": t, "turnId": turn, "item": { "type": "commandExecution", "id": item, "command": wrapped, "cwd": self.cwd, "status": "inProgress", "commandActions": [{ "type": "unknown", "command": command }] } }));
+        let cwd = match dir {
+            Some(d) if d.starts_with('/') => d.to_owned(),
+            Some(d) => format!("{}/{}", self.cwd, d),
+            None => self.cwd.clone(),
+        };
+        self.notify("item/started", json!({ "threadId": t, "turnId": turn, "item": { "type": "commandExecution", "id": item, "command": wrapped, "cwd": cwd, "status": "inProgress", "commandActions": [{ "type": "unknown", "command": command }] } }));
         let answer = self.ask(
             "item/commandExecution/requestApproval",
-            json!({ "kind": "command", "threadId": t, "turnId": turn, "itemId": item, "startedAtMs": 0, "environmentId": "local", "command": wrapped, "cwd": self.cwd, "commandActions": [{ "type": "unknown", "command": command }] }),
+            json!({ "kind": "command", "threadId": t, "turnId": turn, "itemId": item, "startedAtMs": 0, "environmentId": "local", "command": wrapped, "cwd": cwd, "commandActions": [{ "type": "unknown", "command": command }] }),
         );
         let accepted = match &answer {
             Wait::Answer(m) => m["result"]["decision"] == "accept",
@@ -272,7 +289,7 @@ impl Fake {
             Wait::Closed => return Some(Value::Null),
         };
         if accepted && let Some(file) = command.strip_prefix("touch ") {
-            let _ = std::fs::write(PathBuf::from(&self.cwd).join(file.trim()), "");
+            let _ = std::fs::write(PathBuf::from(&cwd).join(file.trim()), "");
         }
         // Codex 0.166.0 merges both streams into `aggregatedOutput`; a non-zero
         // exit is status `failed`.
@@ -284,7 +301,7 @@ impl Fake {
             true => ("failed", format!("{}{}", ran.stdout, ran.stderr), json!(ran.exit_code), json!(7)),
             false => ("declined", String::new(), Value::Null, Value::Null),
         };
-        self.notify("item/completed", json!({ "threadId": t, "turnId": turn, "item": { "type": "commandExecution", "id": item, "command": wrapped, "cwd": self.cwd, "status": status, "aggregatedOutput": output, "exitCode": code, "durationMs": duration } }));
+        self.notify("item/completed", json!({ "threadId": t, "turnId": turn, "item": { "type": "commandExecution", "id": item, "command": wrapped, "cwd": cwd, "status": status, "aggregatedOutput": output, "exitCode": code, "durationMs": duration } }));
         self.notify("serverRequest/resolved", json!({ "threadId": t, "requestId": self.next_request - 1 }));
         if thread_is_main(&t, &self.thread()) {
             self.message(turn, if accepted { "Command finished." } else { "The command was rejected." });
@@ -319,6 +336,7 @@ impl Fake {
                 fail: None,
                 api_error: None,
                 crash: false,
+                context_tokens: None,
             });
             for tool in &step.tools {
                 let (name, arg) = tool.split_once(':').unwrap_or((tool.as_str(), ""));
@@ -332,6 +350,11 @@ impl Fake {
                     "delete" => self
                         .patch(&turn, vec![(arg.to_owned(), "delete")])
                         .and_then(|m| serde_json::from_str(&m).ok()),
+                    // `cmd_in:DIR:COMMAND`: a command run in a directory.
+                    "cmd_in" => {
+                        let (dir, command) = arg.split_once(':').unwrap_or((".", arg));
+                        self.command_in(&turn, command, None, Some(dir))
+                    }
                     _ => self.command(&turn, arg, None),
                 };
                 interrupted = r;

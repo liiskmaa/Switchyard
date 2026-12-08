@@ -272,7 +272,7 @@ TaskMessage      { id, task_id, assignment_id?, kind, sender: agent|operator|cor
                    kind: task_assignment | status_update | info_request | findings | proposal |
                    review_result | blocker | delegation_request | completion_report |
                    operator_note | malformed_report
-TaskFinding      { id, task_id, message_id, assignment_id?, severity: info|low|medium|high|critical,
+TaskFinding      { id, task_id, message_id, assignment_id?, severity: info|low|medium|high|critical|unspecified (`unspecified`: the author gave none),
                    title, explanation?, suggestion?, path?, line?, status: open|resolved|dismissed,
                    created_at_ms, resolved_at_ms? }
 Integration      { id, project_id, task_id?, workspace_id, workspace_name?, source_branch, source_commit,
@@ -338,10 +338,10 @@ the registration is kept and `projects.git_status` returns `repository_unavailab
 | `agent.started` | `{provider, cli_version, pid, cwd, native_session_id, resumed}` |
 | `agent.ready` | `{native_session_id, model, tools}` |
 | `agent.state_changed` | `{from, to}` |
-| `agent.turn_started` | `{prompt, prompt_truncated, queued}` |
+| `agent.turn_started` | `{prompt, prompt_truncated, queued}`. `prompt` is at most 4096 bytes: the start of the message, or for Switchyard's own task and supervision prompts their first line and the part from `# This task` / `# This turn` on, the fixed instructions before it left out (ADR 0063); `prompt_truncated` is then true |
 | `agent.message` | `{message_id, text, truncated}` (complete messages only) |
-| `agent.tool_started` | `{tool_use_id, tool_name, input, input_truncated, command?, cwd?}` (ADR 0051: the shell command and its directory when the provider exposes them) |
-| `agent.tool_completed` / `agent.tool_failed` | `{tool_use_id, tool_name, output, output_truncated[, rejected], exit_code?, duration_ms?, run_ms?, stderr?}`; `causation_id` is the matching `tool_started`. `duration_ms` is measured by Core from the start event, `run_ms` reported by the CLI; output and stderr keep head and tail |
+| `agent.tool_started` | `{tool_use_id, tool_name, input, input_truncated, command?, cwd?, request_id?, target?}` (ADR 0051: the shell command and its directory when the provider exposes them; ADR 0061: `request_id` the model request that issued the call when the protocol names it (Claude), `target` a 16-hex fingerprint of the single file read or written) |
+| `agent.tool_completed` / `agent.tool_failed` | `{tool_use_id, tool_name, output, output_truncated[, rejected], exit_code?, duration_ms?, run_ms?, stderr?, output_bytes?, output_lines?}` (ADR 0061: the whole result's size, stdout and stderr, before truncation); `causation_id` is the matching `tool_started`. `duration_ms` is measured by Core from the start event, `run_ms` reported by the CLI; output and stderr keep head and tail |
 | `agent.turn_completed` | `{success, interrupted, reason, stop_reason, duration_ms, cost_usd, turn_cost_usd?, usage?, result, failure?}`. `failure` (ADR 0049), on a failed turn: `{kind, retry_at_ms?, reset_known, message}`, `kind` one of `usage_limit`, `rate_limit`, `overloaded`, `network`, `auth`, `billing`, `model`, `context_window`, `other`; `retry_at_ms` is the provider's reset (`reset_known`) or Core's default wait, absent when only the user can fix it. `cost_usd` is the session's running total as reported by the agent, not this turn's cost; `turn_cost_usd` is this turn's cost, omitted when unreported (aborted turns, and events journaled before it was added). `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `total_tokens`, and since ADR 0058 `cache_write_tokens?` and `reasoning_tokens?`: part of input and of output respectively, absent when unreported) is this turn's token counts, omitted when unreported (Claude, aborted turns). `requests?` (ADR 0058): the turn's model requests as observed, `{requests, max_context_tokens, input_tokens, cached_input_tokens, cache_write_tokens?}` (input side only; Claude and Codex; present on an aborted Claude turn without `usage`). |
 | `agent.permission_evaluated` | `{evaluation_id, trigger, tool_name, category, decision, reason, explanation, rule_id, rule_revision, policy_revision, approval_id, target}`: every evaluation. For `allow`/`deny` it is the final, automatic decision; for `ask` an `agent.permission_requested` follows. `target` is the path or command (at most 512 bytes). |
 | `agent.permission_requested` | `{approval_id, tool_name, tool_use_id, input, description, expires_at_ms, evaluation_id, explanation}` (only for `ask`) |
@@ -349,6 +349,8 @@ the registration is kept and `projects.git_status` returns `repository_unavailab
 | `policy.settings_changed` | `{auto_mode, revision, policy_revision}`; context carries `project_id` (ADR 0037) |
 | `policy.rule_changed` | `{rule_id, change, revision, policy_revision, scope, category, decision, enabled, archived, description, conditions}`; context carries `project_id` (and `workspace_id` for workspace rules) |
 | `agent.interrupted`, `agent.session_resumed`, `agent.warning`, `agent.exited`, `agent.failed` | See `crates/switchyard-events/src/envelope.rs` |
+| `diagnostic.request` | ADR 0061, diagnostics only (the turn's `usage` stays the accounting): one model request, journaled before its turn's `agent.turn_completed` (the session's next one). `{index, request_id?, input_tokens?, cached_input_tokens?, cache_write_tokens?, output_tokens?, reasoning_tokens?, duration_ms?, sidechain?}`; `index` is 1-based within the turn, `input_tokens` includes cache reads and writes (the request's context); an absent field was not reported. Claude and Codex; none for Gemini. Does not mark the session active. |
+| `diagnostic.compaction` | ADR 0061: the CLI compacted the conversation. `{trigger?, pre_tokens?, post_tokens?, duration_ms?}`, counts only as the CLI reported them (Codex reports none). |
 | `workspace.created` | `{name, path, branch, base_ref, base_commit}` (status `provisioning`) |
 | `workspace.state_changed` | `{from, to, reason}` |
 | `workspace.cleanup_requested` | `{allowed, blockers: [code], warnings: [code], will_remove_directory, tree_fingerprint, entries}` |

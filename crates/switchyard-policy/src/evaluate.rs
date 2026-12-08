@@ -199,6 +199,30 @@ fn caps(input: &EvaluationInput, deciding: Option<&Rule>, auto: bool) -> Vec<Res
             out.push(restriction("git_metadata", "the target is Git metadata (.git)"));
         }
     }
+    if op.category == OperationCategory::Shell
+        && let Some(cwd) = op.cwd.as_deref()
+    {
+        // The command runs in another directory than the workspace root: only
+        // a directory established inside the workspace is like the root.
+        match input.paths.as_slice() {
+            [PathFact::Inside { .. }] => {}
+            [PathFact::Outside] => out.push(restriction(
+                "path_outside_workspace",
+                format!("the command would run in {cwd}, outside the workspace"),
+            )),
+            [PathFact::Unresolved { reason }] => out.push(restriction(
+                "path_unresolved",
+                format!("cannot establish where the command's directory {cwd} points ({reason})"),
+            )),
+            _ => out.push(restriction(
+                "path_unresolved",
+                format!("where the command's directory {cwd} lies was not established"),
+            )),
+        }
+        if input.paths.iter().any(is_git_metadata) {
+            out.push(restriction("git_metadata", "the command would run inside Git metadata (.git)"));
+        }
+    }
     if !op.unexpected_fields.is_empty() {
         out.push(restriction(
             "unexpected_fields",

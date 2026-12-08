@@ -23,8 +23,8 @@ use switchyard_protocol::methods::{
     WorkspacesCreateParams,
 };
 use switchyard_protocol::model::{
-    Approval, ApprovalStatus, AssignmentStatus, MessageKind, Role, SessionAccess, SessionState, Task,
-    TaskKind, TaskReadiness, TaskStatus,
+    Approval, ApprovalStatus, AssignmentStatus, MessageKind, Role, SessionAccess, SessionState, Severity,
+    Task, TaskKind, TaskReadiness, TaskStatus,
 };
 use uuid::Uuid;
 
@@ -320,7 +320,10 @@ async fn investigate_implement_review_loop_across_providers() {
     let a = d.assignments.iter().find(|a| a.id == inv).unwrap();
     assert_eq!(a.status, AssignmentStatus::Reported);
     let ctx = a.context.as_ref().unwrap();
-    assert_eq!((ctx["version"].as_u64(), ctx["role"].as_str()), (Some(10), Some("investigate")));
+    assert_eq!(
+        (ctx["version"].as_u64(), ctx["role"].as_str()),
+        (Some(switchyard_tasks::CONTEXT_VERSION.into()), Some("investigate"))
+    );
     assert!(ctx.get("project_instructions").is_none(), "the test repository has no CLAUDE.md or AGENTS.md");
     assert!(d.messages.iter().any(|m| m.kind == MessageKind::Findings && m.sender == "agent"));
     assert_eq!(d.findings.len(), 1);
@@ -911,4 +914,90 @@ async fn a_tasks_dependency_handoff_is_bounded_in_total() {
         assert_eq!(kept + dep.omitted.get("report.findings").copied().unwrap_or(0), 40, "{:?}", dep.omitted);
         assert!(kept > 0, "each dependency got a share: {:?}", dep.omitted);
     }
+}
+
+/// ADR 0063: a session whose last turn read a large context (here 150k tokens
+/// in one request) is not resumed; the next assignment of that role starts a
+/// fresh session with Core's record of the earlier turns. A session whose
+/// last turn stayed small is resumed as before.
+#[tokio::test]
+async fn a_session_with_a_large_context_is_not_resumed() {
+    let f = fixture().await;
+    let findings = |summary: &str| {
+        json!({ "type": "findings", "summary": summary,
+                "findings": [{ "severity": "info", "title": summary, "path": "README.md" }] })
+    };
+    let spec = json!({ "investigate": [
+        { "context_tokens": 150000, "report": findings("FIRST-TURN-FINDING") },
+        { "context_tokens": 5000, "report": findings("Second turn") },
+        { "report": findings("Third turn") },
+    ]});
+    let task = create(&f, "Investigate twice", spec).await;
+    let first = assign(&f, task.id, Role::Investigate, "claude_code").await;
+    let d = wait_status(&f, task.id, TaskStatus::AwaitingReview).await;
+    let big = session_of(&d, first);
+
+    let second = assign(&f, task.id, Role::Investigate, "claude_code").await;
+    let d = wait_task(&f, task.id, "the second report", |d| {
+        d.assignments.iter().any(|a| a.id == second && a.status == AssignmentStatus::Reported)
+    })
+    .await;
+    let small = session_of(&d, second);
+    assert_ne!(small, big, "the large session is not resumed");
+    let ctx = d.assignments.iter().find(|a| a.id == second).unwrap().context.clone().unwrap();
+    let earlier = ctx["previous_turns"].as_str().expect("the earlier turns' record");
+    assert!(earlier.contains("FIRST-TURN-FINDING"), "{earlier}");
+
+    let third = assign(&f, task.id, Role::Investigate, "claude_code").await;
+    let d = wait_task(&f, task.id, "the third report", |d| {
+        d.assignments.iter().any(|a| a.id == third && a.status == AssignmentStatus::Reported)
+    })
+    .await;
+    assert_eq!(session_of(&d, third), small, "a small session is resumed");
+    let ctx = d.assignments.iter().find(|a| a.id == third).unwrap().context.clone().unwrap();
+    assert!(ctx.get("previous_turns").is_none_or(Value::is_null));
+}
+
+/// 2026-12-08 benchmark: a report whose findings had no severity (and named the
+/// statement "finding") was discarded and the turn ran again. Now it is
+/// recorded: the findings are stored unrated ("unspecified"), shown to the
+/// operator, and passed to the next implementer's context as such.
+#[tokio::test]
+async fn findings_without_a_severity_are_kept_unrated() {
+    let f = fixture().await;
+    let spec = json!({
+        "investigate": { "report": {
+            "type": "findings", "summary": "Two facts.",
+            "findings": [
+                { "title": "Tries is 5", "evidence": "client.py:5", "path": "client.py", "line": 5 },
+                { "finding": "APP_ATTEMPTS changes it", "evidence": "settings.py:8" },
+                { "severity": "low", "title": "Rated as before" }
+            ]
+        }},
+        "implement": { "report": { "type": "implementation", "summary": "Nothing to change.", "changed_files": [] } }
+    });
+    let task = create(&f, "Unrated findings", spec).await;
+    assign(&f, task.id, Role::Investigate, "claude_code").await;
+    let d = wait_status(&f, task.id, TaskStatus::AwaitingReview).await;
+    assert!(!d.messages.iter().any(|m| m.kind == MessageKind::MalformedReport), "{:?}", d.messages);
+    let mut got: Vec<(String, Severity)> = d.findings.iter().map(|f| (f.title.clone(), f.severity)).collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got,
+        vec![
+            ("APP_ATTEMPTS changes it".to_owned(), Severity::Unspecified),
+            ("Rated as before".to_owned(), Severity::Low),
+            ("Tries is 5".to_owned(), Severity::Unspecified),
+        ]
+    );
+
+    let imp = assign(&f, task.id, Role::Implement, "claude_code").await;
+    let d = wait_task(&f, task.id, "the implementer's turn", |d| {
+        d.assignments.iter().any(|a| a.id == imp && a.context.is_some())
+    })
+    .await;
+    let ctx = d.assignments.iter().find(|a| a.id == imp).unwrap().context.clone().unwrap();
+    let severities: Vec<&str> =
+        ctx["review_findings"].as_array().unwrap().iter().map(|f| f["severity"].as_str().unwrap()).collect();
+    assert!(severities.contains(&"unspecified") && severities.contains(&"low"), "{ctx}");
 }

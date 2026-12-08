@@ -101,6 +101,20 @@ pub fn get(conn: &Connection, task: Uuid) -> Result<OrgRecord, StorageError> {
 }
 
 /// Organizations that are not finished.
+/// The project's teams that ended (done or cancelled), newest first, at most `limit`.
+pub fn ended_in_project(
+    conn: &Connection,
+    project: Uuid,
+    limit: u32,
+) -> Result<Vec<OrgRecord>, StorageError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM organizations WHERE project_id = ?1 AND status IN ('done','cancelled') \
+         ORDER BY updated_at DESC LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(params![project.to_string(), limit], from_row)?;
+    rows.map(|r| r?).collect()
+}
+
 pub fn active(conn: &Connection) -> Result<Vec<OrgRecord>, StorageError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM organizations WHERE status IN ('running','waiting','paused') ORDER BY created_at"

@@ -173,6 +173,11 @@ pub struct Operation {
     /// Shell command text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The directory a shell command runs in, when the adapter reports one
+    /// other than the session's own (the workspace root). Core establishes
+    /// where it lies like a target path (`EvaluationInput::paths`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// The command keeps running after the tool returns.
     #[serde(default)]
     pub background: bool,
@@ -198,6 +203,7 @@ impl Operation {
             category,
             paths: Vec::new(),
             command: None,
+            cwd: None,
             background: false,
             unexpected_fields: Vec::new(),
             problem: Some(problem.into()),
@@ -256,7 +262,8 @@ pub struct RequestScope {
 pub struct EvaluationInput {
     pub operation: Operation,
     /// One fact per entry of `operation.paths`, in order. Search operations
-    /// without an explicit path carry one fact for the workspace root.
+    /// without an explicit path carry one fact for the workspace root; a
+    /// shell command with a `cwd` carries one fact for that directory.
     pub paths: Vec<PathFact>,
     pub scope: RequestScope,
 }

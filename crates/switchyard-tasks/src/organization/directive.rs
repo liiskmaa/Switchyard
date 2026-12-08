@@ -75,6 +75,16 @@ pub struct TaskRequest {
     /// approval (ADR 0046).
     #[serde(default)]
     pub continues: Option<String>,
+    /// A small task its supervisor does not need to review turn by turn: Core
+    /// accepts a clean report by itself ([`super::auto_accepts`]); anything
+    /// else goes to the supervisor as usual.
+    #[serde(default)]
+    pub auto_accept: bool,
+    /// Code the owner needs, already found: workspace-relative files or
+    /// `path:FROM-TO` line ranges (at most [`MAX_REFS`]). Core puts their text
+    /// in the owner's context, so it does not search for them.
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +125,11 @@ pub struct Assessment {
     /// What the verdict rests on (files read, Core's verified evidence, …).
     #[serde(default)]
     pub evidence: Option<String>,
+    /// Code the owner needs, already found: workspace-relative files or
+    /// `path:FROM-TO` line ranges (at most [`MAX_REFS`]). Core puts their text
+    /// in the owner's context, so it does not search for them.
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +199,11 @@ pub struct Directive {
     /// Top-level fields the schema does not know (kept, ignored).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexpected_fields: Vec<String>,
+    /// Context entries Switchyard recorded with a lower status than sent (a
+    /// finding marked "decided", an entry marked "verified"), each said in a
+    /// sentence: recorded as claims instead of rejecting the whole directive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjusted: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -225,6 +245,42 @@ pub fn valid_key(k: &str) -> bool {
 }
 
 /// A workspace-relative path: no absolute paths, no `..`, no `~`.
+/// Code references a directive may name per task or assessment.
+pub const MAX_REFS: usize = 8;
+/// Lines one reference may span.
+pub const MAX_REF_LINES: u64 = 400;
+
+/// A code reference: a workspace-relative file, optionally `:FROM-TO` (1-based,
+/// FROM <= TO, at most [`MAX_REF_LINES`] lines). Returns the path and range.
+pub fn parse_ref(r: &str) -> Option<(&str, Option<(u64, u64)>)> {
+    let r = r.trim();
+    let (path, range) = match r.rsplit_once(':') {
+        Some((p, lines)) if lines.contains('-') && lines.chars().all(|c| c.is_ascii_digit() || c == '-') => {
+            let (a, b) = lines.split_once('-')?;
+            let (a, b): (u64, u64) = (a.parse().ok()?, b.parse().ok()?);
+            if a == 0 || b < a || b - a + 1 > MAX_REF_LINES {
+                return None;
+            }
+            (p, Some((a, b)))
+        }
+        _ => (r, None),
+    };
+    valid_scope(path).then_some((path, range))
+}
+
+fn check_refs(owner: &str, refs: &[String]) -> Result<(), DirectiveError> {
+    if refs.len() > MAX_REFS {
+        return Err(invalid(format!("{owner}: more than {MAX_REFS} refs")));
+    }
+    if let Some(bad) = refs.iter().find(|r| parse_ref(r).is_none()) {
+        return Err(invalid(format!(
+            "{owner}: ref {bad:?} must be a relative path inside the workspace, optionally with lines \
+             \"path:FROM-TO\" (at most {MAX_REF_LINES} lines)"
+        )));
+    }
+    Ok(())
+}
+
 pub fn valid_scope(p: &str) -> bool {
     let p = p.trim();
     !p.is_empty()
@@ -256,9 +312,14 @@ pub fn parse_reply(text: &str, cut_off: bool) -> Result<Directive, DirectiveErro
     }
 }
 
-/// Finds the last `switchyard-org` block in `text` and validates its shape.
-/// Whether it fits the organization is decided by [`super::decide`].
-pub fn parse_directive(text_in: &str) -> Result<Directive, DirectiveError> {
+/// The JSON of the last closed `switchyard-org` block in `text`, trimmed, when
+/// it is within [`MAX_DIRECTIVE_BYTES`]: what a rejected directive said, for the
+/// supervisor's next (fresh) turn to correct instead of redoing its work.
+pub fn directive_block(text: &str) -> Option<&str> {
+    block_json(text).ok()
+}
+
+fn block_json(text_in: &str) -> Result<&str, DirectiveError> {
     let start = text_in.rfind(FENCE).ok_or(DirectiveError::Missing)?;
     let after = &text_in[start + FENCE.len()..];
     let body_start = after.find('\n').ok_or(DirectiveError::Unterminated)? + 1;
@@ -275,6 +336,13 @@ pub fn parse_directive(text_in: &str) -> Result<Directive, DirectiveError> {
     if json.len() > MAX_DIRECTIVE_BYTES {
         return Err(DirectiveError::TooLarge);
     }
+    Ok(json)
+}
+
+/// Finds the last `switchyard-org` block in `text` and validates its shape.
+/// Whether it fits the organization is decided by [`super::decide`].
+pub fn parse_directive(text_in: &str) -> Result<Directive, DirectiveError> {
+    let json = block_json(text_in)?;
     let value: Value = serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
     let obj = value.as_object().ok_or_else(|| invalid("not a JSON object"))?;
     let mut unexpected: Vec<String> = obj.keys().filter(|k| !KNOWN.contains(&k.as_str())).cloned().collect();
@@ -284,8 +352,32 @@ pub fn parse_directive(text_in: &str) -> Result<Directive, DirectiveError> {
     let mut d: Directive =
         serde_json::from_value(Value::Object(known)).map_err(|e| invalid(e.to_string()))?;
     d.unexpected_fields = unexpected;
+    downgrade_statuses(&mut d);
     validate(&d)?;
     Ok(d)
+}
+
+/// A status a supervisor may not give is lowered to "claim" instead of
+/// rejecting the directive (2026-12-08 benchmark: rejections for exactly this
+/// cost a fresh supervision turn, ~15k tokens, in most runs). Lowering only
+/// ever takes authority away: an entry is never raised.
+fn downgrade_statuses(d: &mut Directive) {
+    for (i, n) in d.context.iter_mut().enumerate() {
+        let why = match n.status {
+            Some(ContextStatus::Verified) => "only Switchyard marks context as verified",
+            Some(ContextStatus::Decided) if n.kind != ContextKind::Decision => {
+                "only a decision can be decided"
+            }
+            _ => continue,
+        };
+        d.adjusted.push(format!(
+            "context entry {} (kind \"{}\") was sent as \"{}\" and recorded as \"claim\": {why}",
+            i + 1,
+            n.kind.as_str(),
+            n.status.map_or("", ContextStatus::as_str),
+        ));
+        n.status = Some(ContextStatus::Claim);
+    }
 }
 
 fn validate(d: &Directive) -> Result<(), DirectiveError> {
@@ -345,6 +437,7 @@ fn validate(d: &Directive) -> Result<(), DirectiveError> {
         if t.depends_on.iter().any(|k| !valid_key(k) || *k == t.key) {
             return Err(invalid(format!("task {} has an invalid dependency", t.key)));
         }
+        check_refs(&format!("task {}", t.key), &t.refs)?;
     }
     for a in &d.assessments {
         if !valid_key(&a.task) {
@@ -364,24 +457,32 @@ fn validate(d: &Directive) -> Result<(), DirectiveError> {
         if let Some(e) = &a.evidence {
             text("evidence", e, MAX_TEXT)?;
         }
+        check_refs(&format!("assessment of {}", a.task), &a.refs)?;
     }
-    for n in &d.context {
-        text("context text", &n.text, MAX_TEXT)?;
-        match n.status {
-            Some(ContextStatus::Verified) => {
-                return Err(invalid("only Switchyard marks context as verified; use claim"));
-            }
-            Some(ContextStatus::Superseded) => {
-                return Err(invalid("use \"supersedes\" to replace an entry"));
-            }
-            Some(ContextStatus::Decided) if n.kind != ContextKind::Decision => {
-                return Err(invalid("only a decision can be decided"));
-            }
-            _ => {}
+    // Every bad context entry at once, each with what to send instead: one
+    // rejection per entry would cost a supervision turn each.
+    let mut bad = Vec::new();
+    for (i, n) in d.context.iter().enumerate() {
+        let entry = format!("context entry {} (kind \"{}\")", i + 1, n.kind.as_str());
+        text(&format!("{entry} text"), &n.text, MAX_TEXT)?;
+        // "verified", and "decided" on anything but a decision, were lowered to
+        // "claim" before validation (`downgrade_statuses`).
+        if n.status == Some(ContextStatus::Superseded) {
+            bad.push(format!(
+                "{entry}: status \"superseded\" is not sent; to replace an entry, send the new one with \
+                 \"supersedes\" naming the old one"
+            ));
         }
         if matches!(n.kind, ContextKind::Objective | ContextKind::Criterion | ContextKind::Observation) {
-            return Err(invalid(format!("{} entries are recorded by Switchyard", n.kind.as_str())));
+            bad.push(format!(
+                "{entry}: {} entries are recorded by Switchyard; use kind \"finding\", \"decision\", \"risk\" or \
+                 \"progress\"",
+                n.kind.as_str()
+            ));
         }
+    }
+    if !bad.is_empty() {
+        return Err(invalid(bad.join("; ")));
     }
     if let Some(e) = &d.escalate {
         text("escalation question", &e.question, MAX_TEXT)?;
@@ -445,9 +546,8 @@ mod tests {
             r#"{"summary": "x", "tasks": [{"key": "a", "title": "t", "work": "implementation", "owner": "b", "depends_on": ["a"]}]}"#,
             r#"{"summary": "x", "assessments": [{"task": "a", "verdict": "correct"}]}"#,
             r#"{"summary": "x", "assessments": [{"task": "a", "verdict": "reassign"}]}"#,
-            r#"{"summary": "x", "context": [{"kind": "finding", "text": "t", "status": "verified"}]}"#,
-            r#"{"summary": "x", "context": [{"kind": "finding", "text": "t", "status": "decided"}]}"#,
             r#"{"summary": "x", "context": [{"kind": "observation", "text": "t"}]}"#,
+            r#"{"summary": "x", "context": [{"kind": "finding", "text": "t", "status": "superseded"}]}"#,
             r#"{"summary": "x", "agents": [{"key": "a", "title": "t", "kind": "boss", "responsibility": "r"}]}"#,
             r#"{"summary": "x", "agents": [{"key": "a", "title": "t", "kind": "specialist", "responsibility": "r", "power": 1}]}"#,
         ] {

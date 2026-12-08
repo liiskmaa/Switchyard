@@ -708,3 +708,78 @@ async fn claude_and_codex_run_side_by_side() {
         matches!(err, switchyard_client::ClientError::Remote(ref e) if e.code == ErrorCode::WorkspaceOccupied)
     );
 }
+
+// --- ADR 0061: diagnostics ----------------------------------------------------
+
+#[tokio::test]
+async fn request_records_and_tool_sizes_are_journaled_without_content() {
+    let f = fixture().await;
+    f.client
+        .call::<PoliciesCreate>(rule(
+            f.project_id,
+            None,
+            OperationCategory::Shell,
+            PolicyDecision::Allow,
+            Some("cat README.md"),
+            "Allow reading the README",
+        ))
+        .await
+        .unwrap();
+    let s = start(&f, f.workspace_id).await;
+    send(&f, s.id, "say hello", false).await;
+    wait_events(&f, s.id, "turn", |e| turns(e) == 1).await;
+    send(&f, s.id, "[fake:cmd:cat README.md]", false).await;
+    let evs = wait_events(&f, s.id, "two turns", |e| turns(e) == 2).await;
+
+    let requests = of_type(&evs, "diagnostic.request");
+    let completed = of_type(&evs, "agent.turn_completed");
+    assert_eq!(requests.len(), 2, "one model request per fake turn");
+    for (r, done) in requests.iter().zip(&completed) {
+        assert!(r.seq < done.seq, "a request is journaled before its turn completes");
+        assert_eq!(r.context.session_id, Some(s.id));
+        assert_eq!(
+            r.payload,
+            serde_json::json!({"index": 1, "input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20,
+                "reasoning_tokens": 5}),
+            "only what the provider reported; Codex names no request id or timing"
+        );
+        let usage = &done.payload["usage"];
+        assert_eq!(r.payload["input_tokens"], usage["input_tokens"]);
+        assert_eq!(r.payload["output_tokens"], usage["output_tokens"]);
+        assert_eq!(done.payload["requests"]["requests"], 1);
+    }
+    assert!(requests[1].seq > completed[0].seq, "the second turn's request follows the first turn");
+
+    // An output under the bound is kept whole: its measured size is its own.
+    let done = of_type(&evs, "agent.tool_completed");
+    let cat = done.iter().find(|e| e.payload["tool_name"] == "shell").expect("the cat command completed");
+    let output = cat.payload["output"].as_str().unwrap();
+    assert_eq!(cat.payload["output_truncated"], false);
+    assert!(!output.is_empty());
+    assert_eq!(cat.payload["output_bytes"], output.len());
+    assert_eq!(cat.payload["output_lines"], output.lines().count());
+    // The fake reports the command as `unknown`, not a read: no target is derived.
+    let started = of_type(&evs, "agent.tool_started");
+    assert!(
+        started.iter().all(|e| e.payload.get("target").is_none() && e.payload.get("request_id").is_none())
+    );
+
+    // Diagnostic records hold numbers and ids only.
+    let allowed = [
+        "index",
+        "request_id",
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "duration_ms",
+        "sidechain",
+    ];
+    for r in &requests {
+        for (k, v) in r.payload.as_object().unwrap() {
+            assert!(allowed.contains(&k.as_str()), "unexpected field {k}");
+            assert!(v.is_u64() || v.is_boolean() || k == "request_id", "{k} is not a count");
+        }
+    }
+}

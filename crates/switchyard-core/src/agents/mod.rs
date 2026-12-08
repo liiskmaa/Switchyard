@@ -275,6 +275,21 @@ impl AgentService {
         .await
     }
 
+    /// Journals diagnostic events (ADR 0061) without marking the session active:
+    /// diagnostics never change what the watchdog or status see.
+    pub(crate) async fn record_diagnostic(
+        &self,
+        ctx: &EventContext,
+        events: Vec<DomainEvent>,
+    ) -> Result<(), ProtocolError> {
+        let ctx = ctx.clone();
+        self.commit(move |_tx| {
+            let drafts = events.into_iter().map(|e| draft(e, &ctx)).collect::<Result<Vec<_>, _>>()?;
+            Ok(((), drafts))
+        })
+        .await
+    }
+
     pub async fn session(&self, session_id: Uuid) -> Result<Session, ProtocolError> {
         let record =
             self.inner.storage.call(move |c| sessions::get(c, session_id)).await.map_err(errors::storage)?;
@@ -947,7 +962,7 @@ impl AgentService {
             (a.handle.clone(), state)
         };
         let queued = state.turn_in_progress();
-        let (prompt, prompt_truncated) = switchyard_agents::event::truncate(&text, 4096);
+        let (prompt, prompt_truncated) = switchyard_agents::event::prompt_preview(&text, 4096);
         let turn_event = DomainEvent::AgentTurnStarted { prompt, prompt_truncated, queued };
         if queued {
             let record = self

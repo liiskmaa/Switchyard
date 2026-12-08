@@ -81,7 +81,8 @@ Every agent event carries `project_id`, `workspace_id`, `session_id` and `agent_
 `agent.message`, `agent.tool_started`, `agent.tool_completed`, `agent.tool_failed` (`rejected`),
 `agent.turn_completed`, `agent.permission_requested`, `agent.permission_resolved`,
 `agent.interrupted`, `agent.session_resumed`, `agent.warning`, `agent.exited`, `agent.failed`, and
-`files.changed`.
+`files.changed`. Diagnostics (ADR 0061): `diagnostic.request` and `diagnostic.compaction`, journaled
+without marking the session active.
 
 The draft names map onto these:
 

@@ -40,6 +40,7 @@ fn op(category: OperationCategory, tool: &str, paths: &[&str], command: Option<&
         category,
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
         command: command.map(Into::into),
+        cwd: None,
         background: false,
         unexpected_fields: Vec::new(),
         problem: None,
@@ -538,6 +539,47 @@ fn evaluations_recorded_before_auto_mode_still_load() {
     v["scope"].as_object_mut().unwrap().remove("auto_mode");
     let back: EvaluationInput = serde_json::from_value(v).unwrap();
     assert!(!back.scope.auto_mode);
+}
+
+/// A command that runs in a directory of its own (Codex's `cwd`) is treated
+/// like one at the workspace root when the directory is inside the workspace
+/// (the stall of 2026-12-02: `npm test` in server/ asked under auto mode and
+/// expired), and is never automatic anywhere else.
+#[test]
+fn a_command_in_a_workspace_directory_is_like_one_at_the_root() {
+    let w = world();
+    let in_dir = |command: &str, cwd: &str, fact: Option<PathFact>| {
+        let mut i = w.shell(command);
+        i.operation.cwd = Some(cwd.into());
+        i.paths = fact.into_iter().collect();
+        i
+    };
+    let e = evaluate(&auto(in_dir("npm test", "/ws/server", Some(inside("server")))), &[], 0);
+    assert_eq!((e.decision, e.reason), (Allow, ReasonCode::AutoMode), "{}", e.explanation);
+    // An exact-command rule decides there too.
+    let rule = with_command(w.rule(Shell, Allow), "npm test");
+    let e =
+        evaluate(&in_dir("npm test", "/ws/server", Some(inside("server"))), std::slice::from_ref(&rule), 0);
+    assert_eq!((e.decision, e.reason), (Allow, ReasonCode::Rule), "{}", e.explanation);
+
+    let capped = |i: EvaluationInput, code: &str| {
+        let e = evaluate(&auto(i), &[], 0);
+        assert_eq!((e.decision, e.reason), (Ask, ReasonCode::Capped), "{}", e.explanation);
+        assert!(e.restrictions.iter().any(|r| r.code == code), "{code}: {:?}", e.restrictions);
+        let e = evaluate(&in_dir("npm test", "/x", None), std::slice::from_ref(&rule), 0);
+        assert_eq!(e.decision, Ask, "a rule never makes an unlocated directory automatic");
+    };
+    capped(in_dir("npm test", "/etc", Some(PathFact::Outside)), "path_outside_workspace");
+    capped(
+        in_dir("npm test", "~/x", Some(PathFact::Unresolved { reason: "home".into() })),
+        "path_unresolved",
+    );
+    capped(in_dir("npm test", "/ws/server", None), "path_unresolved");
+    capped(in_dir("ls", "/ws/.git/hooks", Some(inside(".git/hooks"))), "git_metadata");
+    // Deny rules still deny.
+    let deny = with_command(w.rule(Shell, Deny), "npm test");
+    let e = evaluate(&auto(in_dir("npm test", "/ws/server", Some(inside("server")))), &[deny], 0);
+    assert_eq!(e.decision, Deny);
 }
 
 /// ADR 0058, the investigation contract: in auto mode an investigation's

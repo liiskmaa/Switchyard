@@ -27,6 +27,26 @@ pub fn truncate(text: &str, max: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+/// Headings that start the changing part of Switchyard's own prompts: the task
+/// context's "# This task" and a supervisor's "# This turn" (ADR 0063: the
+/// fixed instructions come first so fresh sessions share a cached prefix).
+pub const PROMPT_STATE_HEADINGS: [&str; 2] = ["\n# This task\n", "\n# This turn\n"];
+
+/// What the journal keeps of a prompt (`agent.turn_started`), at most about
+/// `max` bytes: its first line and, for a prompt with a state heading
+/// ([`PROMPT_STATE_HEADINGS`]), the part from that heading on instead of the
+/// fixed instructions before it, so the record shows what this turn was about.
+/// Otherwise the start of the prompt. `true` when anything was left out.
+pub fn prompt_preview(text: &str, max: usize) -> (String, bool) {
+    let Some(at) = PROMPT_STATE_HEADINGS.iter().filter_map(|h| text.find(h)).min() else {
+        return truncate(text, max);
+    };
+    let first = text.lines().next().unwrap_or_default();
+    let head = format!("{first}\n[fixed instructions left out of this record]\n");
+    let (rest, _) = truncate(&text[at + 1..], max.saturating_sub(head.len()));
+    (format!("{head}{rest}"), true)
+}
+
 /// Truncates `text` to about `max` bytes keeping its start **and** its end
 /// (where errors and test summaries usually are), with a marker naming what was
 /// left out.
@@ -113,6 +133,75 @@ impl RequestStats {
     }
 }
 
+/// One model request as the provider reported it (ADR 0061). A field is `None`
+/// when the provider did not report it; nothing is estimated.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestRecord {
+    /// 1-based position in the turn, in the order the requests were first seen.
+    pub index: u32,
+    /// The provider's id for the request (Claude's message id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Prompt tokens, cache reads and writes included: the context the request read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Time from the request's start to its last token, as the adapter observed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Made by a sub-agent inside the turn (Claude's `parent_tool_use_id`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sidechain: bool,
+}
+
+/// Size of a tool result before truncation (ADR 0061).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OutputSize {
+    pub bytes: u64,
+    pub lines: u64,
+}
+
+impl OutputSize {
+    /// Size of `parts` together (stdout and stderr): bytes, and lines counting
+    /// an unterminated last line.
+    pub fn of(parts: &[&str]) -> Self {
+        let mut s = Self::default();
+        for p in parts {
+            s.bytes += p.len() as u64;
+            s.lines += p.lines().count() as u64;
+        }
+        s
+    }
+}
+
+/// A file target's fingerprint (ADR 0061): `kind` (`read`/`write`) and the path,
+/// relative to the session's working directory when inside it, hashed with
+/// SHA-256 and cut to 16 hex digits. Groups repeated operations on the same
+/// file across sessions and worktrees; holds no content. `None` for an empty path.
+pub fn target_fingerprint(kind: &str, path: &str, cwd: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let rel = cwd
+        .map(|c| c.trim_end_matches('/'))
+        .filter(|c| !c.is_empty())
+        .and_then(|c| path.strip_prefix(c).and_then(|r| r.strip_prefix('/')))
+        .unwrap_or(path);
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let normalized = if rel.starts_with('/') { format!("/{}", parts.join("/")) } else { parts.join("/") };
+    let digest = Sha256::digest(format!("switchyard-target-v1\0{kind}\0{normalized}").as_bytes());
+    Some(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolOutcome {
@@ -139,6 +228,12 @@ pub enum AgentEvent {
         command: Option<String>,
         /// The command's working directory, when the CLI reports one per command.
         cwd: Option<String>,
+        /// The model request that issued the call (Claude's message id), when the
+        /// protocol names it. Diagnostics only (ADR 0061).
+        request_id: Option<String>,
+        /// Fingerprint of the file the call reads or writes ([`target_fingerprint`]),
+        /// when the target is a single file path. Diagnostics only (ADR 0061).
+        target: Option<String>,
     },
     ToolFinished {
         tool_use_id: String,
@@ -154,6 +249,21 @@ pub enum AgentEvent {
         run_ms: Option<u64>,
         /// A command's stderr, when the CLI reports it separately.
         stderr: Option<String>,
+        /// Size of the whole result as the CLI returned it (stdout and stderr),
+        /// before truncation; `None` when the adapter has no result text.
+        size: Option<OutputSize>,
+    },
+    /// One model request finished (ADR 0061). Diagnostics: the turn's own
+    /// `usage` and `requests` stay the accounting.
+    RequestCompleted(Box<RequestRecord>),
+    /// The CLI compacted the conversation (ADR 0061).
+    Compacted {
+        /// `auto` or `manual`, as the CLI reported it.
+        trigger: Option<String>,
+        /// Context tokens before and after, as the CLI reported them; never derived.
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+        duration_ms: Option<u64>,
     },
     /// The agent finished a turn (successfully, with an error, or interrupted).
     TurnFinished {
@@ -235,6 +345,19 @@ pub enum AdapterOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_record_keeps_its_first_line_and_the_changing_part() {
+        let fixed = "x".repeat(10_000);
+        let p = format!("SWITCHYARD TASK CONTEXT v13\n{fixed}\n# This task\nASSIGNMENT-ID\n");
+        let (r, cut) = prompt_preview(&p, 4096);
+        assert!(cut && r.len() <= 4096, "{}", r.len());
+        assert!(r.starts_with("SWITCHYARD TASK CONTEXT v13\n[fixed instructions left out"));
+        assert!(r.contains("# This task\nASSIGNMENT-ID") && !r.contains("xxx"));
+        // Without a heading: the start, as before.
+        assert_eq!(prompt_preview("hello", 4096), ("hello".to_owned(), false));
+        assert_eq!(prompt_preview(&fixed, 10), ("x".repeat(10), true));
+    }
 
     #[test]
     fn truncation_respects_char_boundaries() {

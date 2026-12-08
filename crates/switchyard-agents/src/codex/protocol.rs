@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use crate::event::{
     AdapterOutput, AgentEvent, FailureKind, LiveChunk, LiveKind, MAX_DURABLE_INPUT, MAX_DURABLE_MESSAGE,
-    MAX_DURABLE_TEXT, PermissionRequest, ProviderFailure, RequestStats, TokenUsage, ToolOutcome, bound_json,
-    truncate, truncate_middle,
+    MAX_DURABLE_TEXT, OutputSize, PermissionRequest, ProviderFailure, RequestRecord, RequestStats,
+    TokenUsage, ToolOutcome, bound_json, target_fingerprint, truncate, truncate_middle,
 };
 use crate::failure;
 use crate::model::PermissionDecision;
@@ -258,6 +258,15 @@ fn parse_single_word(word: &str) -> Option<String> {
 
 /// One breakdown of `thread/tokenUsage/updated` (0.166.0: `totalTokens` is
 /// input plus output; `reasoningOutputTokens` is part of the output).
+/// The one file a command reads, from Codex's own parse of it (`commandActions`):
+/// exactly one action, of type `read`, with a path. Searches and listings have none.
+fn single_read(item: &Value) -> Option<&str> {
+    match item.get("commandActions")?.as_array()?.as_slice() {
+        [one] if str_of(one, "type") == Some("read") => str_of(one, "path"),
+        _ => None,
+    }
+}
+
 fn usage_of(breakdown: &Value) -> TokenUsage {
     let opt = |k: &str| breakdown.get(k).and_then(Value::as_u64);
     let n = |k: &str| opt(k).unwrap_or(0);
@@ -699,11 +708,22 @@ impl Protocol {
                     let u = usage_of(last);
                     turn.usage = Some(turn.usage.map_or(u, |prev| add_usage(prev, u)));
                     // `inputTokens` includes the cached part, as the totals show.
-                    turn.requests.get_or_insert_with(RequestStats::default).add(
-                        u.input_tokens,
-                        u.cached_input_tokens,
-                        u.cache_write_tokens,
-                    );
+                    let stats = turn.requests.get_or_insert_with(RequestStats::default);
+                    stats.add(u.input_tokens, u.cached_input_tokens, u.cache_write_tokens);
+                    // The same breakdown as one request record (ADR 0061). Codex names
+                    // no request id and no timing; absent fields stay absent.
+                    let opt = |k: &str| last.get(k).and_then(Value::as_u64);
+                    step.event(AgentEvent::RequestCompleted(Box::new(RequestRecord {
+                        index: stats.requests,
+                        request_id: None,
+                        input_tokens: opt("inputTokens"),
+                        cached_input_tokens: opt("cachedInputTokens"),
+                        cache_write_tokens: opt("cacheWriteInputTokens"),
+                        output_tokens: opt("outputTokens"),
+                        reasoning_tokens: opt("reasoningOutputTokens"),
+                        duration_ms: None,
+                        sidechain: false,
+                    })));
                 }
             }
             "turn/completed" => self.turn_completed(params.get("turn").unwrap_or(&Value::Null), step),
@@ -787,6 +807,9 @@ impl Protocol {
                 let command = unwrap_shell(raw).unwrap_or_else(|| raw.to_owned());
                 let input = json!({ "command": command, "cwd": item.get("cwd") });
                 let (input, input_truncated) = bound_json(&input, MAX_DURABLE_INPUT);
+                let target = single_read(item).and_then(|p| {
+                    target_fingerprint("read", p, Some(str_of(item, "cwd").unwrap_or(&self.cwd)))
+                });
                 step.event(AgentEvent::ToolStarted {
                     tool_use_id: id.to_owned(),
                     tool_name: "shell".into(),
@@ -794,12 +817,20 @@ impl Protocol {
                     input_truncated,
                     command: Some(truncate(&command, MAX_DURABLE_INPUT).0),
                     cwd: str_of(item, "cwd").map(str::to_owned),
+                    request_id: None,
+                    target,
                 });
             }
             "fileChange" => {
                 self.remember_file_item(id, item);
-                let (input, input_truncated) =
-                    bound_json(&json!({ "changes": summarize_changes(item, false) }), MAX_DURABLE_INPUT);
+                let changes = summarize_changes(item, false);
+                let target = match changes.as_array().map(Vec::as_slice) {
+                    Some([one]) => {
+                        str_of(one, "path").and_then(|p| target_fingerprint("write", p, Some(&self.cwd)))
+                    }
+                    _ => None,
+                };
+                let (input, input_truncated) = bound_json(&json!({ "changes": changes }), MAX_DURABLE_INPUT);
                 step.event(AgentEvent::ToolStarted {
                     tool_use_id: id.to_owned(),
                     tool_name: "apply_patch".into(),
@@ -807,6 +838,8 @@ impl Protocol {
                     input_truncated,
                     command: None,
                     cwd: None,
+                    request_id: None,
+                    target,
                 });
             }
             k if SILENT_ITEMS.contains(&k) => {}
@@ -819,6 +852,8 @@ impl Protocol {
                     input_truncated,
                     command: None,
                     cwd: None,
+                    request_id: None,
+                    target: None,
                 });
                 step.warn(format!(
                     "Codex started a {other} item, which does not pass through Switchyard approval"
@@ -853,6 +888,7 @@ impl Protocol {
             "commandExecution" => {
                 // Codex merges stdout and stderr into `aggregatedOutput`.
                 let output = str_of(item, "aggregatedOutput").unwrap_or_default();
+                let size = OutputSize::of(&[output]);
                 let (output, output_truncated) = truncate_middle(output, MAX_DURABLE_TEXT);
                 step.event(AgentEvent::ToolFinished {
                     tool_use_id: id.to_owned(),
@@ -863,6 +899,7 @@ impl Protocol {
                     exit_code: item.get("exitCode").and_then(Value::as_i64),
                     run_ms: item.get("durationMs").and_then(Value::as_u64),
                     stderr: None,
+                    size: Some(size),
                 });
             }
             "fileChange" => {
@@ -880,6 +917,20 @@ impl Protocol {
                     exit_code: None,
                     run_ms: None,
                     stderr: None,
+                    size: None,
+                });
+            }
+            // Codex 0.166.0's `contextCompaction` item (schema; not yet seen in a
+            // recording) names no token counts: only its timing is reported.
+            "contextCompaction" => {
+                let at = |k: &str| item.get(k).and_then(Value::as_i64);
+                step.event(AgentEvent::Compacted {
+                    trigger: None,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    duration_ms: at("completedAtMs")
+                        .zip(at("startedAtMs"))
+                        .and_then(|(end, start)| u64::try_from(end - start).ok()),
                 });
             }
             k if SILENT_ITEMS.contains(&k) => {}
@@ -893,6 +944,7 @@ impl Protocol {
                     exit_code: None,
                     run_ms: None,
                     stderr: None,
+                    size: None,
                 });
             }
         }
@@ -1662,5 +1714,140 @@ mod tests {
             json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u3", "status": "completed"}}}),
         ));
         assert_eq!(failure_of(&s), None);
+    }
+
+    // --- ADR 0061: per-request records, tool sizes and targets, compactions ---
+
+    #[test]
+    fn request_records_reconcile_with_the_recorded_turns() {
+        let r = replay(
+            "approvals",
+            ThreadMode::New,
+            &["read", "read outside", "write", "touch"],
+            |req| if req.tool_name == "apply_patch" { PermissionDecision::Allow } else { deny() },
+            &[],
+        );
+        let mut current: Vec<RequestRecord> = Vec::new();
+        let mut turns = 0;
+        for e in evs(&r) {
+            match e {
+                AgentEvent::RequestCompleted(rec) => current.push((**rec).clone()),
+                AgentEvent::TurnFinished { usage, requests, .. } => {
+                    let records = std::mem::take(&mut current);
+                    let Some(stats) = requests else {
+                        assert!(records.is_empty());
+                        continue;
+                    };
+                    turns += 1;
+                    let u = usage.unwrap();
+                    let idx: Vec<u32> = records.iter().map(|r| r.index).collect();
+                    assert_eq!(idx, (1..=stats.requests).collect::<Vec<_>>());
+                    let sum = |f: fn(&RequestRecord) -> Option<u64>| {
+                        records.iter().map(|r| f(r).unwrap()).sum::<u64>()
+                    };
+                    assert_eq!(sum(|r| r.input_tokens), stats.input_tokens);
+                    assert_eq!(sum(|r| r.input_tokens), u.input_tokens);
+                    assert_eq!(sum(|r| r.cached_input_tokens), u.cached_input_tokens);
+                    assert_eq!(sum(|r| r.output_tokens), u.output_tokens);
+                    assert_eq!(Some(sum(|r| r.reasoning_tokens)), u.reasoning_tokens);
+                    for rec in &records {
+                        // Codex names no request and reports no timing: none invented.
+                        assert_eq!((rec.request_id.as_deref(), rec.duration_ms), (None, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(turns >= 3 && current.is_empty());
+    }
+
+    #[test]
+    fn a_read_command_has_codexs_target_and_its_full_size() {
+        let r = replay(
+            "approvals",
+            ThreadMode::New,
+            &["read", "read outside", "write", "touch"],
+            |_| PermissionDecision::Allow,
+            &[],
+        );
+        let ev = evs(&r);
+        let target = ev.iter().find_map(|e| match e {
+            AgentEvent::ToolStarted { command: Some(c), target, request_id, .. }
+                if c.contains("notes.txt") =>
+            {
+                assert_eq!(*request_id, None, "Codex names no issuing request");
+                Some(target.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(target, Some(target_fingerprint("read", "notes.txt", None)));
+        assert_eq!(
+            target_fingerprint("read", "/workspace/demo/notes.txt", Some("/workspace/demo")),
+            target_fingerprint("read", "notes.txt", Some("/elsewhere")),
+        );
+        let sizes: Vec<OutputSize> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolFinished { tool_name: Some(t), output, size, .. } if t == "shell" => {
+                    let s = size.unwrap();
+                    assert!(s.bytes >= output.len() as u64);
+                    Some(s)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!sizes.is_empty());
+    }
+
+    #[test]
+    fn missing_usage_fields_and_compactions_stay_unreported() {
+        let mut p = Protocol::new(ThreadMode::New, "/w", None, "0");
+        p.thread_id = Some("t1".into());
+        p.turn = Some(Turn { id: Some("u1".into()), ..Turn::default() });
+        let step = p.ingest(&line(
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t1", "turnId": "u1",
+            "tokenUsage": {"last": {"inputTokens": 100, "outputTokens": 7}}}}),
+        ));
+        let rec = step.outputs.iter().find_map(|o| match o {
+            AdapterOutput::Event(AgentEvent::RequestCompleted(r)) => Some((**r).clone()),
+            _ => None,
+        });
+        assert_eq!(
+            rec,
+            Some(RequestRecord {
+                index: 1,
+                input_tokens: Some(100),
+                output_tokens: Some(7),
+                ..RequestRecord::default()
+            })
+        );
+        let step = p.ingest(&line(json!({"method": "item/completed", "params": {"threadId": "t1", "item": {
+            "type": "contextCompaction", "id": "c1", "startedAtMs": 1000, "completedAtMs": 4500}}})));
+        let step2 = p
+            .ingest(&line(json!({"method": "item/completed", "params": {"threadId": "t1", "item": {
+            "type": "contextCompaction", "id": "c2"}}})));
+        let compactions: Vec<&AgentEvent> = step
+            .outputs
+            .iter()
+            .chain(step2.outputs.iter())
+            .filter_map(|o| if let AdapterOutput::Event(e) = o { Some(e) } else { None })
+            .collect();
+        assert_eq!(
+            compactions,
+            vec![
+                &AgentEvent::Compacted {
+                    trigger: None,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    duration_ms: Some(3500)
+                },
+                &AgentEvent::Compacted {
+                    trigger: None,
+                    pre_tokens: None,
+                    post_tokens: None,
+                    duration_ms: None
+                },
+            ]
+        );
     }
 }

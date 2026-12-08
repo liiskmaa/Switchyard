@@ -6,7 +6,7 @@
 //!   through the proposal path and decided by Core within the limits).
 //! * **Runtime**: specialists work through ordinary M6 assignments (policies,
 //!   approvals, read-only reviews, reports); supervisors run their own
-//!   read-only sessions, resumed at each checkpoint. One session at a time
+//!   read-only sessions, a fresh one at each checkpoint (ADR 0059). One session at a time
 //!   per organization workspace: Core alternates work and supervision.
 //! * **Supervision**: every work turn ends in a checkpoint for the owner's
 //!   supervisor, with Core-verified evidence (changed files from Git, files
@@ -37,7 +37,7 @@ use switchyard_protocol::{ErrorCode, ProtocolError};
 use switchyard_storage::organizations::{self as org_store, OrgRecord};
 use switchyard_storage::tasks::{self as store, ProposalRecord, TaskRecord};
 use switchyard_storage::workflows::{self as wf_store, WorkflowRecord};
-use switchyard_storage::{Connection, StorageError, sessions};
+use switchyard_storage::{Connection, StorageError};
 use switchyard_tasks::organization::{
     self as org, Action, Activity, Agent, AgentKind, AgentStatus, Change, Checkpoint, CheckpointItem,
     ContextEntry, ContextKind, ContextStatus, Directive, Evidence, Input, Limits, Observation, OrgState,
@@ -202,6 +202,48 @@ fn write_briefing_sync(workspace: &std::path::Path, files: &[(String, String)]) 
     Ok(true)
 }
 
+/// What earlier teams of `project` decided and found ([`org::KNOWLEDGE_FILE`],
+/// ADR 0063), redacted, and how many entries it holds; `None` when nothing.
+pub(crate) fn knowledge_for(c: &Connection, project: Uuid) -> Result<Option<(String, usize)>, StorageError> {
+    let mut teams = Vec::new();
+    for rec in org_store::ended_in_project(c, project, org::KNOWLEDGE_TEAMS)? {
+        let title = switchyard_storage::tasks::get_task(c, rec.task_id).map(|t| t.title).unwrap_or_default();
+        teams.push(org::EarlierTeam {
+            title,
+            status: rec.status.clone(),
+            entries: entries_of(c, rec.task_id)?,
+        });
+    }
+    Ok(org::knowledge_file(&teams)
+        .map(|(text, n)| (switchyard_events::redact::redact_str(&text).into_owned(), n)))
+}
+
+/// The file name of a briefing file path (`.switchyard/<name>`).
+pub(crate) fn briefing_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+/// The file name of [`org::CONTEXT_FILE`] inside the briefing folder.
+pub(crate) fn context_file_name() -> String {
+    org::CONTEXT_FILE.rsplit('/').next().unwrap_or("context.md").to_owned()
+}
+
+/// The shared context file of `task`'s organization and the brief's index
+/// lines for it (ADR 0063), if `task` is a specialist's work in one.
+pub(crate) fn context_for(
+    c: &Connection,
+    task: &TaskRecord,
+) -> Result<Option<(String, Vec<String>)>, StorageError> {
+    let Some(rec) = org_store::for_task(c, task.id)? else { return Ok(None) };
+    if rec.task_id == task.id {
+        return Ok(None);
+    }
+    let state = state_of(&rec)?;
+    let Some(t) = state.task_by_id(task.id) else { return Ok(None) };
+    let entries = entries_of(c, rec.task_id)?;
+    Ok(Some((org::context_file(&entries), org::worker_context_index(&state, &t.key, &entries))))
+}
+
 /// The organization brief of a specialist's task context, if `task` is work
 /// in an organization.
 pub(crate) fn brief_for(c: &Connection, task: &TaskRecord) -> Result<Option<org::OrgBrief>, StorageError> {
@@ -215,6 +257,39 @@ pub(crate) fn brief_for(c: &Connection, task: &TaskRecord) -> Result<Option<org:
     Ok(org::worker_brief(&state, &t.key, &entries, &t.current_instructions))
 }
 
+/// The command ledger's calls (ADR 0051) as recovery records: a call's state only
+/// from its recorded end; output redacted again, because it reaches a prompt.
+pub(super) fn recovery_calls(
+    records: Vec<switchyard_protocol::methods::CommandRecord>,
+    workspace: &str,
+) -> Vec<org::recovery::Call> {
+    use org::recovery::{Call, CallState, file_ops};
+    use switchyard_events::redact::redact_string;
+    records
+        .into_iter()
+        .map(|c| {
+            let state = CallState::of(&c.status, c.exit_code);
+            let stderr = c.stderr.as_deref().filter(|e| !e.trim().is_empty());
+            let output = match (state, stderr) {
+                (CallState::Failed, Some(e)) => Some(e.to_owned()),
+                _ => c.output.clone(),
+            }
+            .map(redact_string);
+            let files = if c.command.is_none() { file_ops(&c.tool, &c.input, workspace) } else { Vec::new() };
+            Call {
+                tool: c.tool,
+                command: c.command,
+                state,
+                exit_code: c.exit_code,
+                duration_ms: c.duration_ms,
+                output,
+                output_partial: c.output_truncated,
+                files,
+            }
+        })
+        .collect()
+}
+
 fn item_label(i: &CheckpointItem) -> String {
     match i {
         CheckpointItem::Plan => "plan".into(),
@@ -223,6 +298,7 @@ fn item_label(i: &CheckpointItem) -> String {
         CheckpointItem::Escalated { from, .. } => format!("escalation from {from}"),
         CheckpointItem::Answer { .. } => "your answer".into(),
         CheckpointItem::Rejected { .. } => "rejected directive".into(),
+        CheckpointItem::Unfinished { .. } => "unfinished turn".into(),
         CheckpointItem::Instruction { from, .. } => format!("instruction from {from}"),
         CheckpointItem::ChildrenFinished => "scope finished".into(),
     }
@@ -508,6 +584,9 @@ impl TaskService {
                 late: false,
                 instructions: Vec::new(),
                 current_instructions: Vec::new(),
+                refs: Vec::new(),
+                auto_accept: false,
+                sent_back: false,
                 summary: None,
                 created_by: started_by.clone(),
                 last_turn: None,
@@ -530,9 +609,11 @@ impl TaskService {
                 budget_revision: 0,
                 budget_warned: None,
                 question_from: None,
+                open_question: None,
                 final_summary: None,
                 sessions: BTreeMap::new(),
                 turn_after_seq: 0,
+                supervising_session: None,
                 dead_ends_reported: Vec::new(),
                 scope_agreed: false,
                 turns_since_progress: 0,
@@ -836,8 +917,24 @@ impl TaskService {
                 .collect();
             reports.files = write_briefing(&w.path, files).await;
         }
+        // ADR 0063: the shared context in full, so the prompt can index long entries.
+        let context = switchyard_events::redact::redact_str(&org::context_file(&entries)).into_owned();
+        reports.context_file = write_briefing(&w.path, vec![(context_file_name(), context)]).await;
+        let project_id = rec.project_id;
+        if let Ok(Some((text, n))) = self.storage.call(move |c| knowledge_for(c, project_id)).await
+            && write_briefing(&w.path, vec![(briefing_name(org::KNOWLEDGE_FILE), text)]).await
+        {
+            reports.knowledge = n;
+        }
+        let project_id = rec.project_id;
+        reports.review_required = self
+            .storage
+            .call(move |c| switchyard_storage::integrations::settings(c, project_id))
+            .await
+            .is_ok_and(|s| s.require_review);
         reports.team = self.team_status_section(&rec, &checkpoint.task).await;
         reports.usage = Some(usage);
+        reports.recovery = self.recovery(task_id, &checkpoint, &w.path).await;
         let prompt = org::render_supervisor(
             &state,
             &checkpoint,
@@ -851,36 +948,20 @@ impl TaskService {
             .provider
             .parse()
             .map_err(|_| invalid_state(format!("unknown provider {}", agent.provider)))?;
-        // Continue the supervisor's own conversation when it can be resumed.
-        let previous = state.sessions.get(&agent.key).copied();
-        let resumable = match previous {
-            Some(s) => self
-                .storage
-                .call(move |c| sessions::get(c, s))
-                .await
-                .ok()
-                .filter(|s| {
-                    s.state.is_terminal()
-                        && switchyard_agents::capabilities(s.provider).resume_session.is_supported()
-                })
-                .map(|s| s.id),
-            None => None,
-        };
-        let session = match resumable {
-            Some(id) => self.agents.resume(id, None).await?,
-            None => {
-                self.agents
-                    .start(
-                        provider,
-                        SessionAccess::Review,
-                        rec.workspace_id,
-                        Some(project),
-                        None,
-                        agent.model.clone(),
-                    )
-                    .await?
-            }
-        };
+        // ADR 0059: every supervision turn is a fresh session. The prompt is
+        // the whole current state, rebuilt by Core; resuming would resend
+        // every earlier, superseded prompt and tool output with each request.
+        let session = self
+            .agents
+            .start(
+                provider,
+                SessionAccess::Review,
+                rec.workspace_id,
+                Some(project),
+                None,
+                agent.model.clone(),
+            )
+            .await?;
         let session_id = session.id;
         let key = agent.key.clone();
         let recorded = commit_checked(&self.storage, &self.bus, move |tx| {
@@ -895,6 +976,7 @@ impl TaskService {
             state.sessions.insert(key.clone(), session_id);
             state.supervisor_sessions.insert(session_id, key.clone());
             state.turn_after_seq = switchyard_storage::events::last_seq(tx)?.unwrap_or(0);
+            state.supervising_session = Some(session_id);
             let value = serde_json::to_value(&state).map_err(corrupt)?;
             org_store::update(
                 tx,
@@ -1031,7 +1113,15 @@ impl TaskService {
             // Keep the directive's own shape; nothing else to normalize.
             let _: &mut Directive = d;
         }
-        Input::Supervised { agent: agent.into(), directive, selections, new_ids, now_ms: now }
+        // The block as sent, for a rejection's retry (ADR 0059: the next session is
+        // fresh). Agent text, so redacted like the journal.
+        let block = directive
+            .is_err()
+            .then(|| {
+                org::directive_block(text).map(|b| switchyard_events::redact::redact_str(b).into_owned())
+            })
+            .flatten();
+        Input::Supervised { agent: agent.into(), directive, block, selections, new_ids, now_ms: now }
     }
 
     /// Before the objective goes to delivery: if the project requires a review
@@ -1091,7 +1181,7 @@ impl TaskService {
         } else {
             Vec::new()
         };
-        Evidence { changed_files: changed, outside_scope: outside }
+        Evidence { changed_files: changed, outside_scope: outside, checks: None }
     }
 
     /// The last assistant message of a session (a member's final message), and
@@ -1122,6 +1212,92 @@ impl TaskService {
             }
         }
         last
+    }
+
+    /// What Core recorded of an `auto_accept` task's turn: its shell commands from
+    /// the command ledger within the assignment's time (a result only from a
+    /// recorded end), and whether its report claims every acceptance criterion met.
+    async fn turn_checks(&self, a: &store::AssignmentRecord, report: &Value) -> org::TurnChecks {
+        use org::recovery::CallState;
+        let mut checks = org::TurnChecks {
+            criteria_met: report["acceptance"]
+                .as_array()
+                .is_some_and(|l| !l.is_empty() && l.iter().all(|c| c["met"].as_bool() == Some(true))),
+            ..Default::default()
+        };
+        let (Some(sid), Some(from)) = (a.session_id, a.started_at_ms) else { return checks };
+        let until = a.ended_at_ms.unwrap_or(i64::MAX);
+        let Ok(events) = crate::agents::commands::tool_events(&self.bus, sid).await else {
+            // Unreadable: nothing counts as run, so the supervisor decides.
+            return checks;
+        };
+        let events: Vec<_> =
+            events.into_iter().filter(|e| e.occurred_at_ms >= from && e.occurred_at_ms <= until).collect();
+        for c in crate::agents::commands::project(&events, false, now_ms()) {
+            let Some(command) = c.command else {
+                if org::recovery::changes_files(&c.tool)
+                    && CallState::of(&c.status, c.exit_code) == CallState::Completed
+                {
+                    checks.changes += 1;
+                }
+                continue;
+            };
+            match CallState::of(&c.status, c.exit_code) {
+                CallState::Completed => checks.ran += 1,
+                CallState::Failed => {
+                    checks.ran += 1;
+                    checks.failed.push(command);
+                }
+                CallState::Unfinished => checks.unfinished += 1,
+                CallState::NotRun => {}
+            }
+        }
+        checks
+    }
+
+    /// The recovery section of `checkpoint`'s unfinished supervision turns (ADR 0059
+    /// addendum), rebuilt from Core's own journal: each turn's command ledger
+    /// (ADR 0051: a call's state only from its recorded end) and the messages the
+    /// supervisor wrote in it. Never stored. `None` when there are none, or when
+    /// the journal cannot be read (the prompt then says the turn ended).
+    async fn recovery(&self, task_id: Uuid, checkpoint: &Checkpoint, workspace: &str) -> Option<String> {
+        use org::recovery::UnfinishedTurn;
+        use switchyard_events::redact::redact_string;
+        let mut turns = Vec::new();
+        let mut earlier = 0;
+        for item in &checkpoint.items {
+            let CheckpointItem::Unfinished { session, why, earlier: e } = item else { continue };
+            earlier += *e as usize;
+            let sid = *session;
+            let provider = self
+                .storage
+                .call(move |c| switchyard_storage::sessions::get(c, sid))
+                .await
+                .ok()
+                .and_then(|r| r.provider.as_str().parse::<AgentProvider>().ok());
+            let no_exit_codes = provider
+                .is_some_and(|p| switchyard_agents::command_fields_not_exposed(p).contains(&"exit_code"));
+            let events = match crate::agents::commands::tool_events(&self.bus, sid).await {
+                Ok(e) => e,
+                Err(err) => {
+                    tracing::warn!(%task_id, session = %sid, ?err, "cannot read an unfinished supervision turn");
+                    return None;
+                }
+            };
+            // The session is gone: a call without a recorded end is unfinished.
+            let calls = recovery_calls(crate::agents::commands::project(&events, false, now_ms()), workspace);
+            let (text, text_cut) = match self.supervision_text(sid, 0, i64::MAX, None).await {
+                Ok((t, cut)) => (Some(redact_string(t)), cut),
+                Err(_) => (None, false),
+            };
+            turns.push(UnfinishedTurn { why: why.clone(), calls, text, text_cut, no_exit_codes });
+        }
+        if turns.is_empty() {
+            return None;
+        }
+        let section = org::recovery::render(&turns, earlier);
+        tracing::info!(%task_id, turns = turns.len(), earlier, bytes = section.len(), "recovery section for an unfinished supervision turn");
+        Some(section)
     }
 
     /// The member reports of `root`'s scope (ADR 0052), rebuilt from Core's
@@ -1480,7 +1656,13 @@ impl TaskService {
                     },
                     _ => WorkerOutcome::Failed { reason: outcome },
                 };
-                let evidence = self.evidence(&rec, &state, &t.key).await;
+                let mut evidence = self.evidence(&rec, &state, &t.key).await;
+                // The turn's own commands, file changes and claims: for a task its
+                // supervisor lets Core accept, and for implementation work that may
+                // only have described itself (ADR 0063, `org::plan_only`).
+                if status == "reported" && (t.auto_accept || t.work.role() == Some(Role::Implement)) {
+                    evidence.checks = Some(Box::new(self.turn_checks(&a, &report).await));
+                }
                 // The report state shows a report block that lacks detail (ADR 0052).
                 let report_incomplete = status == "reported"
                     && serde_json::from_value::<switchyard_tasks::Report>(report.clone())

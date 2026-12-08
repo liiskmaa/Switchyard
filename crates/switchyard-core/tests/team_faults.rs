@@ -93,6 +93,12 @@ enum Fault {
     /// closed" three times, while the fence was fine). The rejection must say
     /// the message was cut off, so the lead shortens it without the user.
     TooLong,
+    /// With auto mode on, a Codex specialist runs the tests from a
+    /// subdirectory of its workspace (the real stall of 2026-12-02: `npm test`
+    /// in server/ asked because of its `cwd`, expired unanswered after 15
+    /// minutes, and the lead escalated "tool calls that are never approved").
+    /// A command inside the workspace must not ask, wherever in it it runs.
+    SubdirCommand,
     /// Nothing goes wrong (the baseline).
     None,
 }
@@ -139,7 +145,7 @@ fn fault_step(fault: Fault) -> Value {
             json!({ "tool": "tool:Bash|{\"command\": \"echo hold\"}" })
         }
         // The slow exit is the scenario's `linger_ms`; the turn itself is good.
-        Fault::SlowExit => Value::Null,
+        Fault::SlowExit | Fault::SubdirCommand => Value::Null,
         Fault::None => Value::Null,
     }
 }
@@ -164,11 +170,17 @@ fn turns(good: Value, fault: Option<Value>, always: bool) -> Value {
 }
 
 fn objective(step: Step, fault: Fault) -> String {
-    let worker_fault =
-        |s: Step| (step == s && !matches!(fault, Fault::None | Fault::SlowExit)).then(|| fault_step(fault));
+    let quiet = matches!(fault, Fault::None | Fault::SlowExit | Fault::SubdirCommand);
+    let worker_fault = |s: Step| (step == s && !quiet).then(|| fault_step(fault));
     let always = fault == Fault::FailAlways;
     let out = fault == Fault::ProviderOut;
-    let mut coder = json!({ "implement": turns(implementation(), worker_fault(Step::Implement), always || out),
+    let subdir = fault == Fault::SubdirCommand;
+    let mut good = implementation();
+    if subdir {
+        good["tools"] = json!(["write:src/greet.txt", "cmd_in:src:npm test"]);
+        good.as_object_mut().unwrap().remove("tool");
+    }
+    let mut coder = json!({ "implement": turns(good, worker_fault(Step::Implement), always || out),
         "implement@Backup implementer": [implementation(), implementation()] });
     let mut reviewer = json!({ "review": turns(approval(), worker_fault(Step::Review), always || out),
         "review@Backup reviewer": [approval(), approval()] });
@@ -189,6 +201,9 @@ fn objective(step: Step, fault: Fault) -> String {
             { "key": "review", "title": "Review the greeting", "work": "review", "owner": "reviewer",
               "depends_on": ["code"], "description": format!("Review src/. {}", script(&reviewer)),
               "acceptance": ["The objective's criteria are met"] }] });
+    if subdir {
+        plan["agents"][0]["provider"] = json!("codex");
+    }
     if out {
         plan["backup"] = match step {
             Step::Implement => json!({ "key": "impl-2", "title": "Backup implementer", "kind": "specialist",
@@ -199,7 +214,7 @@ fn objective(step: Step, fault: Fault) -> String {
         };
     }
     let mut faults = serde_json::Map::new();
-    if let Some(n) = step.lead_turn().filter(|_| !matches!(fault, Fault::None | Fault::SlowExit)) {
+    if let Some(n) = step.lead_turn().filter(|_| !quiet) {
         let last = if always || fault == Fault::TooLong { n + 40 } else { n };
         for i in n..=last {
             faults.insert(i.to_string(), fault_step(fault));
@@ -348,6 +363,18 @@ async fn run_case(step: Step, fault: Fault) {
         }
     })
     .await;
+    if fault == Fault::SubdirCommand {
+        f.client
+            .call::<switchyard_protocol::methods::PoliciesSetAutoMode>(
+                switchyard_protocol::methods::PoliciesSetAutoModeParams {
+                    project_id: f.project_id,
+                    enabled: true,
+                    expected_revision: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
     let task = f
         .client
         .call::<TasksCreate>(TasksCreateParams {
@@ -502,9 +529,15 @@ async fn run_case(step: Step, fault: Fault) {
             break Err(format!("the user's action was refused ({}): {}", e, snapshot(&o)));
         }
     };
-    if matches!(fault, Fault::None | Fault::ProviderOut | Fault::Limit | Fault::TooLong) && interventions > 0
+    if matches!(
+        fault,
+        Fault::None | Fault::ProviderOut | Fault::Limit | Fault::TooLong | Fault::SubdirCommand
+    ) && interventions > 0
     {
         panic!("{step:?} / {fault:?}: the team needed the user: {waits:#?}");
+    }
+    if fault == Fault::SubdirCommand {
+        assert_eq!(permission_requests(&f).await, 0, "a command inside the workspace asked under auto mode");
     }
     if let Err(why) = verdict {
         panic!("{step:?} / {fault:?}: {why}\nwaits on the way: {waits:#?}");
@@ -572,6 +605,8 @@ cases! {
     plan_too_long: Plan / TooLong;
     assess_implementation_too_long: AssessImplementation / TooLong;
     assess_review_too_long: AssessReview / TooLong;
+
+    implement_runs_tests_in_a_subdirectory: Implement / SubdirCommand;
 }
 
 /// A team that stopped for the user continues from the user's message to the

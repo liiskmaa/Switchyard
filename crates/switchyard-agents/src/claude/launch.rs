@@ -108,6 +108,13 @@ pub const ENV_POLICY: EnvPolicy = EnvPolicy {
     deny: &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION*", "CLAUDE_CODE_MESSAGING*"],
 };
 
+/// The context size at which Claude compacts a session's conversation
+/// (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, ADR 0060). The CLI's default for its
+/// current models is about 380k tokens (seen in Switchyard's own transcripts:
+/// compactions at 357k–382k), so a long turn resent up to that much with
+/// every request. 200k is the window Claude Code long used for 200k models.
+pub const AUTO_COMPACT_WINDOW: &str = "200000";
+
 pub fn build_env(
     parent: impl IntoIterator<Item = (OsString, OsString)>,
     executable: &Path,
@@ -116,6 +123,7 @@ pub fn build_env(
     if let Some(dir) = executable.parent() {
         prepend_path(&mut env, dir);
     }
+    env.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), AUTO_COMPACT_WINDOW.into()));
     env
 }
 
@@ -179,11 +187,14 @@ mod tests {
             ("CLAUDE_CODE_SESSION_ID", "x"),
             ("GITHUB_TOKEN", "secret"),
             ("ANTHROPIC_API_KEY", "k"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "900000"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
         let env = build_env(parent, Path::new("/opt/claude/bin/claude"));
         let names: Vec<_> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
-        assert_eq!(names, ["ANTHROPIC_API_KEY", "HOME", "PATH"]);
+        assert_eq!(names, ["ANTHROPIC_API_KEY", "HOME", "PATH", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"]);
         assert_eq!(env[2].1, OsString::from("/opt/claude/bin:/usr/bin"));
+        // ADR 0060: Core's compaction window, never the parent's.
+        assert_eq!(env[3].1, OsString::from(AUTO_COMPACT_WINDOW));
     }
 }

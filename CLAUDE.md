@@ -128,6 +128,29 @@ Rust process, **Switchyard Core**. The Tauri desktop app is only a client.
   (`switchyard_policy::validation_action`, `RequestScope.investigation`, triage included; file changes and polling are
   instructions only). Never let a paused team's session receive a message or run a permission-gated tool; never call a
   team paused while a halted process runs; never count a missing figure as 0.
+- Token diagnostics (ADR 0061): `diagnostic.request` (per model request; `switchyard_agents::RequestRecord`, Claude
+  `wire.rs` `RequestDiag`, Codex `thread/tokenUsage/updated`), `diagnostic.compaction`, `output_bytes`/`output_lines`
+  on tool results (measured before truncation), `target` (`switchyard_agents::target_fingerprint`, single file only)
+  and Claude's `request_id` on `agent.tool_started`; journaled by `AgentService::record_diagnostic` (never marks the
+  session active). Diagnostics only: never feed them into usage attribution, budgets or decisions; record only what
+  the provider reports (absent, never 0); never store content or fingerprint command arguments.
+- Member turns and supervision cost (ADR 0062): a team member (`org:` step) never resumes a session; its context v12
+  `previous_turns` is Core's bounded record of its earlier turns on the task (`organization::recovery`,
+  `Audience::Member`, `assign.rs::previous_turns`). Directive `refs` (`parse_ref`, `OrgTask.refs`) become the context's
+  `references` (Core reads the workspace, redacted, 24 KiB); `auto_accept` tasks are accepted by Core only from a clean
+  report (`organization::auto_accepts`, `TurnChecks` from the ledger). A proposed intervention awaiting the user counts as
+  an open question for the watchdog. Never accept an `auto_accept` report on a claim alone, never resume a member's
+  session, never drop the recovery guidance when cutting.
+- Prompt economy (ADR 0063): the fixed benchmark (`tests/benchmark.rs`, `scripts/bench-compare.mjs`,
+  `docs/architecture/benchmark.md`); prompts put fixed text first (`# This task` / `# This turn` start the state,
+  `switchyard_agents::event::PROMPT_STATE_HEADINGS`, context v13); `.switchyard/context.md` (`org::context_file`,
+  long entries indexed) and `.switchyard/knowledge.md` (`org::knowledge_file`, earlier ended teams of the project);
+  resumed sessions rotate at `ROTATE_CONTEXT_TOKENS`; `org::plan_only` sends a first implementation turn with no change
+  and no command back once (`OrgTask.sent_back`, not a loop-guard turn). Keep the fixed text byte-identical across
+  turns; never count a missing context figure as large or small; judge savings with the benchmark, not across tasks.
+  A context status a supervisor may not give (a non-decision "decided", anything "verified") is lowered to "claim"
+  (`directive::downgrade_statuses`), never raised and never the cause of a rejection; a required review is named in the
+  lead's prompt before it plans (`Reports.review_required`); named code must be read before it is edited.
 - Task supervisor (ADR 0041): `crates/switchyard-tasks/src/supervisor.rs` (pure prompt + reply parser),
   `crates/switchyard-core/src/tasks/supervisor.rs`, `migrations/0013_task_supervisor.sql`, the pure
   `workflow::Input::Directed`, `apps/desktop/src/features/workflows/SupervisorBox.tsx`.
@@ -169,6 +192,8 @@ SWITCHYARD_REAL_CLAUDE=1 cargo test -p switchyard-core --test real_claude -- --i
 SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_codex -- --ignored     # real CLI, uses model quota
 SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_tasks -- --ignored
 SWITCHYARD_REAL_CLAUDE=1 SWITCHYARD_REAL_CODEX=1 cargo test -p switchyard-core --test real_integration -- --ignored
+SWITCHYARD_REAL_CLAUDE=1 cargo test -p switchyard-core --test benchmark -- --ignored --nocapture --test-threads=1
+node scripts/bench-compare.mjs                          # the fixed benchmark's results (docs/architecture/benchmark.md)
 ```
 
 Rust is pinned to 1.99.1 (`rust-toolchain.toml`), edition 2024. Clippy warns on `unwrap`/`expect`
@@ -245,6 +270,8 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
     versions are refused unless `allow_untested_codex`. Never answer with `acceptForSession` or a policy amendment; never fall back to a new thread
     when `thread/resume` fails.
   - Token deltas go to `LiveHub` only, never the journal.
+  - Claude sessions get `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from Core (`claude::AUTO_COMPACT_WINDOW`, ADR 0060);
+    never forward a parent's value.
   - Approvals are settled through `approvals::decide` (SQL-guarded `pending → final`), committed
     before delivery; every non-operator path denies.
 - **Policies.**
@@ -347,7 +374,7 @@ When running Core or the app manually, set `SWITCHYARD_DATA_DIR` (and, if that p
     `organization.*` events, subtasks (proposal path, decided by `organization:<key>`), closed subtasks
     and context in one transaction before anything starts. Never act on a directive Core has not
     validated against the organization and its limits.
-  - Supervisors run their own read-only sessions (not assignments); specialists use ordinary M6
+  - Supervisors run their own read-only sessions (not assignments), a fresh one every turn: the prompt is the whole state, so never resume a supervision session (ADR 0059); a turn that ends without an accepted directive is continued through `CheckpointItem::Unfinished` and Core's journal record of it (`organization::recovery`, bounded, never rerun, the supervisor's text unverified); specialists use ordinary M6
     assignments (`origin: workflow`, step key `org:<task>#n`). One session at a time per organization.
   - Evidence for supervisors comes from Git and Core's records (`evidence`), never from reports alone.
     Only Core and the user write `verified` context.

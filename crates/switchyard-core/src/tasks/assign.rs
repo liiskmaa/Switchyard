@@ -331,8 +331,10 @@ impl TaskService {
         &self,
         assignment_id: Uuid,
     ) -> Result<TaskAssignmentResult, ProtocolError> {
-        type Prepared = (AssignmentRecord, TaskRecord, TaskContext, Vec<Uuid>, Option<Uuid>, Option<String>);
-        let (a, t, mut ctx, note_ids, reuse, objective): Prepared = self
+        /// The objective file, and the shared context file with the brief's index lines.
+        type Briefing = (Option<String>, Option<(String, Vec<String>)>, Option<String>);
+        type Prepared = (AssignmentRecord, TaskRecord, TaskContext, Vec<Uuid>, Option<Uuid>, Briefing);
+        let (a, t, mut ctx, note_ids, reuse, (objective, shared, knowledge)): Prepared = self
             .storage
             .call(move |c| -> Result<Result<Prepared, ProtocolError>, StorageError> {
                 let a = match store::get_assignment(c, assignment_id) {
@@ -359,11 +361,15 @@ impl TaskService {
                 let (ctx, notes) = build_context(c, &t, &spec)?;
                 // Continue the conversation of this task's previous session for
                 // the same role, provider and workspace, when it can be resumed.
+                // A team member starts fresh every turn instead (context v12): its
+                // earlier turns come from Core's record (`previous_turns`), not a
+                // conversation that grows with every turn.
                 let reuse = store::assignments_for_task(c, t.id)?
                     .into_iter()
                     .rev()
                     .filter(|p| {
                         p.id != a.id
+                            && !is_team_step(a.step_key.as_deref())
                             && p.role == a.role
                             && p.provider == a.provider
                             && p.model == a.model
@@ -378,11 +384,28 @@ impl TaskService {
                             && switchyard_agents::capabilities(s.provider).resume_session.is_supported()
                     })
                     .map(|s| s.id);
-                let objective = match ctx.organization {
-                    Some(_) => super::organization::objective_for(c, &t)?,
-                    None => None,
+                // ADR 0063: a session whose last turn already read a large context
+                // is not resumed: the next turn would start with that history and
+                // soon pay for its compaction. A fresh session gets Core's record
+                // of the earlier turns instead, as a team member does.
+                let (reuse, ctx) = match reuse {
+                    Some(s) if last_context_tokens(c, s)?.is_some_and(|n| n >= ROTATE_CONTEXT_TOKENS) => {
+                        tracing::info!(session = %s, task = %t.id, "starting a fresh session: the last one's context is large");
+                        let mut ctx = ctx;
+                        ctx.previous_turns = earlier_turns(c, &t, &spec, &ctx.workspace_path, true)?;
+                        (None, ctx)
+                    }
+                    other => (other, ctx),
                 };
-                Ok(Ok((a, t, ctx, notes.iter().map(|m| m.id).collect(), reuse, objective)))
+                let (objective, shared, knowledge) = match ctx.organization {
+                    Some(_) => (
+                        super::organization::objective_for(c, &t)?,
+                        super::organization::context_for(c, &t)?,
+                        super::organization::knowledge_for(c, t.project_id)?.map(|(text, _)| text),
+                    ),
+                    None => (None, None, None),
+                };
+                Ok(Ok((a, t, ctx, notes.iter().map(|m| m.id).collect(), reuse, (objective, shared, knowledge))))
             })
             .await
             .map_err(errors::storage)??;
@@ -392,6 +415,22 @@ impl TaskService {
             && super::organization::write_objective(&ctx.workspace_path, content).await
         {
             brief.objective_file = Some(switchyard_tasks::organization::OBJECTIVE_FILE.to_owned());
+        }
+        // ADR 0063: the shared context in full; the brief keeps index lines for long entries.
+        if let (Some((content, index)), Some(brief)) = (shared, ctx.organization.as_mut()) {
+            let content = switchyard_events::redact::redact_str(&content).into_owned();
+            let name = super::organization::context_file_name();
+            if super::organization::write_briefing(&ctx.workspace_path, vec![(name, content)]).await {
+                brief.context_file = Some(switchyard_tasks::organization::CONTEXT_FILE.to_owned());
+                brief.shared_context = index;
+            }
+        }
+        // ADR 0063: what earlier teams in the project decided and found.
+        if let (Some(text), Some(brief)) = (knowledge, ctx.organization.as_mut()) {
+            let name = super::organization::briefing_name(switchyard_tasks::organization::KNOWLEDGE_FILE);
+            if super::organization::write_briefing(&ctx.workspace_path, vec![(name, text)]).await {
+                brief.knowledge_file = Some(switchyard_tasks::organization::KNOWLEDGE_FILE.to_owned());
+            }
         }
         let provider = parse_provider(&a.provider)?;
         let access = access_for(a.role);
@@ -796,6 +835,8 @@ pub(super) fn build_context(
         reasoning,
         subtask: subtask_of(c, t.id, spec.step_key.as_deref())?,
         investigation,
+        previous_turns: previous_turns(c, t, spec, &ws_path)?,
+        references: None,
         test_results: if matches!(spec.role, Role::Review | Role::Investigate | Role::Implement)
             && spec.origin == "workflow"
         {
@@ -804,7 +845,198 @@ pub(super) fn build_context(
             None
         },
     };
+    let mut ctx = ctx;
+    ctx.references = ctx.organization.as_ref().and_then(|o| references(&ws_path, &o.refs));
     Ok((ctx, notes))
+}
+
+/// The text of the code a supervisor named (`refs`, context v12), read from the
+/// workspace now, redacted, at most [`switchyard_tasks::context::MAX_REFERENCES_BYTES`]
+/// in all; a missing file or range is said, never skipped silently.
+fn references(workspace: &str, refs: &[String]) -> Option<String> {
+    use switchyard_tasks::context::MAX_REFERENCES_BYTES;
+    use switchyard_tasks::organization::parse_ref;
+    /// Lines of a whole file named without a range.
+    const WHOLE_FILE_LINES: usize = 200;
+    if refs.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for r in refs {
+        let Some((path, range)) = parse_ref(r) else { continue };
+        let Ok(text) = std::fs::read_to_string(std::path::Path::new(workspace).join(path)) else {
+            out.push_str(&format!("### {r}\n(not found in the workspace)\n"));
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let (from, to) = match range {
+            Some((a, b)) => (a as usize, (b as usize).min(lines.len())),
+            None => (1, lines.len().min(WHOLE_FILE_LINES)),
+        };
+        if from > lines.len() {
+            out.push_str(&format!("### {r}\n(the file has only {} lines)\n", lines.len()));
+            continue;
+        }
+        let mut block = format!("### {path}:{from}-{to}\n```\n");
+        for (i, l) in lines[from - 1..to].iter().enumerate() {
+            block.push_str(&format!("{:>5} {l}\n", from + i));
+        }
+        block.push_str("```\n");
+        if range.is_none() && lines.len() > to {
+            block.push_str(&format!("(the first {to} of {} lines)\n", lines.len()));
+        }
+        if out.len() + block.len() > MAX_REFERENCES_BYTES {
+            out.push_str(&format!("### {r}\n(left out: the named code exceeds Switchyard's bound)\n"));
+            continue;
+        }
+        out.push_str(&block);
+    }
+    (!out.is_empty()).then(|| switchyard_events::redact::redact_string(out))
+}
+
+/// Whether an assignment is a team member's turn (ADR 0035 step keys `org:…`).
+fn is_team_step(step_key: Option<&str>) -> bool {
+    step_key.is_some_and(|k| k.starts_with("org:"))
+}
+
+/// A team member's earlier turns on this task, rebuilt from Core's journal for
+/// its fresh session (context v12): each earlier assignment's own calls (the
+/// command ledger within that assignment's time) and messages, whatever its
+/// outcome; the newest [`MAX_UNFINISHED`](switchyard_tasks::organization::recovery::MAX_UNFINISHED)
+/// in detail, bounded together. `None` for other work and a first turn.
+fn previous_turns(
+    c: &Connection,
+    t: &TaskRecord,
+    spec: &ContextSpec,
+    workspace: &str,
+) -> Result<Option<String>, StorageError> {
+    if !is_team_step(spec.step_key.as_deref()) {
+        return Ok(None);
+    }
+    earlier_turns(c, t, spec, workspace, false)
+}
+
+/// A session whose last turn read at least this many tokens in one request is
+/// not resumed (ADR 0063): half of the compaction window Core gives Claude
+/// (`claude::AUTO_COMPACT_WINDOW`, ADR 0060), so the fresh session starts well
+/// before a compaction would cost about the history's size again.
+pub(super) const ROTATE_CONTEXT_TOKENS: u64 = 100_000;
+
+/// The largest context one request of `session`'s last turn read, as the
+/// provider reported it; `None` when it did not (then the session is resumed
+/// as before: a missing figure is never taken as small or large).
+fn last_context_tokens(c: &Connection, session: Uuid) -> Result<Option<u64>, StorageError> {
+    use switchyard_events::EventFilter;
+    let mut last = None;
+    let mut after = 0;
+    loop {
+        let page = events::read(
+            c,
+            &EventFilter {
+                after_seq: Some(after),
+                session_id: Some(session),
+                event_types: vec!["agent.turn_completed".into()],
+                limit: 1000,
+                ..Default::default()
+            },
+        )?;
+        let full = page.len() == 1000;
+        after = page.last().map_or(after, |e| e.seq);
+        if let Some(e) = page.last() {
+            last = Some(e.payload["requests"]["max_context_tokens"].as_u64());
+        }
+        if !full {
+            break;
+        }
+    }
+    Ok(last.flatten())
+}
+
+/// The record of the earlier turns of `spec`'s role on this task: of team
+/// steps only, or (`any_step`, a rotated session) of every assignment.
+fn earlier_turns(
+    c: &Connection,
+    t: &TaskRecord,
+    spec: &ContextSpec,
+    workspace: &str,
+    any_step: bool,
+) -> Result<Option<String>, StorageError> {
+    use switchyard_events::EventFilter;
+    use switchyard_events::redact::redact_string;
+    use switchyard_tasks::organization::recovery::{self, Audience, UnfinishedTurn};
+    let earlier: Vec<AssignmentRecord> = store::assignments_for_task(c, t.id)?
+        .into_iter()
+        .filter(|a| {
+            a.id != spec.assignment_id
+                && a.role == spec.role
+                && (any_step || is_team_step(a.step_key.as_deref()))
+                && a.session_id.is_some()
+                && a.started_at_ms.is_some()
+        })
+        .collect();
+    if earlier.is_empty() {
+        return Ok(None);
+    }
+    let dropped = earlier.len().saturating_sub(recovery::MAX_UNFINISHED);
+    let mut turns = Vec::new();
+    for a in &earlier[dropped..] {
+        let (Some(sid), Some(from)) = (a.session_id, a.started_at_ms) else { continue };
+        let until = a.ended_at_ms.unwrap_or(i64::MAX);
+        // A session may have served several turns (before v12): only this one's events.
+        let mut all = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = events::read(
+                c,
+                &EventFilter {
+                    after_seq: Some(after),
+                    session_id: Some(sid),
+                    event_types: vec![
+                        "agent.tool_started".into(),
+                        "agent.tool_completed".into(),
+                        "agent.tool_failed".into(),
+                        "agent.message".into(),
+                    ],
+                    limit: 1000,
+                    ..Default::default()
+                },
+            )?;
+            let full = page.len() == 1000;
+            after = page.last().map_or(after, |e| e.seq);
+            all.extend(page.into_iter().filter(|e| e.occurred_at_ms >= from && e.occurred_at_ms <= until));
+            if !full {
+                break;
+            }
+        }
+        let (messages, tools): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|e| e.event_type == "agent.message");
+        let mut text = String::new();
+        let mut text_cut = false;
+        for e in &messages {
+            if let Ok(DomainEvent::AgentMessage { text: t, truncated, .. }) = e.decode() {
+                text_cut |= truncated;
+                text.push_str(&t);
+                text.push_str("\n\n");
+            }
+        }
+        let no_exit_codes = a
+            .provider
+            .parse::<AgentProvider>()
+            .is_ok_and(|p| switchyard_agents::command_fields_not_exposed(p).contains(&"exit_code"));
+        // The outcome names the status already ("reported: implementation", "paused by the user").
+        let why = a.outcome.clone().filter(|o| !o.trim().is_empty()).unwrap_or_else(|| a.status.to_string());
+        turns.push(UnfinishedTurn {
+            why,
+            calls: super::organization::recovery_calls(
+                crate::agents::commands::project(&tools, false, now_ms()),
+                workspace,
+            ),
+            text: (!text.trim().is_empty()).then(|| redact_string(text)),
+            text_cut,
+            no_exit_codes,
+        });
+    }
+    Ok(Some(recovery::render_for(&turns, dropped, Audience::Member)))
 }
 
 /// Most files listed from an investigation.

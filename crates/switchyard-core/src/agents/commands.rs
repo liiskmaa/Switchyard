@@ -31,6 +31,7 @@ pub(crate) fn project(events: &[EventEnvelope], live: bool, now_ms: i64) -> Vec<
                 input_truncated,
                 command,
                 cwd,
+                ..
             } => {
                 open.insert(tool_use_id.clone(), calls.len());
                 calls.push(CommandRecord {
@@ -197,6 +198,8 @@ mod tests {
             input_truncated: false,
             command: Some(cmd.into()),
             cwd: Some("/w".into()),
+            request_id: None,
+            target: None,
         }
     }
 

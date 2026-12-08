@@ -52,6 +52,7 @@ pub fn classify(request: &PermissionRequest) -> Operation {
         category,
         paths,
         command: None,
+        cwd: None,
         background: false,
         unexpected_fields: Vec::new(),
         problem: None,

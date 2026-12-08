@@ -184,6 +184,10 @@ export function describeEvent(event: EventEnvelope): string {
         : "Auto mode turned off: file changes and commands ask again";
     case "agent.interrupted":
       return "Interrupt acknowledged";
+    case "diagnostic.request":
+      return `Model request ${String(p["index"] ?? "?")}${typeof p["input_tokens"] === "number" ? ` · ${String(p["input_tokens"])} tokens of context` : ""}`;
+    case "diagnostic.compaction":
+      return `Conversation compacted${typeof p["pre_tokens"] === "number" ? ` from ${String(p["pre_tokens"])} tokens` : ""}${typeof p["post_tokens"] === "number" ? ` to ${String(p["post_tokens"])}` : ""}`;
     case "agent.session_resumed":
       return `Session resumed (#${String(p["resume_count"] ?? "?")})`;
     case "agent.warning":

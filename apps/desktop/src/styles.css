@@ -403,7 +403,7 @@ button { font: inherit; color: inherit; }
 .ledger-detail { padding: 4px 0 8px 24px; }
 .ledger-stderr { border-left: 2px solid var(--warn); }
 .redacted { padding: 0 3px; border-radius: var(--radius-sm); background: var(--warn-soft); color: var(--muted); font-style: italic; }
-.supervisor-thread { list-style: none; margin: 12px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.supervisor-thread { list-style: none; margin: 12px 0; padding: 0 4px 0 0; display: flex; flex-direction: column; gap: 10px; max-height: min(480px, 55vh); overflow-y: auto; overscroll-behavior: contain; }
 .supervisor-message { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--border); max-width: 92%; }
 .supervisor-message.from-operator { align-self: flex-end; background: var(--panel-raised); }
 .supervisor-message.from-supervisor { align-self: flex-start; }
@@ -998,3 +998,24 @@ details.advanced > summary { cursor: pointer; color: var(--muted); font-size: 13
 .mission-event-text { flex: 1; min-width: 0; }
 .mission-event.problem .mission-event-text { color: var(--text-strong); }
 .mission .btn:focus-visible, .mission .link:focus-visible, .mission-tab:focus-visible, .mission-member:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+/* Live context per model request (Tasks header): validated dark categorical slots. */
+.live-requests { --series-0: #338ced; --series-1: #e76624; --series-2: #00a888; --series-3: #d28e05;
+  --series-4: #e24d8b; --series-5: #0aac23; display: flex; align-items: flex-end; gap: 12px; margin-right: 8px; }
+.live-requests-plot { position: relative; line-height: 0; flex-shrink: 0; }
+.live-requests-base { stroke: var(--border-strong); stroke-width: 1; }
+.live-bar.series-0, .live-swatch.series-0 { fill: var(--series-0); background: var(--series-0); }
+.live-bar.series-1, .live-swatch.series-1 { fill: var(--series-1); background: var(--series-1); }
+.live-bar.series-2, .live-swatch.series-2 { fill: var(--series-2); background: var(--series-2); }
+.live-bar.series-3, .live-swatch.series-3 { fill: var(--series-3); background: var(--series-3); }
+.live-bar.series-4, .live-swatch.series-4 { fill: var(--series-4); background: var(--series-4); }
+.live-bar.series-5, .live-swatch.series-5 { fill: var(--series-5); background: var(--series-5); }
+.live-bar.series-other, .live-swatch.series-other { fill: var(--muted); background: var(--muted); }
+.live-bar-unknown { fill: var(--faint); }
+.live-requests-tip { position: absolute; bottom: calc(100% + 6px); transform: translateX(-50%); white-space: nowrap;
+  padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel-raised);
+  color: var(--text); font-size: 11px; line-height: 1.4; pointer-events: none; z-index: 5; }
+.live-requests-meta { display: flex; flex-direction: column; gap: 2px; font-size: 11px; line-height: 1.3; width: 230px; flex-shrink: 0; }
+.live-requests-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--text); }
+.live-requests-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.live-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }

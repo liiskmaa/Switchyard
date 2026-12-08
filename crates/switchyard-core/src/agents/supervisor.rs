@@ -102,7 +102,16 @@ impl AgentService {
                 )
                 .await;
             }
-            AgentEvent::ToolStarted { tool_use_id, tool_name, input, input_truncated, command, cwd } => {
+            AgentEvent::ToolStarted {
+                tool_use_id,
+                tool_name,
+                input,
+                input_truncated,
+                command,
+                cwd,
+                request_id,
+                target,
+            } => {
                 let event = DomainEvent::AgentToolStarted {
                     tool_use_id: tool_use_id.clone(),
                     tool_name,
@@ -110,6 +119,8 @@ impl AgentService {
                     input_truncated,
                     command,
                     cwd,
+                    request_id,
+                    target,
                 };
                 match draft(event, ctx) {
                     Ok(d) => {
@@ -128,6 +139,7 @@ impl AgentService {
                 exit_code,
                 run_ms,
                 stderr,
+                size,
             } => {
                 let started = t.tool_events.remove(&tool_use_id);
                 let causation = started.map(|(id, _)| id);
@@ -137,6 +149,8 @@ impl AgentService {
                         .map(|(_, at)| u64::try_from(switchyard_events::now_ms() - at).unwrap_or(0)),
                     run_ms,
                     stderr,
+                    output_bytes: size.map(|s| s.bytes),
+                    output_lines: size.map(|s| s.lines),
                 };
                 let event = match outcome {
                     ToolOutcome::Succeeded => DomainEvent::AgentToolCompleted {
@@ -204,6 +218,29 @@ impl AgentService {
                     self.transition(session_id, next, SessionChanges::default(), vec![event]).await
                 {
                     tracing::error!(%session_id, ?err, "cannot record turn completion");
+                }
+            }
+            AgentEvent::RequestCompleted(r) => {
+                let event = DomainEvent::DiagnosticRequest {
+                    index: r.index,
+                    request_id: r.request_id,
+                    input_tokens: r.input_tokens,
+                    cached_input_tokens: r.cached_input_tokens,
+                    cache_write_tokens: r.cache_write_tokens,
+                    output_tokens: r.output_tokens,
+                    reasoning_tokens: r.reasoning_tokens,
+                    duration_ms: r.duration_ms,
+                    sidechain: r.sidechain,
+                };
+                if let Err(err) = self.record_diagnostic(ctx, vec![event]).await {
+                    tracing::warn!(%session_id, ?err, "cannot journal a request record");
+                }
+            }
+            AgentEvent::Compacted { trigger, pre_tokens, post_tokens, duration_ms } => {
+                let event =
+                    DomainEvent::DiagnosticCompaction { trigger, pre_tokens, post_tokens, duration_ms };
+                if let Err(err) = self.record_diagnostic(ctx, vec![event]).await {
+                    tracing::warn!(%session_id, ?err, "cannot journal a compaction");
                 }
             }
             AgentEvent::InterruptAcknowledged => {

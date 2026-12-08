@@ -110,7 +110,27 @@ Allowed types per role:
 
 Limits: 6 KiB of JSON, a 2000-character summary, 50 findings, 10 proposed subtasks, 20 test commands. Unknown fields
 are kept in `unexpected_fields` and ignored. Context v5 adds `organization.objective_file` (see organizations.md); v6 adds `project_instructions`, the project's instruction files present in the workspace, with what each role does with them. v7 (ADR 0052) lets every report kind but triage add `evidence` per finding, `tests_run` (`{command, outcome: passed\|failed\|error\|skipped, note?}`), `open_questions` and `blockers` (20 each); a team's supervisor receives them, with the claimed tests checked against Core's command ledger. v8 (ADR 0052 addendum) gives each role a complete example block and states that only the block is the structured report; text outside it reaches a supervisor only as a labelled unstructured claim. Journaled agent text is capped at 64 KiB per message (8 KiB until 2026-12-01), so
-the context asks for a short final message, and a report lost to truncation is recorded as such.
+the context asks for a short final message, and a report lost to truncation is recorded as such. v11 adds one reading note for every role and provider (`context::READING_NOTE`): search first and read the parts needed with line ranges, whole files when small, coupled or needed for structure; no several large files in one command, small `rg -C`, diffs instead of reprinting, no re-reading unchanged files still in context; never less understanding before a change. It replaces the investigation's own sentence about large files. To validate it in the next ordinary run (from the Codex rollouts and Claude transcripts, against the 50 Codex sessions measured before it), check four things: command outputs near the ~41k-character cap and outputs printing several files become rarer; fewer overlapping reads of the same file; member input tokens per turn fall for comparable work; and missed-context findings, failed tasks and corrective turns do not rise.
+
+v12 (ADR 0062, 2026-12-08): a team member (`org:` step) starts every turn in a fresh session, never a resumed one.
+- `previous_turns` is Core's record of its earlier turns on the task: commands with their results, files, and its own
+  text marked unverified. It is rendered as its own section, at most 6 KiB.
+- `references` is the text of the code its supervisor named in the directive's `refs`. Core reads it from the
+  workspace, redacted, at most 24 KiB.
+- Both are kept out of the JSON block.
+- Workflows and the operator's own assignments still resume their session.
+
+A finding's `severity` is optional (2026-12-08): one without it, or sent as `unspecified`, is stored and shown as
+`unspecified` (migration 0015 widens the `findings` table's CHECK), never as an invented rating. Its one-line statement,
+`title`, is required; a finding that gives it as `"finding"` instead is read as its title, and one without a statement
+is refused naming the finding (`finding 2 has no "title"`). An unknown severity is refused naming the values.
+
+v13 (ADR 0063): the fixed text (report format, reading and waiting notes, project instructions) comes first and
+`# This task` starts the task's state, so consecutive fresh sessions share a cacheable prefix.
+`organization.context_file` names `.switchyard/context.md`, the shared context in full; long entries of
+`shared_context` are then index lines pointing to it. `organization.knowledge_file` names `.switchyard/knowledge.md`,
+what earlier teams in the project decided and found. A resumed session whose last turn read 100k tokens or more in
+one request is not resumed: the new one gets `previous_turns` instead.
 
 ## Guarantees
 

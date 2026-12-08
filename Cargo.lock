@@ -3299,6 +3299,7 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
+ "sha2",
  "switchyard-events",
  "switchyard-policy",
  "tempfile",

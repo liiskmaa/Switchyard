@@ -63,9 +63,17 @@ fn classify_command(request: &PermissionRequest) -> Operation {
         return unclassified(OperationCategory::Shell, "the command contains a NUL byte");
     }
     let mut unexpected_fields = unexpected(input);
+    // A command that runs somewhere other than the workspace root carries its
+    // directory; Core establishes where it lies like a target path, so a
+    // package directory inside the workspace is treated like the root and
+    // anything else is never automatic. A directory that cannot be read is an
+    // unknown field (always asks).
+    let mut cwd = None;
     if input.get("cwd_is_session_cwd").and_then(Value::as_bool) != Some(true) {
-        // The command would run somewhere other than the workspace root.
-        unexpected_fields.push("cwd".into());
+        match str_field(input, "cwd").filter(|c| !c.is_empty() && !c.contains('\0')) {
+            Some(dir) => cwd = Some(dir.to_owned()),
+            None => unexpected_fields.push("cwd".into()),
+        }
     }
     unexpected_fields.sort();
     Operation {
@@ -74,6 +82,7 @@ fn classify_command(request: &PermissionRequest) -> Operation {
         category: OperationCategory::Shell,
         paths: Vec::new(),
         command: Some(crate::event::truncate(command, MAX_COMMAND_BYTES).0),
+        cwd,
         background: false,
         unexpected_fields,
         problem: None,
@@ -130,6 +139,7 @@ fn classify_patch(request: &PermissionRequest) -> Operation {
         category: category.unwrap_or(OperationCategory::FileEdit),
         paths,
         command: None,
+        cwd: None,
         background: false,
         unexpected_fields,
         problem: None,
@@ -171,9 +181,19 @@ mod tests {
     }
 
     #[test]
-    fn command_in_another_directory_is_never_automatic() {
-        let op = classify(&req("shell", command(json!({"cwd": "/elsewhere", "cwd_is_session_cwd": false}))));
-        assert_eq!(op.unexpected_fields, vec!["cwd"]);
+    fn command_in_another_directory_carries_it_for_the_path_check() {
+        let op = classify(&req("shell", command(json!({"cwd": "/ws/server", "cwd_is_session_cwd": false}))));
+        assert_eq!(op.cwd.as_deref(), Some("/ws/server"));
+        assert!(op.unexpected_fields.is_empty() && op.problem.is_none());
+        assert_eq!(
+            classify(&req("shell", command(json!({})))).cwd,
+            None,
+            "the session's own cwd is the root"
+        );
+        for bad in [json!(null), json!(""), json!(42)] {
+            let op = classify(&req("shell", command(json!({"cwd": bad, "cwd_is_session_cwd": false}))));
+            assert_eq!((op.cwd, op.unexpected_fields), (None, vec!["cwd".to_owned()]));
+        }
         let op = classify(&req("shell", command(json!({"unexpected_fields": ["additionalPermissions"]}))));
         assert_eq!(op.unexpected_fields, vec!["additionalPermissions"]);
     }

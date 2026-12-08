@@ -220,12 +220,16 @@ string_enum!(
 );
 
 string_enum!(
+    /// How serious a finding is, as its author rated it.
     Severity {
         Info => "info",
         Low => "low",
         Medium => "medium",
         High => "high",
         Critical => "critical",
+        /// The author gave no severity (a report's finding without one, or
+        /// sent as "unspecified"). Never replaced by an invented rating.
+        Unspecified => "unspecified",
     }
 );
 

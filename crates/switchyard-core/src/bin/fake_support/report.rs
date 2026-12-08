@@ -45,6 +45,10 @@ pub struct Step {
     /// only the fake Claude plays it.
     #[allow(dead_code)]
     pub crash: bool,
+    /// The context each request of the turn read (`{"context_tokens": N}`), as
+    /// the assistant messages' usage; only the fake Claude plays it.
+    #[allow(dead_code)]
+    pub context_tokens: Option<u64>,
 }
 
 /// The scenario of the task this process works on, kept across turns.
@@ -181,6 +185,7 @@ impl TaskScript {
         let fail = step.get("fail").and_then(Value::as_str).map(str::to_owned);
         let crash = step.get("crash").and_then(Value::as_bool).unwrap_or(false);
         let api_error = step.get("api_error").cloned();
-        Some(Step { tools, text, fail, api_error, crash })
+        let context_tokens = step.get("context_tokens").and_then(Value::as_u64);
+        Some(Step { tools, text, fail, api_error, crash, context_tokens })
     }
 }

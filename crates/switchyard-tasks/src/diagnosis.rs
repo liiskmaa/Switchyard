@@ -282,6 +282,9 @@ model errors wait for the user.
 
 const RULES: &str = "\
 ## Your answer
+The records above are Core's whole case file: answer from them in this one reply, without tools. Read a file only \
+when a decisive fact is missing from them, at most a few, and never run builds, tests or other commands: each tool \
+call costs another request with this whole prompt.
 Find the root cause from the records above, not from what agents claim about themselves. Quote the evidence \
 (an event, an error, a rejected answer and why). Then choose ONE remedy:
 - resume: the cause was passing or is gone now; running again should work. Switchyard may resume by itself once.
@@ -510,6 +513,7 @@ mod tests {
             "switchyard-diagnosis",
             "read-only",
             "Do not work around",
+            "answer from them in this one reply, without tools",
         ] {
             assert!(p.contains(want), "{want}");
         }

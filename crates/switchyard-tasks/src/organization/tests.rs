@@ -43,6 +43,9 @@ fn objective() -> OrgTask {
         late: false,
         instructions: vec![],
         current_instructions: vec![],
+        refs: vec![],
+        auto_accept: false,
+        sent_back: false,
         summary: None,
         created_by: "user".into(),
         last_turn: None,
@@ -68,9 +71,11 @@ fn empty() -> OrgState {
         budget_warned: None,
         supervisor_sessions: Default::default(),
         question_from: None,
+        open_question: None,
         final_summary: None,
         sessions: BTreeMap::new(),
         turn_after_seq: 0,
+        supervising_session: None,
         dead_ends_reported: vec![],
         scope_agreed: false,
         turns_since_progress: 0,
@@ -126,6 +131,7 @@ fn supervise(state: &OrgState, agent: &str, json: &str) -> Decision {
         &Input::Supervised {
             agent: agent.into(),
             directive: Ok(dir),
+            block: None,
             selections,
             new_ids: ids,
             now_ms: T0 + 1,
@@ -173,6 +179,7 @@ fn the_supervisor_reviews_verified_evidence_and_corrects_scope_drift() {
     let evidence = Evidence {
         changed_files: vec!["src/greet.txt".into(), "scratch.txt".into()],
         outside_scope: vec!["scratch.txt".into()],
+        checks: None,
     };
     let d = worked(&s, "greet", delivered("Added the greeting"), evidence);
     // The verified observation goes into the shared context and the checkpoint.
@@ -332,6 +339,7 @@ fn invalid_directives_are_retried_then_a_person_decides() {
             &Input::Supervised {
                 agent: LEAD.into(),
                 directive: Err("the turn ended without a switchyard-org block".into()),
+                block: None,
                 selections: BTreeMap::new(),
                 new_ids: BTreeMap::new(),
                 now_ms: T0,
@@ -453,8 +461,21 @@ fn escalations_reach_the_user_and_the_answer_returns_to_the_supervisor() {
     assert_eq!(d.state.question_from.as_deref(), Some(LEAD));
     assert!(decide(&d.state, &Input::Resume { now_ms: T0 }).is_err(), "an escalation needs an answer");
     let d = decide(&d.state, &Input::Answer { text: "Estonian and English".into(), now_ms: T0 }).unwrap();
-    let Action::Supervise { checkpoint } = d.action else { panic!() };
-    assert_eq!(checkpoint.items[0], CheckpointItem::Answer { text: "Estonian and English".into() });
+    let Action::Supervise { checkpoint } = &d.action else { panic!() };
+    // ADR 0059: the lead's next turn is a fresh session, so the answer carries its question.
+    assert_eq!(
+        checkpoint.items[0],
+        CheckpointItem::Answer {
+            text: "Estonian and English".into(),
+            question: Some("Which languages?".into())
+        }
+    );
+    assert_eq!(d.state.open_question, None, "answered once");
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[], &Default::default());
+    assert!(
+        prompt.contains("You asked the user: Which languages?\n  The user answered: Estonian and English"),
+        "{prompt}"
+    );
 }
 
 #[test]
@@ -495,7 +516,7 @@ fn prompts_carry_scope_evidence_and_status_labels() {
         &s,
         "greet",
         delivered("Added"),
-        Evidence { changed_files: vec!["x".into()], outside_scope: vec!["x".into()] },
+        Evidence { changed_files: vec!["x".into()], outside_scope: vec!["x".into()], checks: None },
     );
     let Action::Supervise { checkpoint } = &d.action else { panic!() };
     let entries: Vec<ContextEntry> = d
@@ -2353,4 +2374,594 @@ fn a_directive_cannot_change_the_budget() {
     assert_eq!(d.state.budget(), s.budget());
     assert_eq!(d.state.budget_revision, 0);
     assert!(!d.changes.iter().any(|c| matches!(c, Change::BudgetChanged { .. })));
+}
+
+// --- A rejected directive reaches the next (fresh) supervision turn -------------
+
+/// The real-run case (2026-12-07): a plan whose context entry is a finding marked `decided`.
+const PLAN_WITH_SUPERSEDED_FINDING: &str = r#"{"summary": "One implementer is enough",
+  "agents": [{"key": "impl", "title": "Implementation specialist", "kind": "specialist",
+    "responsibility": "Implement the greeting", "scope": ["src"], "capabilities": ["coding"]}],
+  "tasks": [{"key": "greet", "title": "Implement the greeting", "work": "implementation", "owner": "impl",
+    "acceptance": ["Greets in Estonian"]}],
+  "context": [{"kind": "finding", "text": "Clippy is clean on the whole workspace", "status": "superseded"}]}"#;
+
+/// What Core does with a supervisor's reply: parse it, and keep the block for a rejection.
+fn reply(state: &OrgState, text: &str) -> Decision {
+    let directive = parse_reply(text, false).map_err(|e| e.to_string());
+    let block = directive.is_err().then(|| directive_block(text).map(str::to_owned)).flatten();
+    decide(
+        state,
+        &Input::Supervised {
+            agent: LEAD.into(),
+            directive,
+            block,
+            selections: BTreeMap::new(),
+            new_ids: BTreeMap::new(),
+            now_ms: T0 + 1,
+        },
+    )
+    .unwrap()
+}
+
+fn org_block(json: &str) -> String {
+    format!("I reviewed the work.\n\n```switchyard-org\n{json}\n```\n")
+}
+
+#[test]
+fn a_rejected_directive_and_its_error_reach_the_next_fresh_turn_and_nothing_is_applied() {
+    let before = started();
+    let d = reply(&before, &org_block(PLAN_WITH_SUPERSEDED_FINDING));
+    // Rejected as a whole: nothing in it exists.
+    assert!(d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })));
+    assert!(d.created_tasks.is_empty() && d.state.task("greet").is_none() && d.state.agent("impl").is_none());
+    assert!(
+        d.context.iter().all(|c| c.source != format!("agent:{LEAD}")),
+        "no entry of the directive is recorded"
+    );
+    assert_eq!(d.state.tasks, before.tasks);
+    // The retry carries the error and the block, beside the checkpoint's own items.
+    let Action::Supervise { checkpoint } = &d.action else { panic!("{:?}", d.action) };
+    let rejected: Vec<&CheckpointItem> =
+        checkpoint.items.iter().filter(|i| matches!(i, CheckpointItem::Rejected { .. })).collect();
+    let [CheckpointItem::Rejected { error, directive: Some(block) }] = rejected.as_slice() else {
+        panic!("{:?}", checkpoint.items)
+    };
+    assert!(
+        error.contains("context entry 1 (kind \"finding\"): status \"superseded\" is not sent"),
+        "{error}"
+    );
+    assert!(error.contains("send the new one with \"supersedes\""), "what to send instead is named: {error}");
+    assert_eq!(block, PLAN_WITH_SUPERSEDED_FINDING.trim());
+    assert!(checkpoint.items.len() > 1, "the original reason for the turn is still there");
+    // The fresh session's prompt shows what was rejected, why, and that none of it applies.
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[], &Default::default());
+    assert!(prompt.contains("was REJECTED and nothing in it was applied"), "{prompt}");
+    assert!(prompt.contains(error.as_str()), "{prompt}");
+    assert!(
+        prompt.contains("Clippy is clean on the whole workspace") && prompt.contains("\"key\": \"greet\"")
+    );
+    assert!(prompt.contains("do not repeat the investigation, review or checks"));
+
+    // The corrected directive succeeds, creates its agent and task once, and the rejection is gone.
+    let corrected =
+        PLAN_WITH_SUPERSEDED_FINDING.replace("\"status\": \"superseded\"", "\"status\": \"claim\"");
+    // (With Core's provider choice for the new agent, as Core supplies it.)
+    let ok = supervise(&d.state, LEAD, &corrected);
+    assert!(!ok.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })));
+    assert_eq!(ok.created_tasks, vec!["greet"]);
+    assert_eq!(ok.state.agents.iter().filter(|a| a.key == "impl").count(), 1);
+    let finding: Vec<_> = ok.context.iter().filter(|c| c.text.contains("Clippy is clean")).collect();
+    assert_eq!(finding.len(), 1);
+    assert_eq!(finding[0].status, ContextStatus::Claim);
+    assert_eq!(ok.state.repairs, 0);
+    assert!(
+        ok.state.queue.iter().all(|c| c.items.iter().all(|i| !matches!(i, CheckpointItem::Rejected { .. })))
+    );
+}
+
+#[test]
+fn every_invalid_context_entry_is_named_at_once() {
+    let err = parse_directive(&org_block(
+        r#"{"summary": "x", "context": [
+            {"kind": "finding", "text": "a", "status": "superseded"},
+            {"kind": "decision", "text": "b", "status": "decided"},
+            {"kind": "risk", "text": "c", "status": "verified"},
+            {"kind": "observation", "text": "d"}]}"#,
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("context entry 1 (kind \"finding\"): status \"superseded\" is not sent"), "{err}");
+    assert!(!err.contains("context entry 2"), "a decided decision is valid: {err}");
+    assert!(!err.contains("context entry 3"), "a verified risk is lowered to a claim, not refused: {err}");
+    assert!(
+        err.contains(
+            "context entry 4 (kind \"observation\"): observation entries are recorded by Switchyard"
+        )
+    );
+}
+
+/// 2026-12-08 benchmark: every run lost a fresh lead turn (~15k tokens) to a
+/// finding or progress entry sent as "decided". Such a status is lowered to
+/// "claim" instead: the directive applies, and the context says what changed.
+#[test]
+fn a_status_a_supervisor_may_not_give_is_recorded_as_a_claim() {
+    let plan = PLAN_WITH_SUPERSEDED_FINDING.replace("\"status\": \"superseded\"", "\"status\": \"decided\"");
+    let d = supervise(&started(), LEAD, &plan);
+    assert!(!d.changes.iter().any(|c| matches!(c, Change::DirectiveRejected { .. })), "{:?}", d.changes);
+    assert_eq!(d.created_tasks, vec!["greet"]);
+    let finding: Vec<_> = d.context.iter().filter(|c| c.text.contains("Clippy is clean")).collect();
+    assert_eq!(finding[0].status, ContextStatus::Claim, "lowered, never raised");
+    assert!(d.context.iter().any(|c| c.source == "core"
+        && c.text.contains(
+            "context entry 1 (kind \"finding\") was sent as \"decided\" and recorded as \"claim\""
+        )));
+    let verified =
+        directive(r#"{"summary": "x", "context": [{"kind": "risk", "text": "c", "status": "verified"}]}"#);
+    assert_eq!(verified.context[0].status, Some(ContextStatus::Claim));
+    assert_eq!(verified.adjusted.len(), 1);
+    let decision =
+        directive(r#"{"summary": "x", "context": [{"kind": "decision", "text": "c", "status": "decided"}]}"#);
+    assert_eq!(decision.context[0].status, Some(ContextStatus::Decided));
+    assert!(decision.adjusted.is_empty());
+}
+
+#[test]
+fn a_rejection_without_a_block_and_old_saved_state_keep_the_old_wording() {
+    // No block at all (the turn ended without one): nothing to show.
+    let d = reply(&started(), "I am not sure what to do.");
+    let Action::Supervise { checkpoint } = &d.action else { panic!() };
+    assert!(checkpoint.items.iter().any(|i| matches!(i, CheckpointItem::Rejected { directive: None, .. })));
+    let prompt = render_supervisor(&d.state, checkpoint, &[], &[], None, &[], &Default::default());
+    assert!(
+        prompt.contains("was rejected and changed nothing: the turn ended without a switchyard-org block")
+    );
+    // State saved before the block was kept still loads, and writes no empty field.
+    let item = CheckpointItem::Rejected { error: "x".into(), directive: None };
+    let json = serde_json::to_value(&item).unwrap();
+    assert!(!json.to_string().contains("directive"), "{json}");
+    let back: CheckpointItem = serde_json::from_value(json).unwrap();
+    assert_eq!(back, item);
+}
+
+fn unfinished_items(c: &Checkpoint) -> Vec<(Uuid, String, u32)> {
+    c.items
+        .iter()
+        .filter_map(|i| match i {
+            CheckpointItem::Unfinished { session, why, earlier } => Some((*session, why.clone(), *earlier)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn queued(d: &Decision) -> Checkpoint {
+    match &d.action {
+        Action::Supervise { checkpoint } => checkpoint.clone(),
+        _ => d.state.queue.first().cloned().expect("a queued checkpoint"),
+    }
+}
+
+/// ADR 0059 addendum: a supervision turn that ends without an accepted directive
+/// (interrupted, its session ended, the provider refused it) is asked again with
+/// its session named, so Core can show the next fresh session what it did; at
+/// most three are kept, older ones counted; an accepted directive consumes them.
+#[test]
+fn an_unfinished_supervision_turn_reaches_the_next_fresh_session() {
+    let mut s = started();
+    // Interrupted before Core started a session: there is nothing to show.
+    let d = decide(&s, &Input::Interrupted { reason: "Core restarted".into() }).unwrap();
+    assert!(unfinished_items(&queued(&d)).is_empty());
+
+    let sessions: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+    s.supervising_session = Some(sessions[0]);
+    let d = decide(&s, &Input::Interrupted { reason: "paused by the user".into() }).unwrap();
+    assert_eq!(d.state.supervising_session, None);
+    let c = queued(&d);
+    assert_eq!(c.items[0], CheckpointItem::Plan, "the work is still to do");
+    assert_eq!(unfinished_items(&c), vec![(sessions[0], "paused by the user".to_owned(), 0)]);
+    // The prompt shows Core's record once, where the item is; without one, says the turn ended.
+    let reports = digest::Reports { recovery: Some("RECOVERY-SECTION-1".into()), ..Default::default() };
+    let p = render_supervisor(&d.state, &c, &[], &[], None, &[], &reports);
+    assert_eq!(p.matches("RECOVERY-SECTION-1").count(), 1, "{p}");
+    let p = render_supervisor(&d.state, &c, &[], &[], None, &[], &Default::default());
+    assert!(p.contains("ended before Switchyard accepted a directive from it (paused by the user)"), "{p}");
+
+    // Each later unfinished turn adds its session; the newest three are kept, older ones counted.
+    let mut state = decide(&d.state, &Input::Resume { now_ms: T0 + 2 }).unwrap().state;
+    for (n, sid) in sessions.iter().enumerate().skip(1) {
+        assert!(matches!(state.activity, Activity::Supervising { .. }), "{:?}", state.activity);
+        assert_eq!(state.supervising_session, None, "a new turn starts without a session");
+        state.supervising_session = Some(*sid);
+        let d = decide(
+            &state,
+            &Input::SupervisionFailed {
+                agent: LEAD.into(),
+                reason: format!("failed {n}"),
+                now_ms: T0 + 3,
+                setback: None,
+            },
+        )
+        .unwrap();
+        state = d.state;
+        if state.status != OrgStatus::Running {
+            state = decide(&state, &Input::Resume { now_ms: T0 + 4 }).unwrap().state;
+        }
+    }
+    let Activity::Supervising { checkpoint } = &state.activity else { panic!("{:?}", state.activity) };
+    let kept = unfinished_items(checkpoint);
+    assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), sessions[2..].to_vec(), "the newest three");
+    assert_eq!(kept[0].2, 2, "the two dropped are counted");
+    assert_eq!(checkpoint.items.iter().filter(|i| **i == CheckpointItem::Plan).count(), 1);
+
+    // An accepted directive ends it: nothing unfinished is queued any more.
+    state.supervising_session = Some(Uuid::now_v7());
+    let d = supervise(
+        &state,
+        LEAD,
+        r#"{"summary": "Plan", "agents": [{"key": "impl", "title": "Implementer", "kind": "specialist",
+            "responsibility": "Code", "scope": ["src"], "capabilities": ["coding"]}],
+            "tasks": [{"key": "code", "title": "Write it", "work": "implementation", "owner": "impl",
+            "acceptance": ["It works"]}]}"#,
+    );
+    assert_eq!(d.state.supervising_session, None);
+    assert!(d.state.queue.iter().all(|c| unfinished_items(c).is_empty()));
+    assert!(
+        !matches!(&d.action, Action::Supervise { checkpoint } if !unfinished_items(checkpoint).is_empty())
+    );
+}
+
+#[test]
+fn state_saved_before_unfinished_turns_were_kept_still_loads() {
+    let s = started();
+    let mut json = serde_json::to_value(&s).unwrap();
+    assert!(json.get("supervising_session").is_none(), "no empty field is written");
+    json.as_object_mut().unwrap().remove("supervising_session");
+    let back: OrgState = serde_json::from_value(json).unwrap();
+    assert_eq!(back, s);
+    let item = CheckpointItem::Unfinished { session: Uuid::now_v7(), why: "x".into(), earlier: 0 };
+    let v = serde_json::to_value(&item).unwrap();
+    assert!(!v.to_string().contains("earlier"), "{v}");
+    assert_eq!(serde_json::from_value::<CheckpointItem>(v).unwrap(), item);
+}
+
+/// 2026-12-08: a supervisor names the code a task needs (`refs`); it is kept on
+/// the task, replaced by a later correction that names other code, and given to
+/// the owner's brief. Bad references are refused with what to send instead.
+#[test]
+fn a_supervisor_names_the_code_its_specialist_needs() {
+    assert_eq!(parse_ref("src/a.rs:10-20"), Some(("src/a.rs", Some((10, 20)))));
+    assert_eq!(parse_ref("src/a.rs"), Some(("src/a.rs", None)));
+    assert_eq!(parse_ref("dir/b:c.rs"), Some(("dir/b:c.rs", None)), "a colon in a name is a path");
+    for bad in ["/etc/passwd", "../x.rs", "src/a.rs:0-5", "src/a.rs:9-3", "src/a.rs:1-999"] {
+        assert_eq!(parse_ref(bad), None, "{bad}");
+    }
+    let plan = |refs: &str| {
+        format!(
+            r#"{{"summary": "Plan", "agents": [{{"key": "impl", "title": "Implementer", "kind": "specialist",
+            "responsibility": "Code", "scope": ["src"], "capabilities": ["coding"]}}],
+            "tasks": [{{"key": "code", "title": "Write it", "work": "implementation", "owner": "impl",
+            "acceptance": ["It works"], "refs": {refs}}}]}}"#
+        )
+    };
+    let err =
+        parse_directive(&format!("```switchyard-org\n{}\n```", plan(r#"["../outside.rs"]"#))).unwrap_err();
+    assert!(err.to_string().contains("task code: ref \"../outside.rs\" must be a relative path"), "{err}");
+
+    let d = supervise(&started(), LEAD, &plan(r#"["src/lib.rs:1-40"]"#));
+    assert_eq!(d.state.task("code").unwrap().refs, vec!["src/lib.rs:1-40".to_owned()]);
+    let brief = worker_brief(&d.state, "code", &[], &[]).unwrap();
+    assert_eq!(brief.refs, vec!["src/lib.rs:1-40".to_owned()]);
+    let prompt = render_supervisor(
+        &d.state,
+        &Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] },
+        &[],
+        &[],
+        None,
+        &[],
+        &Default::default(),
+    );
+    assert!(prompt.contains("\"refs\" (on a task, or on a correct or reassign assessment)"), "{prompt}");
+    // A saved team task without refs still loads.
+    let mut v = serde_json::to_value(d.state.task("code").unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("refs");
+    assert!(serde_json::from_value::<OrgTask>(v).unwrap().refs.is_empty());
+}
+
+#[test]
+fn the_supervisor_is_told_not_to_rerun_verified_checks() {
+    let mut s = started();
+    s.tasks.push(OrgTask { key: "code".into(), parent: Some(ROOT.into()), ..objective() });
+    let c = Checkpoint {
+        supervisor: LEAD.into(),
+        task: ROOT.into(),
+        items: vec![CheckpointItem::Reported {
+            task: "code".into(),
+            outcome: WorkerOutcome::Failed { reason: "x".into() },
+            evidence: Evidence::default(),
+        }],
+    };
+    let p = render_supervisor(&s, &c, &[], &[], None, &[], &Default::default());
+    assert!(p.contains("do not run its builds, lints or tests again to confirm them"), "{p}");
+}
+
+/// 2026-12-08: a small task its supervisor marks `auto_accept` is accepted by Core
+/// without a supervision turn only when its report is clean; anything else (a
+/// failed or unfinished command, no command, a criterion not claimed met, work
+/// outside its scope, an incomplete report, another outcome) goes to the
+/// supervisor as before.
+#[test]
+fn a_clean_report_on_an_auto_accept_task_is_accepted_without_a_supervision_turn() {
+    let plan = r#"{"summary": "Plan", "agents": [{"key": "impl", "title": "Implementer", "kind": "specialist",
+        "responsibility": "Code", "scope": ["src"], "capabilities": ["coding"]}],
+        "tasks": [{"key": "code", "title": "Write it", "work": "implementation", "owner": "impl", "scope": ["src"],
+        "acceptance": ["It works"], "auto_accept": true}]}"#;
+    let s = supervise(&started(), LEAD, plan).state;
+    let s = match &s.activity {
+        Activity::Working { .. } => s,
+        other => panic!("{other:?}"),
+    };
+    let clean = || TurnChecks { ran: 2, failed: vec![], unfinished: 0, criteria_met: true, changes: 1 };
+    let ev = |checks: Option<TurnChecks>, outside: Vec<String>| Evidence {
+        changed_files: vec!["src/a.rs".into()],
+        outside_scope: outside,
+        checks: checks.map(Box::new),
+    };
+    let d = worked(&s, "code", delivered("Done"), ev(Some(clean()), vec![]));
+    assert_eq!(d.state.task("code").unwrap().state, TaskState::Accepted);
+    assert!(d.closed_tasks.contains(&("code".to_owned(), true)));
+    assert!(
+        !d.state.queue.iter().any(|c| c.items.iter().any(|i| matches!(i, CheckpointItem::Reported { .. })))
+    );
+    assert!(
+        d.context.iter().any(|c| c.text.contains("Switchyard accepted Write it without a supervision turn"))
+    );
+
+    let cases = [
+        ("a failed command", Some(TurnChecks { failed: vec!["cargo test".into()], ..clean() }), vec![]),
+        ("an unfinished command", Some(TurnChecks { unfinished: 1, ..clean() }), vec![]),
+        ("no command", Some(TurnChecks { ran: 0, ..clean() }), vec![]),
+        ("a criterion not claimed met", Some(TurnChecks { criteria_met: false, ..clean() }), vec![]),
+        ("no record", None, vec![]),
+        ("work outside its scope", Some(clean()), vec!["README.md".to_owned()]),
+    ];
+    for (why, checks, outside) in cases {
+        let d = worked(&s, "code", delivered("Done"), ev(checks, outside));
+        assert_eq!(d.state.task("code").unwrap().state, TaskState::Reported, "{why}");
+        assert!(
+            d.state
+                .queue
+                .iter()
+                .any(|c| c.items.iter().any(|i| matches!(i, CheckpointItem::Reported { .. })))
+                || matches!(&d.action, Action::Supervise { .. }),
+            "{why}: the supervisor reviews it"
+        );
+    }
+    // An incomplete report, or a task without the flag, is the supervisor's too.
+    let t = s.task("code").unwrap().clone();
+    assert!(!auto_accepts(&t, &delivered("Done"), &ev(Some(clean()), vec![]), true));
+    assert!(!auto_accepts(
+        &OrgTask { auto_accept: false, ..t.clone() },
+        &delivered("Done"),
+        &ev(Some(clean()), vec![]),
+        false
+    ));
+    assert!(!auto_accepts(
+        &t,
+        &WorkerOutcome::Blocker { summary: "x".into() },
+        &ev(Some(clean()), vec![]),
+        false
+    ));
+}
+
+fn entry(seq: i64, kind: ContextKind, task: Option<&str>, text: &str) -> ContextEntry {
+    ContextEntry {
+        seq,
+        kind,
+        status: ContextStatus::Claim,
+        text: text.into(),
+        task: task.map(str::to_owned),
+        source: "agent:lead".into(),
+        supersedes: None,
+    }
+}
+
+/// ADR 0063: the lead's prompt starts with the text that is the same on every
+/// turn (role, how to answer, providers), and the turn's state follows; the
+/// shared context is in its file, with long entries the turn does not decide on
+/// as index lines, and the objective and criteria (already in the prompt) left out.
+#[test]
+fn the_lead_prompt_puts_fixed_text_first_and_indexes_the_shared_context() {
+    let d = supervise(&started(), LEAD, PLAN);
+    let long = |w: &str| format!("{w} {}", "detail ".repeat(60));
+    let mut entries = vec![
+        entry(1, ContextKind::Objective, None, &long("OBJECTIVE-TEXT")),
+        entry(2, ContextKind::Criterion, None, "CRITERION-TEXT"),
+        entry(3, ContextKind::Progress, None, &long("OLD-PROGRESS")),
+        entry(4, ContextKind::Finding, Some("greet"), &long("GREET-FINDING")),
+    ];
+    for i in 0..6 {
+        entries.push(entry(10 + i, ContextKind::Decision, None, &long(&format!("DECISION-{i}"))));
+    }
+    let plan = Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
+    let reported = Checkpoint {
+        supervisor: LEAD.into(),
+        task: ROOT.into(),
+        items: vec![CheckpointItem::Reported {
+            task: "greet".into(),
+            outcome: WorkerOutcome::Delivered { summary: "done".into() },
+            evidence: Evidence::default(),
+        }],
+    };
+    let with_file = digest::Reports { context_file: true, ..Default::default() };
+    let render = |c: &Checkpoint, r: &digest::Reports| {
+        render_supervisor(&d.state, c, &entries, &["claude_code: m".into()], None, &[], r)
+    };
+    let (a, b) = (render(&plan, &with_file), render(&reported, &with_file));
+    let fixed = |p: &str| p[..p.find("\n# This turn\n").expect("the turn's state")].to_owned();
+    assert_eq!(fixed(&a), fixed(&b), "the same fixed text on every turn");
+    assert!(fixed(&a).contains("## How to answer") && fixed(&a).contains("claude_code: m"));
+    assert!(fixed(&a).contains("Do not poll or sleep inside your turn"));
+    assert!(!fixed(&a).contains("## Tasks in your scope"));
+
+    // The context: index lines point to the file; the newest five decisions and
+    // the reported task's entries stay in full.
+    assert!(b.contains(".switchyard/context.md"));
+    assert!(!b.contains("OBJECTIVE-TEXT") && !b.contains("CRITERION-TEXT"), "already in the prompt");
+    let full = |p: &str, w: &str| p.lines().any(|l| l.contains(w) && !l.contains("[full text:"));
+    let indexed = |p: &str, w: &str| p.lines().any(|l| l.contains(w) && l.contains("[full text:"));
+    assert!(indexed(&b, "OLD-PROGRESS"), "{b}");
+    assert!(full(&b, "GREET-FINDING"), "the reported task's own entry");
+    assert!(indexed(&a, "GREET-FINDING"), "not the plan's concern");
+    assert!(indexed(&b, "DECISION-0"), "the oldest decision");
+    for i in 1..6 {
+        assert!(full(&b, &format!("DECISION-{i}")), "decision {i}");
+    }
+    // Without the file, every entry is in full.
+    let c = render(&reported, &Default::default());
+    assert!(!c.contains("[full text:") && full(&c, "OLD-PROGRESS"));
+
+    // The file has every entry in force, newest first.
+    let file = context_file(&entries);
+    assert!(
+        file.contains("OBJECTIVE-TEXT")
+            && file.find("DECISION-5").unwrap() < file.find("OLD-PROGRESS").unwrap()
+    );
+
+    // A specialist: its task's entries and the newest decisions in full.
+    let lines = worker_context_index(&d.state, "greet", &entries);
+    assert!(lines.iter().any(|l| l.contains("GREET-FINDING") && !l.contains("[full text:")));
+    assert!(lines.iter().any(|l| l.contains("DECISION-0") && l.contains("[full text:")));
+    let brief = worker_brief(&d.state, "greet", &entries, &[]).unwrap();
+    assert!(brief.shared_context.iter().all(|l| !l.contains("[full text:")), "the brief itself is in full");
+    assert_eq!(brief.context_file, None);
+}
+
+/// ADR 0063: an implementation turn in which Core recorded no file change and
+/// no command only described the work: it goes back to its owner once with
+/// "do the work now", without a supervision turn; the second such report, an
+/// investigation, a turn that changed a file or ran a command, and a turn
+/// without Core's record go to the supervisor as before.
+#[test]
+fn a_turn_that_only_described_the_work_goes_back_to_its_owner_once() {
+    let plan = |work: &str| {
+        format!(
+            r#"{{"summary": "Plan", "agents": [{{"key": "impl", "title": "Implementer", "kind": "specialist",
+            "responsibility": "Code", "scope": ["src"], "capabilities": ["coding"]}}],
+            "tasks": [{{"key": "code", "title": "Write it", "work": "{work}", "owner": "impl", "scope": ["src"],
+            "acceptance": ["It works"]}}]}}"#
+        )
+    };
+    let s = supervise(&started(), LEAD, &plan("implementation")).state;
+    let nothing = TurnChecks { criteria_met: true, ..Default::default() };
+    let ev =
+        |c: TurnChecks| Evidence { changed_files: vec![], outside_scope: vec![], checks: Some(Box::new(c)) };
+    let to_supervisor = |d: &Decision| {
+        d.state.queue.iter().any(|c| c.items.iter().any(|i| matches!(i, CheckpointItem::Reported { .. })))
+            || matches!(&d.action, Action::Supervise { .. })
+    };
+
+    let d = worked(&s, "code", delivered("I will add the function"), ev(nothing.clone()));
+    let t = d.state.task("code").unwrap();
+    assert!(t.sent_back && t.state != TaskState::Reported, "{:?}", t.state);
+    assert!(
+        t.current_instructions.iter().chain(&t.instructions).any(|i| i.contains("Do the work now")),
+        "{t:?}"
+    );
+    assert!(!to_supervisor(&d), "no supervision turn");
+    assert!(matches!(&d.action, Action::Work { task, .. } if task == "code"), "{:?}", d.action);
+    assert!(d.context.iter().any(|c| c.text.contains("sent the task back to it once")));
+
+    assert_eq!(t.turns, 1, "the sent-back turn is not counted by the loop guard");
+    // The second time it is the supervisor's.
+    let again = worked(&d.state, "code", delivered("Still a plan"), ev(nothing.clone()));
+    assert_eq!(again.state.task("code").unwrap().state, TaskState::Reported);
+    assert!(to_supervisor(&again));
+
+    for (why, checks) in [
+        ("a file change", TurnChecks { changes: 1, ..nothing.clone() }),
+        ("a command", TurnChecks { ran: 1, ..nothing.clone() }),
+        ("an unfinished command", TurnChecks { unfinished: 1, ..nothing.clone() }),
+    ] {
+        let d = worked(&s, "code", delivered("Done"), ev(checks));
+        assert!(to_supervisor(&d), "{why}");
+    }
+    let d = worked(&s, "code", delivered("Done"), Evidence::default());
+    assert!(to_supervisor(&d), "no record: the supervisor decides");
+    let mut corrected = s.clone();
+    corrected.task_mut("code").unwrap().corrections = 1;
+    let d = worked(&corrected, "code", delivered("Done"), ev(nothing.clone()));
+    assert!(to_supervisor(&d), "a turn after a correction is the supervisor's");
+    let inv = supervise(&started(), LEAD, &plan("investigation")).state;
+    let d = worked(&inv, "code", delivered("Found it"), ev(nothing));
+    assert!(to_supervisor(&d), "an investigation changes nothing by design");
+}
+
+/// ADR 0063: what earlier teams in the project decided and found, newest team
+/// first; only decisions, findings and risks still in force; bounded; and the
+/// lead is pointed to it only when there is something in it.
+#[test]
+fn earlier_teams_knowledge_is_bounded_and_points_the_lead_to_it() {
+    assert_eq!(knowledge_file(&[]), None);
+    let team = |title: &str, entries: Vec<ContextEntry>| EarlierTeam {
+        title: title.into(),
+        status: "done".into(),
+        entries,
+    };
+    let old_decision = entry(1, ContextKind::Decision, None, "OLD-DECISION");
+    let replaced =
+        ContextEntry { seq: 3, supersedes: Some(1), ..entry(3, ContextKind::Decision, None, "NEW-DECISION") };
+    let teams = [
+        team(
+            "Newest",
+            vec![
+                old_decision,
+                entry(2, ContextKind::Progress, None, "PROGRESS"),
+                replaced,
+                entry(4, ContextKind::Finding, Some("t"), "THE-PARSER-IS-IN-SRC-PARSE"),
+            ],
+        ),
+        team("Older", vec![entry(1, ContextKind::Risk, None, "RISK-OLDER")]),
+        team("Nothing to tell", vec![entry(1, ContextKind::Instruction, None, "INSTR")]),
+    ];
+    let (text, n) = knowledge_file(&teams).unwrap();
+    assert_eq!(n, 3, "{text}");
+    for want in
+        ["NEW-DECISION", "THE-PARSER-IS-IN-SRC-PARSE", "RISK-OLDER", "check an entry against the code"]
+    {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    for not in ["OLD-DECISION", "PROGRESS", "INSTR", "Nothing to tell"] {
+        assert!(!text.contains(not), "{not}: {text}");
+    }
+    assert!(text.find("## Newest").unwrap() < text.find("## Older").unwrap());
+    let many: Vec<ContextEntry> =
+        (0..200).map(|i| entry(i, ContextKind::Finding, None, &"x".repeat(900))).collect();
+    let (big, n) = knowledge_file(&[team("Big", many)]).unwrap();
+    assert!(big.len() <= MAX_KNOWLEDGE_BYTES && n < 200, "{} bytes, {n}", big.len());
+
+    let d = supervise(&started(), LEAD, PLAN);
+    let c = Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
+    let with = digest::Reports { knowledge: 3, ..Default::default() };
+    let p = render_supervisor(&d.state, &c, &[], &[], None, &[], &with);
+    assert!(p.contains("left 3 decisions, findings and risks in `.switchyard/knowledge.md`"), "{p}");
+    let p = render_supervisor(&d.state, &c, &[], &[], None, &[], &Default::default());
+    assert!(!p.contains("knowledge.md"));
+}
+
+/// 2026-12-08 benchmark: every run lost a lead turn to the review gate refusing
+/// its first "done". When the project requires a review, the lead is told
+/// before it plans, in the text that is the same on every turn.
+#[test]
+fn the_lead_knows_about_a_required_review_before_it_plans() {
+    let d = supervise(&started(), LEAD, PLAN);
+    let c = Checkpoint { supervisor: LEAD.into(), task: ROOT.into(), items: vec![CheckpointItem::Plan] };
+    let required = digest::Reports { review_required: true, ..Default::default() };
+    let p = render_supervisor(&d.state, &c, &[], &[], None, &[], &required);
+    let fixed = &p[..p.find("\n# This turn\n").unwrap()];
+    assert!(
+        fixed.contains("## Before delivery")
+            && fixed.contains("Plan that review task together with the work")
+    );
+    let p = render_supervisor(&d.state, &c, &[], &[], None, &[], &Default::default());
+    assert!(!p.contains("## Before delivery"));
 }

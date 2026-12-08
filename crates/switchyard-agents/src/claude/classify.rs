@@ -144,6 +144,7 @@ pub fn classify(request: &PermissionRequest) -> Operation {
         category: spec.category,
         paths: Vec::new(),
         command: None,
+        cwd: None,
         background: false,
         unexpected_fields: input.keys().filter(|k| !spec.known.contains(&k.as_str())).cloned().collect(),
         problem: None,

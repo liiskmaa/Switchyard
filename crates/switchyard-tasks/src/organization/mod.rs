@@ -24,6 +24,7 @@ pub mod digest;
 mod directive;
 pub mod goal;
 pub mod intervene;
+pub mod recovery;
 mod render;
 pub mod status;
 
@@ -34,11 +35,13 @@ use uuid::Uuid;
 
 pub use directive::{
     AgentRequest, Assessment, ContextNote, Directive, DirectiveError, EscalateTo, Escalation, FENCE,
-    MAX_DIRECTIVE_BYTES, TaskRequest, Verdict, parse_directive, parse_reply, valid_key, valid_scope,
+    MAX_DIRECTIVE_BYTES, MAX_REF_LINES, MAX_REFS, TaskRequest, Verdict, directive_block, parse_directive,
+    parse_ref, parse_reply, valid_key, valid_scope,
 };
 pub use render::{
-    BRIEFING_DIR, BRIEFING_GITIGNORE, ContextEntry, OBJECTIVE_FILE, OrgBrief, current, objective_file,
-    render_supervisor, scope_tasks, supervisor_marker, worker_brief,
+    BRIEFING_DIR, BRIEFING_GITIGNORE, CONTEXT_FILE, ContextEntry, EarlierTeam, KNOWLEDGE_FILE,
+    KNOWLEDGE_TEAMS, MAX_KNOWLEDGE_BYTES, OBJECTIVE_FILE, OrgBrief, context_file, current, knowledge_file,
+    objective_file, render_supervisor, scope_tasks, supervisor_marker, worker_brief, worker_context_index,
 };
 
 use crate::model::{ReviewResult, Role, TaskKind};
@@ -351,6 +354,18 @@ pub struct OrgTask {
     /// The instructions of the turn that runs now (shown in its context).
     #[serde(default)]
     pub current_instructions: Vec<String>,
+    /// Code its supervisor named for the owner (directive `refs`, the latest
+    /// given): Core puts it in the owner's context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
+    /// Its supervisor let Core accept a clean report without a supervision
+    /// turn (directive `auto_accept`; [`auto_accepts`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_accept: bool,
+    /// Core already sent a turn that only described the work back to its owner
+    /// once ([`plan_only`]); the next such report goes to the supervisor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent_back: bool,
     /// The latest report or acceptance summary.
     pub summary: Option<String>,
     pub created_by: String,
@@ -367,6 +382,64 @@ pub struct Evidence {
     pub changed_files: Vec<String>,
     /// Of those, files outside the task's scope (and not owned by accepted work).
     pub outside_scope: Vec<String>,
+    /// The turn's own commands and acceptance claims, for an `auto_accept` task
+    /// only (Core's command ledger and its copy of the report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Box<TurnChecks>>,
+}
+
+/// What Core recorded of a work turn's commands (ADR 0051 ledger: a command's
+/// result only from its recorded end), and what its report claims.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TurnChecks {
+    /// Shell commands with a recorded end.
+    pub ran: u32,
+    /// Commands that failed or exited non-zero.
+    pub failed: Vec<String>,
+    /// Commands without a recorded end.
+    pub unfinished: u32,
+    /// The report claims every acceptance criterion met (a claim).
+    pub criteria_met: bool,
+    /// File changes (write, edit, patch) the turn's tools completed.
+    #[serde(default)]
+    pub changes: u32,
+}
+
+/// Whether the first reported turn of implementation work only described it
+/// (ADR 0063): Core recorded no completed file change and no command in it. Such a turn goes
+/// back to its owner once, with "do the work now", instead of costing a
+/// supervision turn. Its claims are not judged; only Core's record counts.
+pub fn plan_only(t: &OrgTask, outcome: &WorkerOutcome, evidence: &Evidence) -> bool {
+    // Only a first turn: a turn after a correction, a retry or a restart is the
+    // supervisor's to judge (nothing to change may be its answer).
+    !t.sent_back
+        && t.turns <= 1
+        && t.corrections == 0
+        && t.attempts == 0
+        && t.work.role() == Some(Role::Implement)
+        && matches!(outcome, WorkerOutcome::Delivered { .. })
+        && evidence.checks.as_ref().is_some_and(|c| c.ran == 0 && c.unfinished == 0 && c.changes == 0)
+}
+
+/// Whether Core accepts a reported `auto_accept` task by itself: a complete
+/// delivery, nothing changed outside its scope, commands run with none failed
+/// or unfinished, and every acceptance criterion claimed met. Anything else goes
+/// to the supervisor.
+pub fn auto_accepts(
+    t: &OrgTask,
+    outcome: &WorkerOutcome,
+    evidence: &Evidence,
+    report_incomplete: bool,
+) -> bool {
+    t.auto_accept
+        && !matches!(t.work, WorkKind::Coordination | WorkKind::Review)
+        && matches!(outcome, WorkerOutcome::Delivered { .. })
+        && !report_incomplete
+        && evidence.outside_scope.is_empty()
+        && evidence
+            .checks
+            .as_ref()
+            .is_some_and(|c| c.ran > 0 && c.failed.is_empty() && c.unfinished == 0 && c.criteria_met)
 }
 
 /// How a work turn ended, from Core's records of the assignment.
@@ -459,10 +532,32 @@ pub enum CheckpointItem {
     Observed { task: String, text: String },
     /// A subordinate supervisor escalated.
     Escalated { from: String, question: String },
-    /// The user answered this supervisor's escalation.
-    Answer { text: String },
-    /// Its last directive was rejected.
-    Rejected { error: String },
+    /// The user answered this supervisor's escalation. `question` is what it
+    /// asked (ADR 0059: a fresh supervision session does not remember it).
+    Answer {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<String>,
+    },
+    /// Its last directive was rejected. `directive` is the rejected block's JSON
+    /// as the supervisor sent it (redacted), so a fresh session can correct it
+    /// instead of redoing the turn's work; absent in state saved before it.
+    Rejected {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directive: Option<String>,
+    },
+    /// Its turn in `session` ended before a directive from it was accepted
+    /// (interrupted, its session ended or failed, the provider refused it). Core
+    /// shows its record of that turn ([`recovery`]) so a fresh session continues
+    /// the work; `earlier` counts older such turns dropped (at most
+    /// [`recovery::MAX_UNFINISHED`] are kept).
+    Unfinished {
+        session: Uuid,
+        why: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        earlier: u32,
+    },
     /// Its own supervisor sent its finished scope back with instructions.
     Instruction { from: String, text: String },
     /// Every subtask of the coordination task is accepted or cancelled.
@@ -528,14 +623,21 @@ pub struct OrgState {
     pub supervisor_sessions: BTreeMap<Uuid, String>,
     /// The supervisor whose escalation waits for the user's answer.
     pub question_from: Option<String>,
+    /// That escalation's question, handed back with the answer.
+    #[serde(default)]
+    pub open_question: Option<String>,
     pub final_summary: Option<String>,
-    /// Runtime bookkeeping (Core): each supervisor's session, resumed at its
-    /// next checkpoint so it keeps its conversation.
+    /// Runtime bookkeeping (Core): each supervisor's latest session (a fresh
+    /// one every supervision turn, ADR 0059).
     #[serde(default)]
     pub sessions: BTreeMap<String, Uuid>,
     /// Journal position before the current supervision turn's prompt.
     #[serde(default)]
     pub turn_after_seq: i64,
+    /// The running supervision turn's session, once Core started it: a turn that
+    /// ends without an accepted directive becomes [`CheckpointItem::Unfinished`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervising_session: Option<Uuid>,
     /// Waiting tasks whose supervisor was told they depend on cancelled
     /// work (told once each; after that the user decides).
     #[serde(default)]
@@ -649,6 +751,9 @@ pub enum Input {
     Supervised {
         agent: String,
         directive: Result<Directive, String>,
+        /// The directive block's JSON as sent (redacted by Core), kept with a
+        /// rejection only.
+        block: Option<String>,
         selections: BTreeMap<String, Result<Selected, String>>,
         new_ids: BTreeMap<String, Uuid>,
         now_ms: i64,
@@ -1177,13 +1282,14 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
         Input::Instruct { .. } if finished => return Err(OrgError::NotAllowed("the team has finished")),
         Input::SetBudget { .. } if finished => return Err(OrgError::NotAllowed("the team has finished")),
         _ if finished => return Ok(d),
-        Input::Supervised { agent, directive, selections, new_ids, now_ms } => {
+        Input::Supervised { agent, directive, block, selections, new_ids, now_ms } => {
             let Activity::Supervising { checkpoint } = &state.activity else { return Ok(d) };
             if checkpoint.supervisor != *agent {
                 return Ok(d);
             }
             let checkpoint = checkpoint.clone();
             d.state.activity = Activity::Idle;
+            d.state.supervising_session = None;
             if let Some(a) = d.state.agent_mut(agent) {
                 a.status = AgentStatus::Idle;
             }
@@ -1203,7 +1309,9 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                     d.state.repairs += 1;
                     let mut retry = checkpoint.clone();
                     retry.items.retain(|i| !matches!(i, CheckpointItem::Rejected { .. }));
-                    retry.items.push(CheckpointItem::Rejected { error: error.clone() });
+                    retry
+                        .items
+                        .push(CheckpointItem::Rejected { error: error.clone(), directive: block.clone() });
                     d.state.queue.insert(0, retry);
                     if d.state.repairs > MAX_REPAIRS {
                         let n = d.state.repairs;
@@ -1225,8 +1333,9 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             if checkpoint.supervisor != *agent {
                 return Ok(d);
             }
-            let checkpoint = checkpoint.clone();
+            let checkpoint = unfinished(state, checkpoint, reason);
             d.state.activity = Activity::Idle;
+            d.state.supervising_session = None;
             if let Some(a) = d.state.agent_mut(agent) {
                 a.status = AgentStatus::Idle;
             }
@@ -1527,8 +1636,9 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
             Activity::Idle => {}
             Activity::Supervising { checkpoint } => {
                 // Ask the same supervisor again on resume; nothing restarts by itself.
-                d.state.queue.insert(0, checkpoint.clone());
+                d.state.queue.insert(0, unfinished(state, checkpoint, reason));
                 d.state.activity = Activity::Idle;
+                d.state.supervising_session = None;
                 if let Some(a) = d.state.agent_mut(&checkpoint.supervisor) {
                     a.status = AgentStatus::Idle;
                 }
@@ -1668,7 +1778,8 @@ fn decide_inner(state: &OrgState, input: &Input) -> Result<Decision, OrgError> {
                 return Err(OrgError::NotAllowed("not waiting for an answer"));
             };
             let home = d.state.home_task(&from).unwrap_or_else(|| ROOT.into());
-            d.state.enqueue(&from, &home, CheckpointItem::Answer { text: text.clone() });
+            let question = d.state.open_question.take();
+            d.state.enqueue(&from, &home, CheckpointItem::Answer { text: text.clone(), question });
             d.context.push(ctx(
                 ContextKind::Decision,
                 ContextStatus::Verified,
@@ -1997,6 +2108,60 @@ fn on_worked(
         d.changes.push(Change::Observed { task: task.into(), text: text.clone() });
         d.context.push(ctx(ContextKind::Observation, ContextStatus::Verified, text, Some(task), "core"));
     }
+    if plan_only(&t, outcome, evidence) {
+        if let Some(tt) = d.state.task_mut(task) {
+            tt.sent_back = true;
+            tt.state = TaskState::Ready;
+            // Bounded by `sent_back`: not a turn of the loop guard.
+            tt.turns = tt.turns.saturating_sub(1);
+            tt.instructions.push(
+                "Switchyard recorded no file change and no command in your previous turn on this task: it described \
+                 the work instead of doing it. Do the work now: make the changes in your scope, run what checks them, \
+                 then report. If the task truly needs no change, report that with the evidence (what you read and \
+                 why nothing has to change)."
+                    .to_owned(),
+            );
+        }
+        let text = format!(
+            "{}'s turn on {} changed no file and ran no command; Switchyard sent the task back to it once to do the \
+             work, instead of asking its supervisor.",
+            title_of(&d.state, &owner),
+            t.title
+        );
+        d.context.push(ctx(ContextKind::Observation, ContextStatus::Verified, text, Some(task), "core"));
+        return;
+    }
+    if auto_accepts(&t, outcome, evidence, report_incomplete) {
+        // Its supervisor asked for no review of a clean report: accepted here,
+        // as its own "accept" would. The objective passes the review gate if the
+        // project requires one, and the user's delivery approval.
+        let ran = evidence.checks.as_ref().map_or(0, |c| c.ran);
+        if let Some(tt) = d.state.task_mut(task) {
+            tt.state = TaskState::Accepted;
+        }
+        d.state.turns_since_progress = 0;
+        d.state.goal_due = true;
+        d.closed_tasks.push((task.to_owned(), true));
+        let by = d
+            .state
+            .reviewer_of(task)
+            .map(|r| title_of(&d.state, &r))
+            .unwrap_or_else(|| "its supervisor".into());
+        d.context.push(ctx(
+            ContextKind::Deliverable,
+            ContextStatus::Decided,
+            format!(
+                "Switchyard accepted {} without a supervision turn, as {by} asked for this task: its report is \
+                 complete and claims every acceptance criterion met, nothing changed outside its scope, and \
+                 Switchyard recorded {ran} commands with none failed or unfinished. {}",
+                t.title,
+                outcome.summary().trim()
+            ),
+            Some(task),
+            "core",
+        ));
+        return;
+    }
     if let (Some(r), Some(parent)) = (d.state.reviewer_of(task), t.parent.clone()) {
         d.state.enqueue(
             &r,
@@ -2246,6 +2411,9 @@ fn apply_directive_inner(
             late,
             instructions: Vec::new(),
             current_instructions: Vec::new(),
+            refs: t.refs.clone(),
+            auto_accept: t.auto_accept,
+            sent_back: false,
             summary: None,
             created_by: me.into(),
             last_turn: None,
@@ -2330,6 +2498,9 @@ fn apply_directive_inner(
                 let tt = d.state.task_mut(&a.task).ok_or("missing task")?;
                 tt.corrections += 1;
                 tt.attempts = 0;
+                if !a.refs.is_empty() {
+                    tt.refs = a.refs.clone();
+                }
                 if t.work == WorkKind::Coordination {
                     // The sub-supervisor gets the instruction in its next supervision turn.
                     tt.state = TaskState::Delegated;
@@ -2375,6 +2546,9 @@ fn apply_directive_inner(
                 tt.state = if t.state == TaskState::Reported { TaskState::Ready } else { t.state };
                 if let Some(i) = &a.instructions {
                     tt.instructions.push(i.clone());
+                }
+                if !a.refs.is_empty() {
+                    tt.refs = a.refs.clone();
                 }
                 d.context.push(ctx(
                     ContextKind::Decision,
@@ -2474,6 +2648,19 @@ fn apply_directive_inner(
             supersedes: n.supersedes,
         });
     }
+    if !dir.adjusted.is_empty() {
+        d.context.push(ctx(
+            ContextKind::Observation,
+            ContextStatus::Verified,
+            format!(
+                "Switchyard applied {}'s directive; {}.",
+                title_of(&d.state, me),
+                dir.adjusted.join("; ")
+            ),
+            Some(&checkpoint.task),
+            "core",
+        ));
+    }
     d.context.push(ctx(
         ContextKind::Progress,
         ContextStatus::Claim,
@@ -2507,6 +2694,7 @@ fn apply_directive_inner(
             }
             _ => {
                 d.state.question_from = Some(me.into());
+                d.state.open_question = Some(e.question.clone());
                 d.changes.push(Change::Escalated {
                     by: me.into(),
                     to: EscalateTo::User,
@@ -2686,6 +2874,7 @@ fn schedule(d: &mut Decision, now_ms: i64) {
             a.status = AgentStatus::Active;
         }
         d.state.activity = Activity::Supervising { checkpoint: checkpoint.clone() };
+        d.state.supervising_session = None;
         d.action = Action::Supervise { checkpoint };
         return;
     }
@@ -2892,6 +3081,42 @@ pub fn goal_check_due(state: &OrgState, now_ms: i64, interval_ms: i64) -> bool {
         return false;
     }
     state.goal_due || now_ms - state.last_goal_check_ms.max(state.started_at_ms) >= interval_ms
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// `checkpoint` to ask again after its turn ended without an accepted directive:
+/// with that turn's session as [`CheckpointItem::Unfinished`] when Core had
+/// started one, so the next fresh session sees what it did. At most
+/// [`recovery::MAX_UNFINISHED`] are kept (the newest); older ones are counted.
+fn unfinished(state: &OrgState, checkpoint: &Checkpoint, why: &str) -> Checkpoint {
+    let mut c = checkpoint.clone();
+    let Some(session) = state.supervising_session else { return c };
+    c.items.push(CheckpointItem::Unfinished { session, why: why.to_owned(), earlier: 0 });
+    let kept: Vec<usize> = c
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, CheckpointItem::Unfinished { .. }))
+        .map(|(n, _)| n)
+        .collect();
+    if kept.len() > recovery::MAX_UNFINISHED {
+        let drop = kept.len() - recovery::MAX_UNFINISHED;
+        let mut dropped = 0;
+        for n in kept.iter().take(drop).rev() {
+            if let CheckpointItem::Unfinished { earlier, .. } = c.items.remove(*n) {
+                dropped += 1 + earlier;
+            }
+        }
+        if let Some(CheckpointItem::Unfinished { earlier, .. }) =
+            c.items.iter_mut().find(|i| matches!(i, CheckpointItem::Unfinished { .. }))
+        {
+            *earlier += dropped;
+        }
+    }
+    c
 }
 
 #[cfg(test)]

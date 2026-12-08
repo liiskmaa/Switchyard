@@ -585,7 +585,8 @@ export type MessageKind =
   | "completion_report"
   | "operator_note"
   | "malformed_report";
-export type Severity = "info" | "low" | "medium" | "high" | "critical";
+/** `unspecified`: the finding's author gave no severity (never a rating Switchyard made up). */
+export type Severity = "info" | "low" | "medium" | "high" | "critical" | "unspecified";
 export type ProposalStatus = "pending" | "approved" | "rejected";
 export type TaskReadiness = "satisfied" | "waiting" | "broken";
 

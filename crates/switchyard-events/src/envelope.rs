@@ -62,6 +62,13 @@ pub enum DomainEvent {
         /// The command's working directory, when the CLI reports one per command.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        /// The model request that issued the call, when the protocol names it
+        /// (Claude's message id; ADR 0061).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// Fingerprint of the single file the call reads or writes (ADR 0061).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     #[serde(rename = "agent.tool_completed")]
     AgentToolCompleted {
@@ -160,6 +167,43 @@ pub enum DomainEvent {
     AgentInterrupted {},
     #[serde(rename = "agent.session_resumed")]
     AgentSessionResumed { native_session_id: String, resume_count: u32 },
+    /// One model request of a turn, as the provider reported it (ADR 0061).
+    /// Diagnostics only: `agent.turn_completed` stays the accounting. An absent
+    /// field was not reported.
+    #[serde(rename = "diagnostic.request")]
+    DiagnosticRequest {
+        /// 1-based position in its turn (the session's next `agent.turn_completed`).
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// Prompt tokens, cache reads and writes included.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sidechain: bool,
+    },
+    /// The CLI compacted the conversation (ADR 0061). Counts only as reported.
+    #[serde(rename = "diagnostic.compaction")]
+    DiagnosticCompaction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
     #[serde(rename = "agent.warning")]
     AgentWarning { message: String },
     /// The agent process ended.
@@ -659,6 +703,8 @@ impl DomainEvent {
             Self::PolicySettingsChanged { .. } => "policy.settings_changed",
             Self::AgentInterrupted {} => "agent.interrupted",
             Self::AgentSessionResumed { .. } => "agent.session_resumed",
+            Self::DiagnosticRequest { .. } => "diagnostic.request",
+            Self::DiagnosticCompaction { .. } => "diagnostic.compaction",
             Self::AgentWarning { .. } => "agent.warning",
             Self::AgentExited { .. } => "agent.exited",
             Self::AgentFailed { .. } => "agent.failed",
@@ -773,6 +819,12 @@ pub struct ToolDetail {
     /// The command's stderr, when the CLI reports it apart from `output`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
+    /// Size of the whole result (stdout and stderr) before truncation (ADR 0061).
+    /// The retained size is that of `output` and `stderr` themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_lines: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -874,9 +926,57 @@ mod tests {
         Ok(())
     }
 
+    /// Events journaled before ADR 0061 decode unchanged: the new fields are absent, never zero.
+    #[test]
+    fn tool_events_from_before_diagnostics_still_decode() -> Result<(), Box<dyn std::error::Error>> {
+        let started: DomainEvent = serde_json::from_value(serde_json::json!({
+            "type": "agent.tool_started", "payload": {"tool_use_id": "t", "tool_name": "Read",
+            "input": {"file_path": "/x"}, "input_truncated": false}
+        }))?;
+        assert!(matches!(started, DomainEvent::AgentToolStarted { request_id: None, target: None, .. }));
+        let done: DomainEvent = serde_json::from_value(serde_json::json!({
+            "type": "agent.tool_completed", "payload": {"tool_use_id": "t", "tool_name": "Read",
+            "output": "x", "output_truncated": false, "exit_code": 0}
+        }))?;
+        let DomainEvent::AgentToolCompleted { detail, .. } = done else { panic!("{done:?}") };
+        assert_eq!((detail.exit_code, detail.output_bytes, detail.output_lines), (Some(0), None, None));
+        // And unreported diagnostic fields are left out of new payloads.
+        let p = DomainEvent::DiagnosticRequest {
+            index: 2,
+            request_id: None,
+            input_tokens: None,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            sidechain: false,
+        }
+        .into_payload()?;
+        assert_eq!(p, serde_json::json!({"index": 2}));
+        Ok(())
+    }
+
     #[test]
     fn every_variant_tag_matches_event_type() -> Result<(), Box<dyn std::error::Error>> {
         let samples = vec![
+            DomainEvent::DiagnosticRequest {
+                index: 1,
+                request_id: Some("msg_1".into()),
+                input_tokens: Some(10),
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                output_tokens: Some(2),
+                reasoning_tokens: None,
+                duration_ms: None,
+                sidechain: false,
+            },
+            DomainEvent::DiagnosticCompaction {
+                trigger: None,
+                pre_tokens: Some(1),
+                post_tokens: None,
+                duration_ms: None,
+            },
             DomainEvent::AgentInterrupted {},
             DomainEvent::AgentWarning { message: "m".into() },
             DomainEvent::AgentStateChanged { from: "idle".into(), to: "running".into() },

@@ -126,6 +126,54 @@ async fn the_content_tree_includes_untracked_files_without_touching_the_index() 
     assert!(run_git(&ws, &["status", "--porcelain"]).contains("?? untracked.txt"), "still untracked");
 }
 
+/// What counts as a workspace change (Core's changed files, from which a team
+/// task's out-of-scope files are judged) follows Git's own ignore rules: an
+/// ignored, untracked file (a test run's `__pycache__/`) is not a change, while
+/// every tracked change is, ignore pattern or not, and so is an untracked file
+/// no rule ignores. Nested `.gitignore` files and the repository's
+/// `info/exclude` (shared by its worktrees) apply too. Nothing is hardcoded.
+#[tokio::test]
+async fn workspace_changes_follow_gits_ignore_rules() {
+    let (d, root, _) = setup();
+    std::fs::write(root.join(".gitignore"), "build/\n__pycache__/\n*.log\n").unwrap();
+    std::fs::create_dir_all(root.join("logs")).unwrap();
+    std::fs::write(root.join("logs/tracked.log"), "kept on purpose\n").unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(root.join("pkg/.gitignore"), "generated.txt\n").unwrap();
+    std::fs::write(root.join("pkg/data.txt"), "data\n").unwrap();
+    std::fs::write(root.join("delete_me.txt"), "x\n").unwrap();
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["add", "-f", "logs/tracked.log"]);
+    run_git(&root, &["commit", "-q", "-m", "ignore rules"]);
+    let base = run_git(&root, &["rev-parse", "HEAD"]);
+    let exclude = PathBuf::from(run_git(&root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+        .join("info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "scratch/\n").unwrap();
+    let ws = std::fs::canonicalize(d.path()).unwrap().join("ws2");
+    run_git(&root, &["worktree", "add", "-q", "-b", "switchyard/w2", ws.to_str().unwrap(), &base]);
+
+    let put = |p: &str, text: &str| {
+        let path = ws.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    put("__pycache__/calc.cpython-311.pyc", "bytecode"); // 1: ignored, untracked
+    put("notes.txt", "new\n"); // 2: untracked, not ignored
+    put("logs/tracked.log", "changed\n"); // 3: tracked, matches *.log
+    std::fs::remove_file(ws.join("delete_me.txt")).unwrap(); // 4: tracked, deleted
+    put("pkg/generated.txt", "gen\n"); // 5: ignored by a nested rule
+    put("pkg/other.txt", "o\n"); //    5: beside it, not ignored
+    put("scratch/tmp.txt", "t\n"); // 6: ignored by the repository's info/exclude
+
+    let git = Git::default();
+    let tree = git.content_tree(&ws, &d.path().join("probe2.index")).await.unwrap();
+    let mut changed = git.changed_paths(&ws, &base, &tree).await.unwrap();
+    changed.sort();
+    assert_eq!(changed, ["delete_me.txt", "logs/tracked.log", "notes.txt", "pkg/other.txt"]);
+    assert_eq!(run_git(&ws, &["diff", "--cached", "--name-only"]), "", "nothing was staged");
+}
+
 #[tokio::test]
 async fn merge_tree_detects_conflicts_without_changing_anything() {
     let (_d, root, ws) = setup();

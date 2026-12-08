@@ -30,6 +30,7 @@ delete, reach the network and run anything.
 | `category` | `file_read`, `file_write`, `file_edit`, `file_delete`, `directory_list`, `search`, `shell`, `network`, `external_tool` or `unknown` |
 | `paths` | Target paths exactly as requested (file and search operations) |
 | `command` | Shell command text (`shell`) |
+| `cwd` | The directory a shell command runs in, when it is not the workspace root (Codex). Core locates it like a target path; only a directory inside the workspace (not under `.git`) is treated like the root (addendum 2026-12-02) |
 | `background` | The shell command would keep running after the tool returns |
 | `unexpected_fields` | Input fields the adapter does not know |
 | `problem` | Why classification failed: malformed input, missing tool name, or a tool that is not enabled |

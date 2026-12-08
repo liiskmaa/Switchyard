@@ -10,6 +10,7 @@ import { listProjects } from "../projects/api";
 import { isWorkspaceEvent, listWorkspaces } from "../workspaces/api";
 import { isTaskEvent, listTasks } from "./api";
 import { ROLE_LABEL, STATUS_LABEL, statusTone } from "./labels";
+import { LiveRequests } from "./LiveRequests";
 import { TaskDetailView } from "./TaskDetailView";
 import { taskTree } from "./tree";
 import { TaskForm } from "./TaskForm";
@@ -62,17 +63,27 @@ export function TasksView() {
 
   // The selected task stays open after it is completed or cancelled, even though the list hides it.
   const selected = taskId;
+  // The live graph follows the selected task's main task (a team's or workflow's work runs there).
+  let root = selected ? list.find((t) => t.id === selected) : undefined;
+  for (let hops = 0; root?.parent_task_id && hops < 20; hops++) {
+    const parent: string = root.parent_task_id;
+    root = list.find((t) => t.id === parent) ?? root;
+    if (root.id !== parent) break;
+  }
   return (
     <div className="page page-wide">
       <PageHeader
         title="Tasks"
         subtitle="Durable work that agents investigate, implement and review. Agents report back; you decide what happens next."
         actions={
-          adding ? null : (
-            <Button icon="plus" variant="primary" disabled={!enabled} onClick={() => setAdding(true)}>
-              New task
-            </Button>
-          )
+          <>
+            {root && enabled ? <LiveRequests projectId={projectId} rootTaskId={root.id} /> : null}
+            {adding ? null : (
+              <Button icon="plus" variant="primary" disabled={!enabled} onClick={() => setAdding(true)}>
+                New task
+              </Button>
+            )}
+          </>
         }
       />
       <div className="policy-scope">

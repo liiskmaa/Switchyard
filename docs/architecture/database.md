@@ -116,6 +116,11 @@ Constraints: a `worktree` row must have `branch` and `base_commit`. Indexes:
   `sessions` would otherwise cascade into `approvals`), requires `PRAGMA foreign_key_check` to be
   empty before committing, and switches them back on.
 
+### Unrated findings (v15)
+- Migration 0015 rebuilds `findings` so `severity` also accepts `unspecified`: a report's finding that gave no
+  severity (2026-12-08). Every row and the `findings_task` index are unchanged. No table references `findings`, so
+  foreign keys stay on.
+
 ### `agents`
 One row per detected executable and vendor.
 

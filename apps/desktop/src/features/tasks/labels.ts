@@ -44,6 +44,7 @@ export const SEVERITY_TONE: Record<Severity, Tone> = {
   medium: "warn",
   high: "error",
   critical: "error",
+  unspecified: "neutral",
 };
 
 export const AGENT_KINDS: ReadonlySet<MessageKind> = new Set([

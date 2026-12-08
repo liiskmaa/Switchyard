@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Badge, Button, ErrorNotice, Panel } from "../../components/ui";
 import { toCoreError, type CoreRequestError } from "../../lib/core";
@@ -69,6 +69,15 @@ export function SupervisorBox({ taskId }: { taskId: string }) {
   const now = useNow(1000);
   const messages = info?.messages ?? [];
   const asked = thinking ? messages[messages.length - 1] : undefined;
+  // The thread scrolls inside its own box (never the page) and follows the newest
+  // message unless the user has scrolled up to read earlier ones.
+  const threadRef = useRef<HTMLOListElement | null>(null);
+  const pinned = useRef(true);
+  const lastId = messages[messages.length - 1]?.id;
+  useEffect(() => {
+    const el = threadRef.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [lastId, messages.length, thinking]);
 
   const send = () =>
     void (async () => {
@@ -78,6 +87,7 @@ export function SupervisorBox({ taskId }: { taskId: string }) {
       try {
         await askSupervisor(taskId, text.trim());
         setText("");
+        pinned.current = true;
         q.refresh();
       } catch (e) {
         setError(toCoreError(e));
@@ -94,7 +104,16 @@ export function SupervisorBox({ taskId }: { taskId: string }) {
         deploys or approves anything.
       </p>
       {messages.length > 0 ? (
-        <ol className="supervisor-thread">
+        <ol
+          ref={threadRef}
+          className="supervisor-thread"
+          aria-label="Conversation with the supervisor"
+          tabIndex={0}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          }}
+        >
           {messages.map((m) => (
             <Message key={m.id} m={m} />
           ))}

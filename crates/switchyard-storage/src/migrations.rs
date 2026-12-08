@@ -24,6 +24,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (12, include_str!("../../../migrations/0012_workflow_tests.sql")),
     (13, include_str!("../../../migrations/0013_task_supervisor.sql")),
     (14, include_str!("../../../migrations/0014_gemini_provider.sql")),
+    (15, include_str!("../../../migrations/0015_unspecified_severity.sql")),
 ];
 
 /// First line of a migration that rebuilds tables other tables reference.
@@ -166,6 +167,64 @@ mod tests {
                      VALUES ('g', 'p1', 'w1', 'a1', 'gemini', '/w', 'stopped', 0, 0)",
                     [],
                 )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// v15: a finding may be stored with severity 'unspecified' (2026-12-08); every
+    /// finding recorded before keeps its row, its severity and the index.
+    #[test]
+    fn findings_keep_their_rows_and_accept_an_unspecified_severity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            apply_up_to(&mut c, 14);
+            c.execute_batch(
+                "INSERT INTO projects VALUES ('p1', 'demo', '/repo', 1, 1);
+                 INSERT INTO tasks (id, project_id, title, kind, priority, status, origin, created_at, updated_at)
+                     VALUES ('t1', 'p1', 'A task', 'general', 'normal', 'ready', 'operator', 1, 1);
+                 INSERT INTO messages (id, project_id, task_id, kind, sender, recipient, payload, correlation_id,
+                     delivery, created_at)
+                     VALUES ('m1', 'p1', 't1', 'findings', 'agent', 'operator', '{}', 't1', 'recorded', 1);
+                 INSERT INTO findings (id, project_id, task_id, message_id, severity, title, status, created_at)
+                     VALUES ('f1', 'p1', 't1', 'm1', 'high', 'Off by one', 'open', 1);",
+            )
+            .unwrap();
+            let refused = c.execute(
+                "INSERT INTO findings (id, project_id, task_id, message_id, severity, title, status, created_at)
+                     VALUES ('f0', 'p1', 't1', 'm1', 'unspecified', 'x', 'open', 1)",
+                [],
+            );
+            assert!(refused.is_err(), "v14 does not know 'unspecified'");
+        }
+        let storage = Storage::open(&path).unwrap();
+        storage
+            .with_conn(|c| {
+                let kept: (String, String) = c.query_row(
+                    "SELECT severity, title FROM findings WHERE id = 'f1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(kept, ("high".to_owned(), "Off by one".to_owned()));
+                c.execute(
+                    "INSERT INTO findings (id, project_id, task_id, message_id, severity, title, status, created_at)
+                         VALUES ('f2', 'p1', 't1', 'm1', 'unspecified', 'No rating', 'open', 2)",
+                    [],
+                )?;
+                let bad = c.execute(
+                    "INSERT INTO findings (id, project_id, task_id, message_id, severity, title, status, created_at)
+                         VALUES ('f3', 'p1', 't1', 'm1', 'severe', 'x', 'open', 2)",
+                    [],
+                );
+                assert!(bad.is_err(), "other values are still refused");
+                let index: i64 = c.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'findings_task'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(index, 1);
                 Ok(())
             })
             .unwrap();

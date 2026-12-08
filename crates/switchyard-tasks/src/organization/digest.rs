@@ -305,6 +305,20 @@ pub struct Reports {
     /// The mission's usage from the journal, read for this turn (ADR 0057): the
     /// budget section's figures. `None`: the summary uses the team's stored total.
     pub usage: Option<crate::usage::Breakdown>,
+    /// The checkpoint's unfinished turns ([`super::CheckpointItem::Unfinished`]),
+    /// as Core rebuilt them from its journal ([`super::recovery::render`]).
+    /// `None`: Core could not read them; the prompt says the turn ended.
+    pub recovery: Option<String>,
+    /// Whether Core wrote [`super::CONTEXT_FILE`] for this turn: long context
+    /// entries are then index lines (ADR 0063).
+    pub context_file: bool,
+    /// Entries Core wrote to [`super::KNOWLEDGE_FILE`] for this turn (what
+    /// earlier teams in the project decided and found); 0: no file.
+    pub knowledge: usize,
+    /// The project requires an independent review before delivery (M7
+    /// settings): the prompt says so before the lead plans, so its first "done"
+    /// is not refused by the review gate (2026-12-08 benchmark).
+    pub review_required: bool,
 }
 
 /// Bytes of a supervision prompt given to newly reported work, shared by the

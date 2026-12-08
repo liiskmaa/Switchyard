@@ -376,6 +376,271 @@ async fn a_dynamic_organization_supervises_corrects_and_delivers() {
     assert!(!f.repo.join(".switchyard").exists(), "the objective file was not delivered");
 }
 
+/// The real-run failure of 2026-12-07: an invalid context entry rejected the lead's whole directive,
+/// and its fresh next session could not see what it had sent. Now the next prompt carries the rejected
+/// block and the exact error, and the corrected directive applies once. (A finding sent as `decided`,
+/// the original case, is recorded as a claim since the 2026-12-08 benchmark; `superseded` is refused.)
+#[tokio::test]
+async fn a_rejected_directive_is_shown_to_the_next_fresh_lead_session_and_corrected_once() {
+    let f = fixture().await;
+    let plan = |status: &str| {
+        directive(json!({ "summary": "One specialist",
+            "agents": [{ "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Code",
+                "scope": ["src"], "capabilities": ["coding"] }],
+            "tasks": [{ "key": "code", "title": "Write it", "work": "implementation", "owner": "impl",
+                "acceptance": ["It works"] }],
+            "context": [{ "kind": "finding", "text": "REVIEW-RESULT-7 checked already", "status": status }] }))
+    };
+    let lead = json!({ "supervise": [
+        plan("superseded"),
+        plan("claim"),
+        directive(json!({ "summary": "Stop here.", "escalate": { "to": "user", "question": "Stop?" } })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) =
+        wait_org(&f, task, "the corrected plan", |o, _| o.tasks.iter().any(|t| t.key == "code")).await;
+
+    let rejected = events(&f, "organization.directive_rejected").await;
+    assert_eq!(rejected.len(), 1);
+    let error = rejected[0]["payload"]["error"].as_str().unwrap();
+    assert!(
+        error.contains("context entry 1 (kind \"finding\"): status \"superseded\" is not sent"),
+        "{error}"
+    );
+    // The corrected directive applied exactly once: one agent, one task, one finding, as a claim.
+    assert_eq!(o.agents.iter().filter(|a| a.key == "impl").count(), 1);
+    assert_eq!(o.tasks.iter().filter(|t| t.key == "code").count(), 1);
+    let findings: Vec<_> = o.context.iter().filter(|c| c.text.contains("REVIEW-RESULT-7")).collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].status, "claim");
+
+    // The second lead turn (a fresh session, ADR 0059) received the rejection and the block, whole,
+    // as the fake saved its prompt.
+    let prompts = supervision_prompts(task);
+    assert!(prompts.len() >= 2);
+    let retry = &prompts[1];
+    let at = retry
+        .find("was REJECTED and nothing in it was applied")
+        .expect("the rejection reaches the next turn");
+    let shown = &retry[at..];
+    assert!(shown.contains(error) || shown.contains("status \"superseded\" is not sent"), "{shown}");
+    assert!(shown.contains("REVIEW-RESULT-7 checked already"), "the rejected block itself: {shown}");
+    assert!(!prompts[0].contains("REJECTED"), "the first turn had nothing rejected");
+    // The project requires a review (the default): the lead knows before it plans.
+    assert!(prompts[0].contains("## Before delivery"), "{}", prompts[0]);
+}
+
+/// ADR 0059 addendum: a lead turn that dies before it sends a directive leaves its
+/// work in Core's journal; the next fresh lead session gets Switchyard's record of
+/// it (completed, failed and unfinished commands with exit codes and output ends,
+/// the files it read, its own text marked unverified), merged and deduplicated over
+/// two such turns, bounded, and nothing in it is rerun or applied.
+#[tokio::test]
+async fn an_interrupted_lead_turn_is_continued_by_the_next_fresh_session() {
+    let f = fixture().await;
+    // Shell runs without approval (the lead's session is read-only either way).
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let bash = |c: &str| format!("tool:Bash|{}", json!({ "command": c }));
+    let read = r#"tool:Read|{"file_path": "$CWD/README.md"}"#.to_owned();
+    let lead = json!({ "supervise": [
+        { "tools": [read.clone(), read.clone(), bash("echo RESULT-OK-42"), bash("failout 4 3 BAD-77"),
+            format!("started:Bash|{}", json!({ "command": "cargo build --release" }))],
+          "text": "LEAD-NOTE-A: README read; BAD-77 needs a fix.", "crash": true },
+        { "tools": [bash("echo RESULT-OK-42"), read.clone()], "text": "LEAD-NOTE-B: still checking.", "crash": true },
+        directive(json!({ "summary": "Stop here.", "escalate": { "to": "user", "question": "Stop?" } })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    // A Claude lead: the fake Claude plays a turn that dies mid-way.
+    f.client
+        .call::<WorkflowsStart>(WorkflowsStartParams {
+            task_id: task,
+            overrides: Default::default(),
+            workspace_id: None,
+            definition: Some("organization".into()),
+            lead: Some(RoleBinding { provider: "claude_code".into(), model: None }),
+        })
+        .await
+        .unwrap();
+    // Each interrupted turn waits for Resume (the user's, or the diagnostician's).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let o = loop {
+        let o = org(&f, task).await;
+        if o.question.is_some() {
+            break o;
+        }
+        if o.status == "waiting" {
+            let _ = f
+                .client
+                .call::<switchyard_protocol::methods::WorkflowsResume>(TaskIdParams { task_id: task })
+                .await;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {} {:?}", o.status, o.reason);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(o.question.unwrap().contains("Stop?"));
+
+    let prompts = supervision_prompts(task);
+    assert_eq!(prompts.len(), 3, "three fresh lead sessions");
+    assert!(!prompts[0].contains("Switchyard's record of what"), "the first turn had nothing to recover");
+    // The second session sees the first turn's record.
+    let second = &prompts[1];
+    let at =
+        second.find("Your previous supervision turn ended before Switchyard accepted").expect("recovery");
+    let r = &second[at..second[at..].find("\n## ").map_or(second.len(), |e| at + e)];
+    assert!(r.contains("- completed: `echo RESULT-OK-42`") && r.contains("| RESULT-OK-42"), "{r}");
+    assert!(r.contains("- FAILED: `failout 4 3 BAD-77` (exit 4") && r.contains("| BAD-77"), "{r}");
+    assert!(r.contains("NO RECORDED END (interrupted: it may have run partly or fully; side effects unknown): `cargo build --release`"), "{r}");
+    assert_eq!(r.matches("README.md").count(), 1, "a file read twice is listed once: {r}");
+    assert!(r.contains("Files read: README.md"), "{r}");
+    assert!(r.contains("UNVERIFIED") && r.contains("> LEAD-NOTE-A"), "{r}");
+    assert!(r.contains("Switchyard reran nothing"), "{r}");
+
+    // The third session sees both turns, merged: each command once, with its latest run.
+    let third = &prompts[2];
+    let at = third.find("Your previous 2 supervision turns ended").expect("both turns");
+    let r = &third[at..third[at..].find("\n## ").map_or(third.len(), |e| at + e)];
+    assert_eq!(r.matches("`echo RESULT-OK-42`").count(), 1, "{r}");
+    assert!(r.contains("run 2 times"), "{r}");
+    assert_eq!(r.matches("README.md").count(), 1, "{r}");
+    assert!(r.contains("`cargo build --release`") && r.contains("`failout 4 3 BAD-77`"), "{r}");
+    assert!(r.contains("> LEAD-NOTE-A") && r.contains("> LEAD-NOTE-B"), "{r}");
+    assert!(r.len() <= switchyard_tasks::organization::recovery::RECOVERY_BUDGET, "{}", r.len());
+    // Nothing was rerun: each command ran exactly as often as the lead ran it.
+    let started: Vec<String> = events(&f, "agent.tool_started")
+        .await
+        .iter()
+        .filter_map(|e| e["payload"]["command"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(started.iter().filter(|c| *c == "echo RESULT-OK-42").count(), 2, "{started:?}");
+    assert_eq!(started.iter().filter(|c| *c == "cargo build --release").count(), 1, "{started:?}");
+}
+
+/// Context v12 (2026-12-08): a team member's next turn on a task is a fresh
+/// session, not a resumed one whose history grows every turn; Core hands it
+/// its earlier turn's record (commands with results, files changed, its own
+/// text as unverified) and points it at the workspace.
+#[tokio::test]
+async fn a_members_next_turn_is_a_fresh_session_with_its_earlier_turn_recorded() {
+    let f = fixture().await;
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let bash = |c: &str| format!("tool:Bash|{}", json!({ "command": c }));
+    let coder = json!({ "implement": [
+        { "tools": ["write:src/greet.txt", bash("echo IMPL-CHECK-OK")],
+          "report": implementation("MEMBER-NOTE-1: greeting written", &["src/greet.txt"]) },
+        { "report": implementation("Corrected", &["src/greet.txt"]) },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One implementer.",
+            "agents": [{ "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Code",
+                "scope": ["src"], "capabilities": ["coding"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Write it", "work": "implementation", "owner": "impl", "scope": ["src"],
+                "description": format!("Create src/greet.txt. {}", script(&coder)), "acceptance": ["It greets"] }] })),
+        directive(json!({ "summary": "One more detail.",
+            "assessments": [{ "task": "code", "verdict": "correct", "instructions": "Add a second line.",
+                "evidence": "Read src/greet.txt.", "refs": ["src/greet.txt", "src/missing.rs"] }] })),
+        directive(json!({ "summary": "Stop here.", "escalate": { "to": "user", "question": "Stop?" } })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the escalation", |o, _| o.question.is_some()).await;
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap().task_id.unwrap();
+
+    // Two turns, two sessions: the second was started, not resumed.
+    let started: Vec<Value> = events(&f, "task.assignment_started").await;
+    let ours: Vec<&Value> = started.iter().filter(|e| e["payload"]["access"] == "write").collect();
+    assert_eq!(ours.len(), 2, "{ours:?}");
+    assert_ne!(ours[0]["payload"]["session_id"], ours[1]["payload"]["session_id"]);
+    assert!(ours.iter().all(|e| e["payload"]["resumed"] == false));
+
+    let dir = std::env::temp_dir().join("switchyard-fake-report");
+    let first = std::fs::read_to_string(dir.join(format!("{code}-implement-0.prompt"))).unwrap();
+    let second = std::fs::read_to_string(dir.join(format!("{code}-implement-1.prompt"))).unwrap();
+    assert!(!first.contains("## Your earlier turns on this task"), "a first turn has none");
+    let at = second.find("## Your earlier turns on this task").expect("the earlier turn's record");
+    let r = &second[at..];
+    assert!(
+        r.contains(
+            "You worked on this task before, in an earlier turn that ended (reported: implementation)"
+        ),
+        "{r}"
+    );
+    assert!(r.contains("- completed: `echo IMPL-CHECK-OK`") && r.contains("| IMPL-CHECK-OK"), "{r}");
+    assert!(r.contains("Files changed: src/greet.txt"), "{r}");
+    assert!(r.contains("UNVERIFIED") && r.contains("MEMBER-NOTE-1"), "{r}");
+    assert!(r.contains("git diff"), "{r}");
+    assert!(second.contains("Add a second line."), "the supervisor's instructions still lead");
+    // The code the lead named is in the context, read by Core; a missing file is said.
+    let at = second.find("## Code your supervisor pointed you to").expect("the named code");
+    let code_section = &second[at..];
+    assert!(
+        code_section.contains("### src/greet.txt:1-1")
+            && code_section.contains("    1 written by fake claude"),
+        "{code_section}"
+    );
+    assert!(code_section.contains("### src/missing.rs\n(not found in the workspace)"), "{code_section}");
+    assert!(!first.contains("## Code your supervisor pointed you to"), "the plan named none");
+    assert!(r.len() <= switchyard_tasks::organization::recovery::RECOVERY_BUDGET + 64, "{}", r.len());
+}
+
+/// 2026-12-08: a small task the lead marks `auto_accept` is accepted by Core from
+/// a clean report (complete, in scope, commands run with none failed, every
+/// criterion claimed met): the lead's next turn is about the finished scope, not
+/// a review of that report.
+#[tokio::test]
+async fn a_clean_report_on_an_auto_accept_task_needs_no_lead_review_turn() {
+    let f = fixture().await;
+    f.client
+        .call::<PoliciesSetAutoMode>(PoliciesSetAutoModeParams {
+            project_id: f.project_id,
+            enabled: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let coder = json!({ "implement": [
+        { "tools": ["write:src/greet.txt", format!("tool:Bash|{}", json!({ "command": "echo CHECKED" }))],
+          "report": implementation("Greeting written and checked", &["src/greet.txt"]) },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "A small change.",
+            "agents": [{ "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Code",
+                "scope": ["src"], "capabilities": ["coding"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Write it", "work": "implementation", "owner": "impl", "scope": ["src"],
+                "description": format!("Create src/greet.txt. {}", script(&coder)), "acceptance": ["src/greet.txt greets"],
+                "auto_accept": true }] })),
+        directive(json!({ "summary": "Stop here.", "escalate": { "to": "user", "question": "Stop?" } })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the escalation", |o, _| o.question.is_some()).await;
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap();
+    assert_eq!(code.state, "accepted");
+    let accepted =
+        o.context.iter().find(|c| c.text.contains("without a supervision turn")).expect("Core's acceptance");
+    assert_eq!(accepted.source, "core");
+    assert!(accepted.text.contains("recorded 1 commands with none failed"), "{}", accepted.text);
+    // The lead's second turn was told the scope is finished, not asked to review the report.
+    let prompts = supervision_prompts(task);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Every task in your scope is accepted or cancelled"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("Task code: "), "no review item for the accepted task");
+}
+
 #[tokio::test]
 async fn limits_reject_a_directive_and_the_supervisor_sees_why() {
     let f = fixture().await;
@@ -1365,9 +1630,19 @@ async fn usage_is_attributed_to_members_tasks_and_models_and_adds_up() {
     let (o, d) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
     let b = breakdown(&o);
 
-    let lead = member(&b, o.agents.iter().find(|a| a.reports_to.is_none()).map(|a| a.key.as_str()).unwrap());
+    let lead_key = o.agents.iter().find(|a| a.reports_to.is_none()).map(|a| a.key.clone()).unwrap();
+    let lead = member(&b, &lead_key);
     assert_eq!((lead.roles.clone(), lead.provider.as_str()), (vec!["lead".to_owned()], "claude_code"));
     assert_eq!((lead.totals.turns, lead.totals.completed, lead.totals.total_tokens), (3, 3, 300), "{lead:?}");
+    // ADR 0059: every supervision turn is a fresh session (the prompt is the
+    // whole state), so no turn resends the earlier turns' history.
+    let lead_sessions: std::collections::BTreeSet<_> = b
+        .sessions
+        .iter()
+        .filter(|s| s.owner.agent.as_deref() == Some(lead_key.as_str()))
+        .map(|s| s.session_id)
+        .collect();
+    assert_eq!(lead_sessions.len(), 3, "one session per supervision turn: {:?}", b.sessions);
     assert!(lead.totals.estimated_cost_usd.is_some_and(|c| c > 0.0));
 
     let analyst = member(&b, "analyst");
@@ -1405,11 +1680,11 @@ async fn usage_is_attributed_to_members_tasks_and_models_and_adds_up() {
         (tokens, b.total.clone()),
         "the task's usage is the mission's"
     );
-    // The retry resumed the checker's session: its turns are split by
-    // assignment, each counted once (the journal count above includes both).
+    // The retry is a fresh session (ADR 0062): each of the checker's turns is
+    // its own session, each counted once (the journal count above includes both).
     let parts: Vec<_> = b.sessions.iter().filter(|s| s.owner.agent.as_deref() == Some("checker")).collect();
     assert_eq!(parts.len(), 2, "{parts:?}");
-    assert_eq!(parts[0].session_id, parts[1].session_id, "the retry resumed the session");
+    assert_ne!(parts[0].session_id, parts[1].session_id, "the retry started a fresh session");
     assert_eq!(
         parts.iter().map(|s| (s.totals.failed, s.totals.retried)).collect::<Vec<_>>(),
         vec![(1, 0), (0, 1)]
@@ -1880,6 +2155,51 @@ async fn a_proposal_whose_turn_ends_first_is_withdrawn_and_a_late_approval_does_
 /// The lead asks for a retry of failed work: it waits for the user, survives a
 /// Core restart, and runs only after the user approves it. The retried turn
 /// still asks for what the policy asks.
+/// A team that waits only for the user's decision on a proposed intervention is
+/// not diagnosed: the user's answer is the way on (2026-12-08: a diagnosis of
+/// such a wait spent 127k tokens and changed nothing).
+#[tokio::test]
+async fn a_wait_for_the_users_decision_on_an_intervention_is_not_diagnosed() {
+    let f = fixture_with(|c| {
+        c.watchdog_interval = Duration::from_millis(100);
+        c.watchdog_limits.diagnose_after_ms = 0;
+    })
+    .await;
+    no_review_required(&f).await;
+    let analyst = json!({ "investigate": [{ "tools": [] }, { "tools": [] }] });
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One analyst", "agents": [
+            { "key": "analyst", "title": "Analyst", "kind": "specialist", "responsibility": "r", "scope": ["src"],
+              "provider": "claude_code" }],
+            "tasks": [{ "key": "audit", "title": "Audit", "work": "investigation", "owner": "analyst", "scope": ["src"],
+                "description": format!("Audit; change nothing. {}", script(&analyst)) }] })),
+        directive(json!({ "summary": "The analyst failed twice; ask the user for one more attempt.",
+            "interventions": [{ "kind": "retry", "task": "audit", "reason": "both turns ended without a report",
+                "evidence": "Switchyard: two turns, no report block" }] })),
+    ]});
+    let task = create_task(&f, format!("Audit. {}", script(&lead))).await;
+    start(&f, task).await;
+    let (o, _) = wait_org(&f, task, "the retry proposal", |o, _| o.status == "waiting").await;
+    assert!(o.reason.as_deref().unwrap().contains("wait for your decision"), "{:?}", o.reason);
+    // Many watchdog passes later, no diagnosis session was even started.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let diagnoses = f
+        .client
+        .call::<EventsList>(EventsListParams {
+            event_types: vec!["agent.turn_started".into()],
+            limit: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.payload["prompt"].as_str().is_some_and(|p| p.contains("SWITCHYARD DIAGNOSIS")))
+        .count();
+    assert_eq!(diagnoses, 0);
+    assert!(events(&f, "task.diagnosed").await.is_empty());
+}
+
 #[tokio::test]
 async fn a_leads_retry_waits_for_the_user_across_a_restart_and_the_policy_still_asks() {
     use switchyard_tasks::organization::intervene::{Requester, Status};
@@ -2243,7 +2563,23 @@ async fn a_dependent_member_gets_the_dependencys_structured_report_and_files() {
     assert!(prompt.contains(&format!("\"assignment_id\": \"{diagnose_assignment}\"")));
     assert!(prompt.contains("\"report_file\": \".switchyard/report-diagnose.md\""), "{prompt}");
     assert!(prompt.contains("Build on this evidence"));
-    assert!(prompt.contains("SWITCHYARD TASK CONTEXT v10"));
+    assert!(prompt.contains(&format!("SWITCHYARD TASK CONTEXT v{}", switchyard_tasks::CONTEXT_VERSION)));
+    // ADR 0063: the shared context in full is in the workspace, and the context names it.
+    assert!(prompt.contains("\"context_file\": \".switchyard/context.md\""), "{prompt}");
+    let ws = f
+        .client
+        .call::<switchyard_protocol::methods::WorkspacesGet>(
+            switchyard_protocol::methods::WorkspaceIdParams { workspace_id: o.workspace_id },
+        )
+        .await
+        .unwrap()
+        .workspace;
+    let shared =
+        std::fs::read_to_string(std::path::Path::new(&ws.path).join(".switchyard/context.md")).unwrap();
+    assert!(
+        shared.starts_with("<!-- Written by Switchyard") && shared.contains("Diagnose and plan"),
+        "{shared}"
+    );
     // The task without dependencies gets none of it.
     let first =
         std::fs::read_to_string(dir.join(format!("{}-investigate-0.prompt", id("diagnose")))).unwrap();
@@ -2596,4 +2932,148 @@ async fn a_pause_is_pausing_until_its_processes_exit_and_survives_a_restart() {
     resume(&f, task).await;
     resume(&f, task2).await;
     wait_org(&f, task2, "the lead decides after the restart", |o, _| o.status != "paused").await;
+}
+
+/// ADR 0063: a member's first implementation turn in which Core recorded no file
+/// change and no command goes back to the member once, without a lead turn; its
+/// next turn does the work and reaches the lead as usual.
+#[tokio::test]
+async fn a_first_turn_that_only_planned_goes_back_to_the_member() {
+    let f = fixture().await;
+    let coder = json!({ "implement": [
+        { "report": implementation("I will create src/greet.txt next", &[]) },
+        { "tool": "write:src/greet.txt", "report": implementation("Created src/greet.txt", &["src/greet.txt"]) },
+    ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One implementer.",
+            "agents": [{ "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Code",
+                "scope": ["src"], "capabilities": ["coding"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Write it", "work": "implementation", "owner": "impl", "scope": ["src"],
+                "description": format!("Create src/greet.txt. {}", script(&coder)), "acceptance": ["It greets"] }] })),
+        directive(json!({ "summary": "Stop here.", "escalate": { "to": "user", "question": "Stop?" } })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    start_led_by(&f, task, "claude_code").await;
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    assert_eq!(o.usage.supervision_turns, 2, "the plan, then the real report: no turn for the plan-only one");
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap();
+    assert_eq!(detail(&f, code.task_id.unwrap()).await.assignments.len(), 2);
+    assert!(o.context.iter().any(|c| c.text.contains("sent the task back to it once")), "{:?}", o.context);
+    let dir = std::env::temp_dir().join("switchyard-fake-report");
+    let second =
+        std::fs::read_to_string(dir.join(format!("{}-implement-1.prompt", code.task_id.unwrap()))).unwrap();
+    assert!(second.contains("Do the work now"), "{second}");
+    assert!(f.repo.exists());
+}
+
+/// ADR 0063: a new team in a project reads what the earlier, ended teams
+/// decided and found: Core writes it to `.switchyard/knowledge.md` before every
+/// turn and names it in the member's context.
+#[tokio::test]
+async fn a_new_team_gets_what_earlier_teams_in_the_project_decided() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    let team = |marker: &str, decision: &str| {
+        let coder = json!({ "implement": [
+            { "tool": "write:src/greet.txt", "report": implementation("Wrote it", &["src/greet.txt"]) } ]});
+        let lead = json!({ "supervise": [
+            directive(json!({ "summary": "One implementer.",
+                "agents": [{ "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Code",
+                    "scope": ["src"], "capabilities": ["coding"], "provider": "claude_code" }],
+                "tasks": [{ "key": "code", "title": "Write it", "work": "implementation", "owner": "impl", "scope": ["src"],
+                    "description": format!("{marker}. {}", script(&coder)), "acceptance": ["It greets"] }],
+                "context": [{ "kind": "decision", "status": "decided", "text": decision }] })),
+            directive(json!({ "summary": "ok", "assessments": [{ "task": "code", "verdict": "accept" }] })),
+            directive(json!({ "summary": "Finished. Outstanding: none.", "done": true })),
+        ]});
+        format!("{marker}. {}", script(&lead))
+    };
+    let first = create_task(&f, team("First", "GREETINGS-LIVE-IN-SRC-GREET")).await;
+    start_led_by(&f, first, "claude_code").await;
+    wait_org(&f, first, "the first team's end", |o, _| o.status == "done").await;
+
+    let second = create_task(&f, team("Second", "Another decision")).await;
+    start_led_by(&f, second, "claude_code").await;
+    let (o, _) = wait_org(&f, second, "the second team's end", |o, _| o.status == "done").await;
+    let code = o.tasks.iter().find(|t| t.key == "code").unwrap().task_id.unwrap();
+    let dir = std::env::temp_dir().join("switchyard-fake-report");
+    let prompt = std::fs::read_to_string(dir.join(format!("{code}-implement-0.prompt"))).unwrap();
+    assert!(prompt.contains("\"knowledge_file\": \".switchyard/knowledge.md\""), "{prompt}");
+    let ws = f
+        .client
+        .call::<switchyard_protocol::methods::WorkspacesGet>(
+            switchyard_protocol::methods::WorkspaceIdParams { workspace_id: o.workspace_id },
+        )
+        .await
+        .unwrap()
+        .workspace;
+    let knowledge =
+        std::fs::read_to_string(std::path::Path::new(&ws.path).join(".switchyard/knowledge.md")).unwrap();
+    assert!(knowledge.contains("GREETINGS-LIVE-IN-SRC-GREET"), "{knowledge}");
+    assert!(!knowledge.contains("Another decision"), "only ended teams: {knowledge}");
+}
+
+/// 2026-12-08 benchmark: a test run's `__pycache__/` outside the member's scope
+/// cost a correction turn. Out-of-scope files are judged from Git's view of the
+/// workspace: a file the project's ignore rules ignore is not a change of the
+/// task (here `__pycache__/`), while an untracked file no rule ignores is.
+#[tokio::test]
+async fn ignored_generated_files_are_not_outside_the_scope() {
+    let f = fixture().await;
+    no_review_required(&f).await;
+    std::fs::write(f.repo.join(".gitignore"), "__pycache__/\n").unwrap();
+    common::run_git(&f.repo, &["add", ".gitignore"]);
+    common::run_git(&f.repo, &["commit", "-q", "-m", "ignore bytecode"]);
+    let ws = f
+        .client
+        .call::<switchyard_protocol::methods::WorkspacesCreate>(
+            switchyard_protocol::methods::WorkspacesCreateParams {
+                project_id: f.project_id,
+                name: None,
+                base_ref: None,
+            },
+        )
+        .await
+        .unwrap()
+        .workspace;
+    // What a test run leaves behind, and a stray file no rule ignores.
+    let path = std::path::Path::new(&ws.path);
+    std::fs::create_dir_all(path.join("__pycache__")).unwrap();
+    std::fs::write(path.join("__pycache__/greet.cpython-311.pyc"), "bytecode").unwrap();
+    std::fs::write(path.join("notes.txt"), "stray\n").unwrap();
+
+    let coder = json!({ "implement": [
+        { "tool": "write:src/greet.txt", "report": implementation("Wrote it", &["src/greet.txt"]) } ]});
+    let lead = json!({ "supervise": [
+        directive(json!({ "summary": "One implementer.",
+            "agents": [{ "key": "impl", "title": "Implementer", "kind": "specialist", "responsibility": "Code",
+                "scope": ["src"], "capabilities": ["coding"], "provider": "claude_code" }],
+            "tasks": [{ "key": "code", "title": "Write it", "work": "implementation", "owner": "impl", "scope": ["src"],
+                "description": format!("Create src/greet.txt. {}", script(&coder)), "acceptance": ["It greets"] }] })),
+        directive(json!({ "summary": "Stop here.", "escalate": { "to": "user", "question": "Stop?" } })),
+    ]});
+    let task = create_task(&f, format!("Small change. {}", script(&lead))).await;
+    f.client
+        .call::<WorkflowsStart>(WorkflowsStartParams {
+            task_id: task,
+            overrides: Default::default(),
+            workspace_id: Some(ws.id),
+            definition: Some("organization".into()),
+            lead: Some(RoleBinding { provider: "claude_code".into(), model: None }),
+        })
+        .await
+        .unwrap();
+    let (o, _) = wait_org(&f, task, "the lead's question", |o, _| o.question.is_some()).await;
+    let outside: Vec<&str> =
+        o.context.iter().filter(|c| c.text.contains("outside its scope")).map(|c| c.text.as_str()).collect();
+    assert_eq!(outside.len(), 1, "{:?}", o.context);
+    assert!(outside[0].contains("notes.txt"), "a file no rule ignores still counts: {}", outside[0]);
+    assert!(!outside[0].contains("__pycache__"), "an ignored file is not a change: {}", outside[0]);
+    let progress: Vec<&str> = o
+        .context
+        .iter()
+        .filter(|c| c.text.starts_with("Files changed in the workspace"))
+        .map(|c| c.text.as_str())
+        .collect();
+    assert!(progress.iter().all(|t| !t.contains("__pycache__")), "{progress:?}");
 }

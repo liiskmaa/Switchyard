@@ -49,6 +49,116 @@ fn line(e: &ContextEntry) -> String {
     format!("#{} {} ({}, from {}){task}: {}", e.seq, e.kind.as_str(), e.status.as_str(), e.source, e.text)
 }
 
+/// The shared context in full, for agents to read when an index line is not
+/// enough: Core writes it into the workspace's briefing folder before every
+/// turn (Git ignores it).
+pub const CONTEXT_FILE: &str = ".switchyard/context.md";
+/// An entry longer than this is shown as its start and a pointer to
+/// [`CONTEXT_FILE`], unless it concerns the turn's own work.
+pub const INDEX_CHARS: usize = 200;
+/// The newest decisions every prompt shows in full.
+pub const FULL_DECISIONS: usize = 5;
+
+/// An entry as an index line: in full when short, else its start and where
+/// the rest is.
+fn index_line(e: &ContextEntry) -> String {
+    if e.text.chars().count() <= INDEX_CHARS {
+        return line(e);
+    }
+    let head: String = e.text.chars().take(INDEX_CHARS).collect();
+    let cut =
+        ContextEntry { text: format!("{}… [full text: {CONTEXT_FILE}]", head.trim_end()), ..e.clone() };
+    line(&cut)
+}
+
+/// The lines of `shown` (newest first): in full for entries `full` keeps and
+/// the newest [`FULL_DECISIONS`] decisions; the rest as index lines.
+fn by_reference(shown: &[ContextEntry], full: impl Fn(&ContextEntry) -> bool) -> Vec<String> {
+    let decisions: BTreeSet<i64> = shown
+        .iter()
+        .filter(|e| e.kind == ContextKind::Decision)
+        .take(FULL_DECISIONS)
+        .map(|e| e.seq)
+        .collect();
+    shown
+        .iter()
+        .map(|e| if full(e) || decisions.contains(&e.seq) { line(e) } else { index_line(e) })
+        .collect()
+}
+
+/// What earlier teams in the project decided and found (ADR 0063), for a new
+/// team to read before investigating again: derived from their shared context
+/// before every turn, never stored a second time.
+pub const KNOWLEDGE_FILE: &str = ".switchyard/knowledge.md";
+/// Earlier teams [`knowledge_file`] reads, newest first.
+pub const KNOWLEDGE_TEAMS: u32 = 5;
+/// Bytes of [`KNOWLEDGE_FILE`] at most; older entries are left out first.
+pub const MAX_KNOWLEDGE_BYTES: usize = 16 * 1024;
+const KNOWLEDGE_ENTRY_CHARS: usize = 600;
+
+/// An ended team of the same project, for [`knowledge_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierTeam {
+    pub title: String,
+    /// `done` or `cancelled`.
+    pub status: String,
+    pub entries: Vec<ContextEntry>,
+}
+
+/// The content of [`KNOWLEDGE_FILE`] and how many entries it holds, from the
+/// newest teams first: their decisions, findings and risks still in force
+/// (progress, instructions and Core's observations are about their own run).
+/// `None` when there is nothing to tell.
+pub fn knowledge_file(teams: &[EarlierTeam]) -> Option<(String, usize)> {
+    let mut s = String::from(
+        "<!-- Written by Switchyard before every turn: changes to this file are not kept. -->\n\
+         # What earlier teams in this project decided and found\n\n\
+         Each entry is as the team recorded it: verified = checked by Switchyard at the time, claim = stated by an \
+         agent, decided = decided by its supervisor. The code may have changed since: check an entry against the \
+         code before relying on it.\n",
+    );
+    let mut count = 0;
+    for team in teams {
+        let mut section = format!("\n## {} ({})\n", team.title, team.status);
+        let mut n = 0;
+        for e in current(&team.entries).iter().rev().filter(|e| {
+            e.status != ContextStatus::Superseded
+                && matches!(e.kind, ContextKind::Decision | ContextKind::Finding | ContextKind::Risk)
+        }) {
+            let text: String = e.text.chars().take(KNOWLEDGE_ENTRY_CHARS).collect();
+            let cut = if text.len() < e.text.len() { "…" } else { "" };
+            let line = format!("- {} ({}): {}{cut}\n", e.kind.as_str(), e.status.as_str(), text.trim_end());
+            if s.len() + section.len() + line.len() > MAX_KNOWLEDGE_BYTES {
+                break;
+            }
+            section.push_str(&line);
+            n += 1;
+        }
+        if n > 0 {
+            s.push_str(&section);
+            count += n;
+        }
+        if s.len() >= MAX_KNOWLEDGE_BYTES - 256 {
+            break;
+        }
+    }
+    (count > 0).then_some((s, count))
+}
+
+/// The content of [`CONTEXT_FILE`]: every entry in force, newest first.
+pub fn context_file(entries: &[ContextEntry]) -> String {
+    let mut s = String::from(
+        "<!-- Written by Switchyard before every turn: changes to this file are not kept. -->\n\
+         # Shared engineering context\n\n\
+         Newest first. verified = checked by Switchyard, claim = stated by an agent, proposal, decided = decided by a \
+         supervisor. Replaced entries are left out.\n\n",
+    );
+    for e in current(entries).iter().rev().filter(|e| e.status != ContextStatus::Superseded) {
+        s.push_str(&format!("- {}\n", line(e)));
+    }
+    s
+}
+
 /// The tasks under `root` (inclusive), depth first.
 fn subtree<'a>(state: &'a OrgState, root: &str) -> Vec<&'a OrgTask> {
     let mut out = Vec::new();
@@ -149,6 +259,77 @@ pub fn render_supervisor(
         ));
     }
     p.push_str(&crate::context::instructions_note(project_instructions, None));
+    if reports.knowledge > 0 {
+        p.push_str(&format!(
+            "\nEarlier teams in this project left {} decisions, findings and risks in `{KNOWLEDGE_FILE}`. Read it \
+             before you plan an investigation: what they established may make it smaller or unnecessary. Each entry \
+             may be outdated; check it against the code before relying on it.\n",
+            reports.knowledge
+        ));
+    }
+    if reports.review_required {
+        p.push_str(
+            "\n## Before delivery\nThis project requires an independent review of the final content. Switchyard \
+             refuses \"done\" until a review task, owned by a specialist who did not do the work and depending on \
+             all other work, has approved the content as it is now (an approval of an earlier version does not \
+             count). Plan that review task together with the work, and say \"done\" only after it approved.\n",
+        );
+    }
+    p.push_str(&format!(
+        "\n## How to answer\nYou may read the workspace to check the work; do not change files (this session \
+         is read-only) and do not start sub-agents yourself. Do not poll or sleep inside your turn (no `sleep` \
+         loops, no waiting for a process): run a check once, in the foreground with a time limit; Switchyard starts \
+         your next turn when a member reports or something changes. End your final message with exactly one block \
+         (at most {MAX_DIRECTIVE_BYTES} bytes of JSON); put at most a few lines before it, since Switchyard keeps \
+         at most 64 KB of a message and a longer one loses the block's end:\n\
+```switchyard-org\n\
+{{\"summary\": \"what you decided and why\",\n\
+ \"agents\": [{{\"key\": \"docs\", \"title\": \"Documentation specialist\", \"kind\": \"specialist\", \"reports_to\": \"{me}\",\n\
+   \"responsibility\": \"...\", \"scope\": [\"docs/\"], \"capabilities\": [\"documentation\"], \"provider\": \"optional\", \"model\": \"optional\"}}],\n\
+ \"tasks\": [{{\"key\": \"write-docs\", \"title\": \"...\", \"description\": \"...\", \"work\": \"documentation\", \"owner\": \"docs\",\n\
+   \"scope\": [\"docs/\"], \"acceptance\": [\"...\"], \"depends_on\": [\"other-task-key\"], \"continues\": \"task-key it finishes or fixes\",\n\
+   \"refs\": [\"src/file.rs:120-180\"], \"auto_accept\": false}}],\n\
+ \"assessments\": [{{\"task\": \"key\", \"verdict\": \"accept|correct|reassign|cancel\", \"instructions\": \"...\", \"to\": \"agent key\", \"evidence\": \"...\",\n\
+   \"refs\": [\"src/file.rs:120-180\"]}}],\n\
+ \"context\": [{{\"kind\": \"decision|finding|risk|progress\", \"text\": \"...\", \"status\": \"claim|proposal, or decided for a decision\", \"supersedes\": 12}}],\n\
+ \"escalate\": {{\"to\": \"supervisor|user\", \"question\": \"...\"}},\n\
+ \"interventions\": [{{\"kind\": \"retry\", \"task\": \"key\", \"reason\": \"...\", \"evidence\": \"...\"}}],\n\
+ \"done\": false}}\n\
+```\n\
+Work kinds: implementation, investigation, documentation, testing, review (owned by a specialist), and \
+coordination (owned by a supervisor who reports to you; it breaks that part down itself). Omit what you do not \
+need. \"refs\" (on a task, or on a correct or reassign assessment) names the code its owner needs that you \
+already found: files or \"path:FROM-TO\" line ranges, at most 8. Switchyard puts their text in the owner's \
+context, so it does not search for it; name only what the work needs. For a small, well-specified \
+implementation, documentation, testing or investigation task whose acceptance criteria its owner can check by \
+running commands, \"auto_accept\": true lets Switchyard accept a clean report without a turn of yours: a complete \
+report that claims every criterion met, nothing changed outside the task's scope, and commands run with none \
+failed or unfinished in Switchyard's record. Anything else comes to you as usual; the objective passes the \
+review gate if the project requires one, and the user's delivery approval. A review task starts only after the other open work in its area is finished, so to have a fix reviewed \
+again, add the fix and assess the review \"correct\". Resolve ordinary engineering decisions yourself; escalate only what is consequential or unresolved. \
+Stay on the objective: your first plan is the agreed scope. After it, every new implementation or coordination \
+task must name in \"continues\" the agreed task it finishes or fixes; one that continues none is new scope, and \
+it waits for the user's approval before anything starts (investigation, documentation, testing and review do not \
+need it). Do not grow the work beyond the objective's acceptance criteria. \
+When the objective's criteria are met, say \"done\": true. \
+To run a task in your scope once more past its correction limit, or on a provider Switchyard marked out, ask the \
+user with an intervention of kind \"retry\": it runs only if the user approves it. Switchyard interrupts a turn \
+that keeps failing the same command with nothing changed, and the user may interrupt, cancel or reassign work; \
+you review interrupted work like any report. \
+The directive does not grant permissions: every tool request still goes through Switchyard's policies, and \
+only the user approves delivery.",
+        me = checkpoint.supervisor,
+    ));
+    p.push_str("\n## Providers and models Switchyard can run\n");
+    for a in available {
+        p.push_str(&format!("- {a}\n"));
+    }
+    // Everything above is the same on every turn of this supervisor (ADR 0063):
+    // consecutive fresh sessions read it from the provider's cache instead of
+    // writing it again. Everything below is this turn's state.
+    p.push_str(
+        "\n# This turn\nThe state below is current as of this turn; it replaces anything you may remember.\n",
+    );
     if let Some(t) = task {
         p.push_str(&format!("\n## Your scope: {} (task key {})\n", t.title, t.key));
         if let Some(d) = &t.description {
@@ -223,8 +404,22 @@ pub fn render_supervisor(
     p.push_str("\n## What needs your attention now\n");
     let reported = checkpoint.items.iter().filter(|i| matches!(i, CheckpointItem::Reported { .. })).count();
     let brief_budget = (REPORTS_BUDGET / reported.max(1)).max(MIN_BRIEF);
+    // All unfinished turns are one section (deduplicated across them), at the first.
+    let mut recovered = false;
     for item in &checkpoint.items {
         let text = match item {
+            CheckpointItem::Unfinished { .. } if recovered => continue,
+            CheckpointItem::Unfinished { why, .. } => {
+                recovered = true;
+                match &reports.recovery {
+                    Some(section) => section.trim_end().to_owned(),
+                    None => format!(
+                        "Your previous supervision turn ended before Switchyard accepted a directive from it \
+                         ({why}); nothing from it was applied. Switchyard could not read its record of that \
+                         turn: check the workspace before relying on anything it may have done."
+                    ),
+                }
+            }
             CheckpointItem::Plan => {
                 "Break your scope down: decide which agents you need (only what the work requires; a small \
                  change may need one specialist) and give each task an owner, a scope and acceptance criteria."
@@ -250,7 +445,11 @@ pub fn render_supervisor(
                 }
                 s.push_str(
                     "\n  Evaluate it against its acceptance criteria and the evidence (read the files), not \
-                     the report alone, then accept, correct, reassign or cancel it.",
+                     the report alone, then accept, correct, reassign or cancel it. Switchyard's record of the \
+                     member's commands (exit codes, the end of failed output) is verified: do not run its builds, \
+                     lints or tests again to confirm them. Run a check yourself only when that record is missing, a \
+                     command failed or has no recorded end, or the files changed after it ran, and then only the \
+                     narrowest command that answers your question.",
                 );
                 s
             }
@@ -258,14 +457,27 @@ pub fn render_supervisor(
                 format!("Task {task}: Switchyard observed that {text}, and interrupted that turn. Decide how to continue.")
             }
             CheckpointItem::Escalated { from, question } => format!("{from} escalates to you: {question}"),
-            CheckpointItem::Answer { text } => format!("The user answered your escalation: {text}"),
-            CheckpointItem::Rejected { error } => {
-                format!(
-                    "Your previous directive was rejected and changed nothing: {error}. Send a corrected one. \
+            CheckpointItem::Answer { text, question } => match question {
+                Some(q) => format!("You asked the user: {q}\n  The user answered: {text}"),
+                None => format!("The user answered your escalation: {text}"),
+            },
+            CheckpointItem::Rejected { error, directive } => match directive {
+                Some(block) => format!(
+                    "Your directive from the previous turn was REJECTED and nothing in it was applied: no agent, \
+                     task, assessment, context entry, escalation or intervention in it exists. Rejected because: \
+                     {error}.\n  This is the rejected directive as you sent it:\n  ```json\n{block}\n  ```\n  It \
+                     holds the results of that turn's work. Unless the state above contradicts it, send it again \
+                     with only what the error names corrected; do not repeat the investigation, review or checks \
+                     that led to it. Your earlier accepted directives still stand: the agents and tasks listed above \
+                     exist already, so do not send them again."
+                ),
+                None => format!(
+                    "Your previous directive (from an earlier turn, not shown here) was rejected and changed \
+                     nothing: {error}. Send a new one that avoids this. \
                      Your earlier accepted directives still stand: the agents and tasks listed above exist \
                      already, so do not send them again."
-                )
-            }
+                ),
+            },
             CheckpointItem::Instruction { from, text } => {
                 format!("{from} sent your finished scope back: {text}")
             }
@@ -278,17 +490,42 @@ pub fn render_supervisor(
     }
     let relevant: BTreeSet<String> = subtree(state, &checkpoint.task).iter().map(|t| t.key.clone()).collect();
     let anc = ancestors(state, &checkpoint.task);
-    let shown: Vec<String> = current(entries)
-        .iter()
+    // The objective and its criteria are in this prompt already (scope or overall
+    // objective, and the objective file).
+    let shown: Vec<ContextEntry> = current(entries)
+        .into_iter()
         .filter(|e| e.status != ContextStatus::Superseded)
+        .filter(|e| !matches!(e.kind, ContextKind::Criterion))
+        .filter(|e| {
+            !(e.kind == ContextKind::Objective && (checkpoint.task == ROOT || objective_file.is_some()))
+        })
         .filter(|e| match &e.task {
             None => true,
             Some(t) => relevant.contains(t) || anc.contains(t),
         })
         .rev()
         .take(60)
-        .map(line)
         .collect();
+    // ADR 0063: with the full context in its file, long entries the turn does not
+    // decide on are index lines.
+    let focus: BTreeSet<&str> = checkpoint
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            CheckpointItem::Reported { task, .. } | CheckpointItem::Observed { task, .. } => {
+                Some(task.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let shown: Vec<String> = if reports.context_file {
+        by_reference(&shown, |e| {
+            e.task.as_deref().is_some_and(|t| focus.contains(t))
+                || matches!(e.kind, ContextKind::Escalation | ContextKind::Disagreement)
+        })
+    } else {
+        shown.iter().map(line).collect()
+    };
     if reports.files && !reports.digests.is_empty() {
         p.push_str(
             "\n## Members' full reports\nSwitchyard writes each member's last report on a task in your scope, with \
@@ -302,12 +539,14 @@ pub fn render_supervisor(
         }
     }
     p.push_str("\n## Shared engineering context (newest first; verified = checked by Switchyard, claim = stated by an agent)\n");
+    if reports.context_file {
+        p.push_str(&format!(
+            "Every entry in full is in `{CONTEXT_FILE}`; a line that ends with a pointer to it shows only the \
+             entry's start. Read the file when an entry matters to your decision.\n"
+        ));
+    }
     for l in shown {
         p.push_str(&format!("{l}\n"));
-    }
-    p.push_str("\n## Providers and models Switchyard can run\n");
-    for a in available {
-        p.push_str(&format!("- {a}\n"));
     }
     let l = &state.limits;
     p.push_str(&format!(
@@ -336,40 +575,6 @@ pub fn render_supervisor(
         super::BUDGET_WARN_PERCENT,
         state.spent_budget().is_some(),
     ));
-    p.push_str(&format!(
-        "\n## How to answer\nYou may read the workspace to check the work; do not change files (this session \
-         is read-only) and do not start sub-agents yourself. End your final message with exactly one block \
-         (at most {MAX_DIRECTIVE_BYTES} bytes of JSON); put at most a few lines before it, since Switchyard keeps \
-         at most 64 KB of a message and a longer one loses the block's end:\n\
-```switchyard-org\n\
-{{\"summary\": \"what you decided and why\",\n\
- \"agents\": [{{\"key\": \"docs\", \"title\": \"Documentation specialist\", \"kind\": \"specialist\", \"reports_to\": \"{me}\",\n\
-   \"responsibility\": \"...\", \"scope\": [\"docs/\"], \"capabilities\": [\"documentation\"], \"provider\": \"optional\", \"model\": \"optional\"}}],\n\
- \"tasks\": [{{\"key\": \"write-docs\", \"title\": \"...\", \"description\": \"...\", \"work\": \"documentation\", \"owner\": \"docs\",\n\
-   \"scope\": [\"docs/\"], \"acceptance\": [\"...\"], \"depends_on\": [\"other-task-key\"], \"continues\": \"task-key it finishes or fixes\"}}],\n\
- \"assessments\": [{{\"task\": \"key\", \"verdict\": \"accept|correct|reassign|cancel\", \"instructions\": \"...\", \"to\": \"agent key\", \"evidence\": \"...\"}}],\n\
- \"context\": [{{\"kind\": \"decision|finding|risk|progress\", \"text\": \"...\", \"status\": \"claim|proposal|decided\", \"supersedes\": 12}}],\n\
- \"escalate\": {{\"to\": \"supervisor|user\", \"question\": \"...\"}},\n\
- \"interventions\": [{{\"kind\": \"retry\", \"task\": \"key\", \"reason\": \"...\", \"evidence\": \"...\"}}],\n\
- \"done\": false}}\n\
-```\n\
-Work kinds: implementation, investigation, documentation, testing, review (owned by a specialist), and \
-coordination (owned by a supervisor who reports to you; it breaks that part down itself). Omit what you do not \
-need. A review task starts only after the other open work in its area is finished, so to have a fix reviewed \
-again, add the fix and assess the review \"correct\". Resolve ordinary engineering decisions yourself; escalate only what is consequential or unresolved. \
-Stay on the objective: your first plan is the agreed scope. After it, every new implementation or coordination \
-task must name in \"continues\" the agreed task it finishes or fixes; one that continues none is new scope, and \
-it waits for the user's approval before anything starts (investigation, documentation, testing and review do not \
-need it). Do not grow the work beyond the objective's acceptance criteria. \
-When the objective's criteria are met, say \"done\": true. \
-To run a task in your scope once more past its correction limit, or on a provider Switchyard marked out, ask the \
-user with an intervention of kind \"retry\": it runs only if the user approves it. Switchyard interrupts a turn \
-that keeps failing the same command with nothing changed, and the user may interrupt, cancel or reassign work; \
-you review interrupted work like any report. \
-The directive does not grant permissions: every tool request still goes through Switchyard's policies, and \
-only the user approves delivery.",
-        me = checkpoint.supervisor,
-    ));
     p
 }
 
@@ -392,6 +597,19 @@ pub struct OrgBrief {
     /// ([`OBJECTIVE_FILE`]), when Core wrote it for this turn (context v5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective_file: Option<String>,
+    /// Workspace-relative path of the shared context in full ([`CONTEXT_FILE`]),
+    /// when Core wrote it for this turn: long `shared_context` entries are then
+    /// index lines (context v13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_file: Option<String>,
+    /// Workspace-relative path of [`KNOWLEDGE_FILE`], when Core wrote it for
+    /// this turn (context v13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_file: Option<String>,
+    /// Code the supervisor named for this work (directive `refs`); Core puts
+    /// their text in the context's `references` section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
 }
 
 /// The folder Core writes into an organization's workspace. Its own
@@ -444,9 +662,34 @@ pub fn worker_brief(
     if !root.acceptance.is_empty() {
         objective.push_str(&format!(" (done when: {})", root.acceptance.join("; ")));
     }
+    let shared: Vec<String> = worker_entries(state, task, entries).iter().map(line).collect();
+    Some(OrgBrief {
+        objective,
+        your_role: format!("{} (key {})", owner.title, owner.key),
+        responsibility: owner.responsibility.clone(),
+        scope: if t.work.changes_files() { t.scope.clone() } else { Vec::new() },
+        supervisor,
+        instructions: instructions.to_vec(),
+        shared_context: shared,
+        objective_file: None,
+        context_file: None,
+        knowledge_file: None,
+        refs: if t.work == super::WorkKind::Coordination { Vec::new() } else { t.refs.clone() },
+    })
+}
+
+/// The `shared_context` of `task`'s brief once Core wrote [`CONTEXT_FILE`]
+/// (ADR 0063): the task's own entries and the newest decisions in full, long
+/// others as index lines.
+pub fn worker_context_index(state: &OrgState, task: &str, entries: &[ContextEntry]) -> Vec<String> {
+    by_reference(&worker_entries(state, task, entries), |e| e.task.as_deref() == Some(task))
+}
+
+/// The entries a specialist on `task` sees, newest first.
+fn worker_entries(state: &OrgState, task: &str, entries: &[ContextEntry]) -> Vec<ContextEntry> {
     let anc = ancestors(state, task);
-    let shared: Vec<String> = current(entries)
-        .iter()
+    current(entries)
+        .into_iter()
         .filter(|e| e.status != ContextStatus::Superseded)
         .filter(|e| {
             matches!(
@@ -465,16 +708,5 @@ pub fn worker_brief(
         .filter(|e| !(e.kind == ContextKind::Instruction && e.task.as_deref() == Some(task)))
         .rev()
         .take(30)
-        .map(line)
-        .collect();
-    Some(OrgBrief {
-        objective,
-        your_role: format!("{} (key {})", owner.title, owner.key),
-        responsibility: owner.responsibility.clone(),
-        scope: if t.work.changes_files() { t.scope.clone() } else { Vec::new() },
-        supervisor,
-        instructions: instructions.to_vec(),
-        shared_context: shared,
-        objective_file: None,
-    })
+        .collect()
 }

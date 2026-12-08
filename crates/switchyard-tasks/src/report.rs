@@ -137,6 +137,10 @@ impl ReportKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportFinding {
+    /// Optional: a finding without one is [`Severity::Unspecified`], never a
+    /// rating Switchyard made up (2026-12-08: a useful report was discarded,
+    /// and its task run again, for a missing severity).
+    #[serde(default = "unspecified")]
     pub severity: Severity,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +155,51 @@ pub struct ReportFinding {
     /// from (context v7). A claim, like the rest of the report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+}
+
+fn unspecified() -> Severity {
+    Severity::Unspecified
+}
+
+/// Each finding's shape, before the report is decoded, so that a usable
+/// finding is not lost over a naming detail and a missing essential field is
+/// named precisely:
+/// - `"finding"` holding the statement (the key agents used for it in the
+///   2026-12-08 benchmark, twice) is read as `"title"` when there is no title;
+/// - a finding without a statement is refused, naming the finding and the field;
+/// - a severity that is not one of the known values is refused, naming them.
+fn check_findings(obj: &mut serde_json::Map<String, Value>) -> Result<(), ReportError> {
+    let Some(Value::Array(findings)) = obj.get_mut("findings") else { return Ok(()) };
+    for (i, f) in findings.iter_mut().enumerate() {
+        let n = i + 1;
+        let Some(f) = f.as_object_mut() else {
+            return Err(ReportError::Invalid(format!("finding {n} is not a JSON object")));
+        };
+        if !f.contains_key("title")
+            && let Some(Value::String(statement)) = f.remove("finding")
+        {
+            f.insert("title".into(), Value::String(statement));
+        }
+        if !f.get("title").is_some_and(Value::is_string) {
+            return Err(ReportError::Invalid(format!(
+                "finding {n} has no \"title\": its one-line statement is required (the other fields are optional)"
+            )));
+        }
+        match f.get("severity") {
+            None | Some(Value::Null) => {
+                f.remove("severity");
+            }
+            Some(Value::String(s)) if s.parse::<Severity>().is_ok() => {}
+            Some(other) => {
+                let known: Vec<&str> = Severity::ALL.iter().map(|s| s.as_str()).collect();
+                return Err(ReportError::Invalid(format!(
+                    "finding {n}: severity {other} is not one of {}; leave it out if you cannot rate it",
+                    known.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How a test the agent ran ended, by its own account (context v7). Core
@@ -313,6 +362,7 @@ pub fn parse_report(text: &str, role: Role) -> Result<Report, ReportError> {
     unexpected.sort();
     let mut known = obj.clone();
     known.retain(|k, _| KNOWN.contains(&k.as_str()));
+    check_findings(&mut known)?;
     let mut report: Report =
         serde_json::from_value(Value::Object(known)).map_err(|e| ReportError::Invalid(e.to_string()))?;
     report.unexpected_fields = unexpected;
@@ -451,6 +501,74 @@ fn validate(r: &Report, role: Role) -> Result<(), ReportError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-08 benchmark: a useful report was discarded, and its task run
+    /// again, because a finding had no severity (and named its statement
+    /// "finding"). Severity is optional and stays unrated; the statement is the
+    /// one essential field, and its absence is named precisely.
+    #[test]
+    fn a_finding_needs_its_statement_but_not_a_severity() {
+        let report = |findings: &str| {
+            format!(
+                "```switchyard-report\n{{\"type\": \"findings\", \"summary\": \"s\", \"findings\": {findings}}}\n```"
+            )
+        };
+        let parse = |f: &str| parse_report(&report(f), Role::Investigate);
+        // With a severity: as before.
+        let r = parse(r#"[{"severity": "high", "title": "Off by one", "path": "src/a.rs"}]"#).unwrap();
+        assert_eq!((r.findings[0].severity, r.findings[0].title.as_str()), (Severity::High, "Off by one"));
+        // Without one: kept, unrated, every other field intact.
+        let r =
+            parse(r#"[{"title": "Tries is 5", "evidence": "client.py:5", "path": "client.py", "line": 5}]"#)
+                .unwrap();
+        let f = &r.findings[0];
+        assert_eq!(f.severity, Severity::Unspecified);
+        assert_eq!(
+            (f.evidence.as_deref(), f.path.as_deref(), f.line),
+            (Some("client.py:5"), Some("client.py"), Some(5))
+        );
+        assert_eq!(serde_json::to_value(f).unwrap()["severity"], "unspecified");
+        // Sent as "unspecified", or null: the same.
+        for s in [r#""unspecified""#, "null"] {
+            let r = parse(&format!(r#"[{{"severity": {s}, "title": "t"}}]"#)).unwrap();
+            assert_eq!(r.findings[0].severity, Severity::Unspecified, "{s}");
+        }
+        // The benchmark's report: the statement under "finding", no severity.
+        let r = parse(r#"[{"finding": "Default is 5 tries", "evidence": "client.py:5"}]"#).unwrap();
+        assert_eq!(
+            (r.findings[0].title.as_str(), r.findings[0].severity),
+            ("Default is 5 tries", Severity::Unspecified)
+        );
+        // A title wins over "finding"; the other key is left alone (and ignored).
+        let r = parse(r#"[{"title": "T", "finding": "F"}]"#).unwrap();
+        assert_eq!(r.findings[0].title, "T");
+        // A severity that is not one of the values: refused, naming them.
+        let e = parse(r#"[{"title": "t"}, {"severity": "severe", "title": "u"}]"#).unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "finding 2: severity \"severe\" is not one of info, low, medium, high, critical, unspecified"
+            ),
+            "{e}"
+        );
+        let e = parse(r#"[{"severity": 3, "title": "t"}]"#).unwrap_err().to_string();
+        assert!(e.contains("finding 1: severity 3 is not one of"), "{e}");
+        // The statement is essential: refused, naming the finding and the field.
+        let e = parse(r#"[{"title": "ok"}, {"severity": "low", "evidence": "x"}]"#).unwrap_err().to_string();
+        assert!(e.contains("finding 2 has no \"title\""), "{e}");
+        let e = parse(r#"[{"title": "   "}]"#).unwrap_err().to_string();
+        assert!(e.contains("a finding has no title"), "an empty title is still refused: {e}");
+        let e = parse(r#"["just text"]"#).unwrap_err().to_string();
+        assert!(e.contains("finding 1 is not a JSON object"), "{e}");
+        // The rest of the schema is as strict as before.
+        let e = parse_report("```switchyard-report\n{\"type\": \"findings\"}\n```", Role::Investigate)
+            .unwrap_err();
+        assert!(e.to_string().contains("summary"), "{e}");
+        // A stored finding from before (always rated) still loads; one without a rating loads unrated.
+        let old: ReportFinding = serde_json::from_str(r#"{"severity": "low", "title": "t"}"#).unwrap();
+        assert_eq!(old.severity, Severity::Low);
+        let unrated: ReportFinding = serde_json::from_str(r#"{"title": "t"}"#).unwrap();
+        assert_eq!(unrated.severity, Severity::Unspecified);
+    }
 
     fn wrap(json: &str) -> String {
         format!("Here is my work.\n\n```switchyard-report\n{json}\n```\n")

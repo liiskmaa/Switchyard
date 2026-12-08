@@ -427,6 +427,7 @@ impl Protocol {
                         exit_code: None,
                         run_ms: None,
                         stderr: None,
+                        size: None,
                     });
                 }
                 self.tools.clear();
@@ -574,6 +575,9 @@ impl Protocol {
                     input_truncated,
                     command,
                     cwd,
+                    // ACP names no request; no file target is derived for Gemini.
+                    request_id: None,
+                    target: None,
                 });
             }
             Some("tool_call_update") => {
@@ -593,6 +597,7 @@ impl Protocol {
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(content_text).collect::<Vec<_>>().join("\n"))
                     .unwrap_or_default();
+                let size = crate::event::OutputSize::of(&[&output]);
                 let (output, output_truncated) = crate::event::truncate_middle(&output, MAX_TOOL_OUTPUT);
                 step.event(AgentEvent::ToolFinished {
                     tool_use_id: id,
@@ -603,6 +608,7 @@ impl Protocol {
                     exit_code: None,
                     run_ms: None,
                     stderr: None,
+                    size: Some(size),
                 });
             }
             Some("current_mode_update") => {

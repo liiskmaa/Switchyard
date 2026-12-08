@@ -2463,12 +2463,16 @@ async fn an_invalid_severity_is_repaired_and_the_corrected_report_accepted() {
         .filter_map(|m| m.payload["text"].as_str())
         .collect();
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].contains("unknown variant `minor`") && notes[0].contains(ALLOWED), "{}", notes[0]);
+    assert!(
+        notes[0].contains("severity \"minor\" is not one of") && notes[0].contains(ALLOWED),
+        "{}",
+        notes[0]
+    );
     // Evidence: the rejection and nudge, and every message in order.
     let repairs = lines(&h.core.dir.path().join("evidence/repairs.jsonl"));
     assert_eq!(repairs.len(), 1);
     assert_eq!(repairs[0]["nudge"], 1);
-    assert!(repairs[0]["error"].as_str().unwrap().contains("unknown variant `minor`"));
+    assert!(repairs[0]["error"].as_str().unwrap().contains("severity \"minor\" is not one of"));
     let kinds: Vec<String> = lines(&h.core.dir.path().join("evidence/messages.jsonl"))
         .iter()
         .filter(|m| m["phase"] == "Review by claude_code")
@@ -2964,14 +2968,20 @@ async fn fake_correction_cycle_carries_review_findings_to_the_next_implementatio
         .unwrap();
     let received = fake_codex_received(&native);
     let correction_prompt = received.last().unwrap();
-    assert!(correction_prompt.starts_with(journaled.as_str()), "Codex received what Core journaled");
-    // The context is the first JSON object in the prompt (instructions follow it).
-    let sent: serde_json::Value =
-        serde_json::Deserializer::from_str(&correction_prompt[correction_prompt.find('{').unwrap()..])
-            .into_iter()
-            .next()
-            .unwrap()
-            .unwrap();
+    // The journal keeps the prompt's first line and its task part (ADR 0063: the
+    // fixed instructions before "# This task" are left out of the record).
+    let (first, task_part) =
+        journaled.split_once("\n[fixed instructions left out of this record]\n").unwrap();
+    assert!(correction_prompt.starts_with(first), "Codex received what Core journaled");
+    assert!(correction_prompt.contains(task_part), "Codex received what Core journaled");
+    // The context is the JSON block after "# This task" (the report example comes before it).
+    let json_at = correction_prompt.find("\n# This task\n").unwrap();
+    let json_at = json_at + correction_prompt[json_at..].find("```json\n").unwrap() + 8;
+    let sent: serde_json::Value = serde_json::Deserializer::from_str(&correction_prompt[json_at..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
     assert_eq!(sent["assignment_id"], implements[1].id.to_string());
     assert_eq!(
         sent["review_findings"], review_findings,
@@ -3089,8 +3099,8 @@ async fn fake_correction_cycle_carries_review_findings_to_the_next_implementatio
 }
 
 /// The parser error Core records for a findings report with severity `minor`.
-const MINOR_SEVERITY_ERROR: &str = "the report is not valid: unknown variant `minor`, expected one of `info`, \
-                                    `low`, `medium`, `high`, `critical`";
+const MINOR_SEVERITY_ERROR: &str = "the report is not valid: finding 1: severity \"minor\" is not one of info, \
+                                    low, medium, high, critical, unspecified; leave it out if you cannot rate it";
 
 /// Report repair with a fake agent (no real sessions): an investigation
 /// report with the invalid severity `minor` is rejected by Core, the exact

@@ -9,7 +9,7 @@ approves. Decisions: ADRs 0035 (model, authority, selection) and 0036 (supervisi
 ```text
 Objective (root task) ── organization@1 workflow ── organizations row (pure state)
   Organization: agents          Task graph: organization tasks           Runtime
-  lead (supervisor) ──────────► objective (coordination) ── M6 task      supervisor session (read-only, resumed)
+  lead (supervisor) ──────────► objective (coordination) ── M6 task      supervisor session (read-only, fresh each turn)
     ├─ impl (specialist) ─────► code (implementation) ───── M6 subtask ─► assignment org:code#n ─► session
     └─ docs-lead (supervisor) ► docs (coordination) ─────── M6 subtask
          └─ writer ───────────► api-docs (documentation) ── M6 subtask ─► assignment org:api-docs#n
@@ -80,7 +80,7 @@ Objective (root task) ── organization@1 workflow ── organizations row (p
 | models | reported | the installed CLI (`agents.models`) |
 | reasoning, coding, research, review, documentation, testing, long-context; relative cost/speed | configured | the user's estimates (Projects → *Agent teams*) |
 
-Every agent needs verified permission routing; supervisors need verified resumption. The user's
+Every agent needs verified permission routing; supervisors start a fresh session every turn (ADR 0059). The user's
 override for a skill wins; then the supervisor's request (if installed, offered and eligible); then the
 best score on the user's estimates, preferring a different provider from the implementer for review
 work, then lower cost. Without estimates the choice says so ("no skill estimates are configured").

@@ -62,6 +62,7 @@ pub(crate) fn evaluate_command(
             category: OperationCategory::Shell,
             paths: Vec::new(),
             command: Some(command_line(argv)),
+            cwd: None,
             background: false,
             unexpected_fields: Vec::new(),
             problem: None,

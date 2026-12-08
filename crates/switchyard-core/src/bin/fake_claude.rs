@@ -59,6 +59,8 @@ struct Fake {
     /// Running session total, like the real CLI's `total_cost_usd`.
     total_cost_usd: f64,
     request_seq: u32,
+    /// The current task step's `context_tokens` (reported on its assistant messages).
+    context_tokens: Option<u64>,
     /// User messages that arrived while a turn ran (processed next).
     queued: Vec<Value>,
     /// The task scenario of this process (`[fake:report:HEX]`).
@@ -140,6 +142,7 @@ fn main() {
         last_error: false,
         total_cost_usd: 0.0,
         request_seq: 0,
+        context_tokens: None,
         queued: Vec::new(),
         task: report::TaskScript::default(),
     };
@@ -205,9 +208,15 @@ impl Fake {
     }
 
     fn assistant_text(&self, text: &str) {
-        out(&self.base(json!({"type": "assistant", "parent_tool_use_id": null, "message": {
+        let mut v = json!({"type": "assistant", "parent_tool_use_id": null, "message": {
             "id": format!("msg_fake_{}", uuid::Uuid::now_v7().simple()), "type": "message", "role": "assistant",
-            "model": "fake-model", "content": [{"type": "text", "text": text}]}})));
+            "model": "fake-model", "content": [{"type": "text", "text": text}]}});
+        // A step's `context_tokens`: the request's usage, as the real CLI reports it.
+        if let Some(n) = self.context_tokens {
+            v["message"]["usage"] = json!({"input_tokens": 10, "cache_read_input_tokens": n.saturating_sub(10),
+                "cache_creation_input_tokens": 0, "output_tokens": 20});
+        }
+        out(&self.base(v));
     }
 
     /// An API error as 2.1.332 reports it (ADR 0049): the unified limit's
@@ -408,6 +417,18 @@ impl Fake {
         Ok(())
     }
 
+    /// A tool call that starts and never ends (`started:NAME|JSON`): the tool_use
+    /// only, as a CLI that dies mid-call leaves it.
+    fn started_tool(&mut self, spec: &str) {
+        let (name, raw) = spec.split_once('|').unwrap_or((spec, "{}"));
+        let input: Value = serde_json::from_str(&raw.replace("$CWD", &self.cwd)).unwrap_or(json!({}));
+        self.request_seq += 1;
+        let tool_use_id = format!("toolu_fake_{}", self.request_seq);
+        out(&self.base(json!({"type": "assistant", "parent_tool_use_id": null, "message": {
+            "id": "msg_fake_started", "type": "message", "role": "assistant", "model": "fake-model",
+            "content": [{"type": "tool_use", "id": tool_use_id, "name": name, "input": input}]}})));
+    }
+
     /// One permission-gated call of an arbitrary tool (policy tests).
     fn gated_tool(&mut self, spec: &str) -> Result<(), String> {
         let (name, raw) = spec.split_once('|').unwrap_or((spec, "{}"));
@@ -542,7 +563,9 @@ impl Fake {
             fail: None,
             api_error: None,
             crash: false,
+            context_tokens: None,
         });
+        self.context_tokens = step.context_tokens;
         if let Some(reason) = &step.fail {
             self.result(false, reason, "");
             return true;
@@ -551,7 +574,9 @@ impl Fake {
             self.api_error(e);
             return true;
         }
-        if step.crash {
+        // A crash with tools runs them and says its text first: a turn that did
+        // work, then died (its last call may be `started:`, which never ends).
+        if step.crash && step.tools.is_empty() {
             self.stream(json!({"type": "message_start", "message": {"id": "msg_fake", "content": []}}));
             eprintln!("fake claude: simulated fatal error in a task turn");
             std::process::exit(3);
@@ -560,12 +585,21 @@ impl Fake {
             let (name, arg) = tool.split_once(':').unwrap_or((tool.as_str(), ""));
             let outcome = match name {
                 "write" => self.gated_writes(&[arg]),
+                "started" => {
+                    self.started_tool(arg);
+                    Ok(())
+                }
                 _ => self.gated_tool(arg),
             };
             if let Err(terminal) = outcome {
                 self.interrupted(&terminal);
                 return true;
             }
+        }
+        if step.crash {
+            let _ = self.say(&step.text, None);
+            eprintln!("fake claude: simulated fatal error in a task turn");
+            std::process::exit(3);
         }
         if self.say(&step.text, None).is_err() {
             self.interrupted("aborted_streaming");

@@ -179,7 +179,12 @@ impl TaskService {
                 (
                     rec.status.clone(),
                     rec.reason.clone(),
-                    state.question_from.is_some(),
+                    // An escalation, or a proposed intervention, waits for the user's
+                    // decision: their answer is the way on, not a diagnosis.
+                    state.question_from.is_some()
+                        || state.interventions.iter().any(|i| {
+                            i.status == switchyard_tasks::organization::intervene::Status::AwaitingApproval
+                        }),
                     step_task,
                     key,
                     sup,
